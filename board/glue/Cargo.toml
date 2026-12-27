@@ -1,0 +1,18 @@
+[package]
+name = "glue"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "The board behind a few C functions, for the browser and radio firmware"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[features]
+large = ["board/large"]
+updates = ["board/updates"]
+
+[dependencies]
+board = { path = ".." }

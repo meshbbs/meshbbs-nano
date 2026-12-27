@@ -1,0 +1,130 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Mondays: does it still fit the newest MeshCore?
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ["", "--features large"]
+    defaults:
+      run:
+        working-directory: board
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo test --locked ${{ matrix.size }}
+      - run: cargo clippy --locked --all-targets ${{ matrix.size }} -- -D warnings
+
+  linux-and-web:
+    # Linking fails if any line of the board could panic
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: board
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal --component rust-src --target aarch64-unknown-none,wasm32-unknown-unknown
+      - run: cargo build --locked --release --features large --target aarch64-unknown-none
+      - run: >
+          cargo build --locked --release --features large --target armv6-none-eabihf
+          -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem
+        env:
+          RUSTC_BOOTSTRAP: 1
+      - run: cargo rustc --locked --release -p glue --crate-type cdylib --target wasm32-unknown-unknown -- -C link-arg=-zstack-size=16384
+      - run: |
+          mkdir out
+          cp target/aarch64-unknown-none/release/nanobbs out/nanobbs-linux-arm64
+          cp target/armv6-none-eabihf/release/nanobbs out/nanobbs-linux-armv6
+          cp target/wasm32-unknown-unknown/release/glue.wasm out/nanobbs.wasm
+          ls -l out
+          # "ultra small" is a promise
+          test "$(stat -c %s out/nanobbs-linux-arm64)" -lt 26000
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-and-web
+          path: board/out/
+
+  firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The weekly run tries the newest MeshCore, everything else the known one
+      MESHCORE: ${{ github.event_name == 'schedule' && 'origin/main' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install platformio==6.2.0
+      - uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
+        with:
+          buildtargets: esp32s3
+          ldproxy: false
+          default: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.platformio
+          key: platformio-${{ hashFiles('firmware/build.sh', 'firmware/nanobbs.ini') }}
+          restore-keys: platformio-
+      - run: firmware/build.sh
+      - run: |
+          mkdir out
+          cd firmware/build/meshcore/.pio/build
+          cp nanobbs_xiao_s3_wio/firmware.bin $GITHUB_WORKSPACE/out/nanobbs-xiao-s3.bin
+          cp nanobbs_xiao_s3_wio/firmware-merged.bin $GITHUB_WORKSPACE/out/nanobbs-xiao-s3-full.bin
+          cp nanobbs_repeater_xiao_s3_wio/firmware.bin $GITHUB_WORKSPACE/out/nanobbs-repeater-xiao-s3.bin
+          cp nanobbs_repeater_xiao_s3_wio/firmware-merged.bin $GITHUB_WORKSPACE/out/nanobbs-repeater-xiao-s3-full.bin
+          cd $GITHUB_WORKSPACE
+          tools/licenses.sh firmware/build > out/THIRD-PARTY.txt
+          ls -l out
+          # An update has to fit in one of the two slots of 1.875 MB
+          for f in out/nanobbs-xiao-s3.bin out/nanobbs-repeater-xiao-s3.bin; do
+            test "$(stat -c %s $f)" -lt 1966080
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware
+          path: out/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, linux-and-web, firmware]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - run: |
+          cd out
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes "Not tried on a real radio yet. The full files are for the first installation and erase the radio. The others are for updates with .UP."
+        env:
+          GH_TOKEN: ${{ github.token }}

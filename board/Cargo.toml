@@ -1,0 +1,39 @@
+[package]
+name = "board"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "A MeshCore bulletin board in a few kilobytes: no OS library, no heap, no panics"
+publish = false
+
+[features]
+# Room for more people and messages. The log format is the same.
+large = []
+# The `.UP` command, for radios that can receive an update over Wi-Fi
+updates = []
+
+[workspace]
+members = ["glue"]
+
+[lib]
+name = "board"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nanobbs"
+path = "src/main.rs"
+required-features = ["large"]
+test = false
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false
+
+# Fast enough for the long tests, and still stops on any overflow
+[profile.test]
+opt-level = 2
+overflow-checks = true
