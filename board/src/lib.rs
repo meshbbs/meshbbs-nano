@@ -442,6 +442,7 @@ impl Node {
                 if let Some(u) = self.users.get_mut(x as usize) {
                     u.level = y.min(AIDE);
                     u.key = key_at(b, 2);
+                    u.name = [0; 12];
                     copy(&mut u.name, b.get(34..).unwrap_or(&[]));
                     self.user_count = self.user_count.max(x.saturating_add(1));
                 }
@@ -958,25 +959,41 @@ impl Node {
     fn register(&mut self, key: &[u8; 32], name: &[u8], disk: &mut impl Disk, r: &mut Buf<REPLY>) {
         let fine = (3..=12).contains(&name.len())
             && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_');
-        if !fine {
-            r.put(b"REGISTER <name>: 3-12 letters or digits");
+        let waiting = self.users.iter().filter(|u| u.level == WAITING).count();
+        let no: &[u8] = if !fine {
+            b"REGISTER <name>: 3-12 letters or digits"
         } else if self.find(name).is_some() {
-            r.put(b"That name is taken.");
-        } else if !self.held_owner && self.users.iter().filter(|u| u.level == WAITING).count() >= MOST_WAITING {
-            r.put(b"Too many people are waiting to join. Try again later.");
-        } else if self.user_count as usize >= USERS
-            || !self.save(disk, b'U', &[&[self.user_count, WAITING], key, name])
-        {
-            r.put(b"Sorry, no space for new members.");
+            b"That name is taken."
+        } else if !self.held_owner && waiting >= MOST_WAITING {
+            b"Too many people are waiting to join. Try again later."
         } else {
-            let new = self.users.get_mut((self.user_count as usize).wrapping_sub(1));
-            if let (true, Some(u)) = (self.held_owner, new) {
+            b""
+        };
+        if !no.is_empty() {
+            r.put(no);
+            return;
+        }
+        // Someone banned before ever being let in leaves their place to others
+        let used = (0..self.user_count).find(|i| self.never_in(*i));
+        let place = used.unwrap_or(self.user_count);
+        if place as usize >= USERS || !self.save(disk, b'U', &[&[place, WAITING], key, name]) {
+            r.put(b"Sorry, no space for new members.");
+        } else if let Some(u) = self.users.get_mut(place as usize) {
+            (u.room, u.clash) = (LOBBY, false);
+            if self.held_owner {
                 u.level = SYSOP;
                 r.put(b"Welcome, sysop. H = help");
             } else {
                 r.put(b"Welcome! An aide must approve you first.");
             }
         }
+    }
+
+    /// Banned, and never read or wrote anything, so nothing refers to them.
+    fn never_in(&self, u: u8) -> bool {
+        self.users.get(u as usize).is_some_and(|x| x.level == BANNED)
+            && self.marks.get(u as usize).is_some_and(|m| m.iter().all(|n| *n == 0))
+            && !self.messages.iter().any(|m| m.id > 0 && (m.from == u || m.to == u))
     }
 
     fn unread(&self, u: u8, room: u8) -> impl Iterator<Item = &Message> {

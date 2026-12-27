@@ -659,6 +659,24 @@ fn strangers_cannot_take_every_place() {
     w.dm(1, "BAN spam0");
     w.contacts.push([99; 32]);
     assert!(w.dm(99, "REGISTER anna").contains("approve"), "room again once an aide has looked");
+    // However long that goes on, refused newcomers don't use up places
+    for i in 1..20 {
+        w.dm(1, &format!("BAN spam{i}"));
+    }
+    let places = w.n.user_count;
+    for i in 0..60u8 {
+        w.dm(i + 170, &format!("REGISTER more{i}"));
+        w.dm(1, &format!("BAN more{i}"));
+    }
+    assert!(w.n.user_count <= places + 1, "{} then {}", places, w.n.user_count);
+    // Members who were banned keep theirs, with what they wrote
+    w.dm(2, "E mine");
+    w.dm(1, "BAN bob");
+    assert!(w.dm(99, "x").len() < 200 && w.dm(1, "V anna").contains("Done"));
+    w.dm(240, "REGISTER last");
+    let mut w = w.restart();
+    assert!(w.dm(1, "R").contains("Bob") && w.dm(1, "R").contains("mine"));
+    assert!(w.dm(1, "V bob").contains("Done") && w.dm(2, "W").contains("Bob"));
 }
 
 #[test]
