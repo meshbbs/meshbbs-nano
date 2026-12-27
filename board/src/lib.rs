@@ -31,6 +31,8 @@ const AIR_REFILL: u64 = 40;
 /// Commands per person per minute, and welcomes to strangers per hour.
 const CALLS: u8 = 10;
 const WELCOMES: u8 = 6;
+/// New radio keys cost nothing, so strangers can't take every place.
+const MOST_WAITING: usize = 20;
 
 /// Left out of the program where updates don't come over the air anyway.
 const UPDATES: bool = cfg!(any(test, feature = "updates"));
@@ -152,14 +154,22 @@ fn word(s: &[u8]) -> (&[u8], &[u8]) {
     (a, b.trim_ascii())
 }
 
-/// One line only: a line break could fake a message from someone else.
+/// One line only, and all in one direction: a line break could fake a message
+/// from someone else. Unicode has more of those than ASCII.
 fn clean(s: &[u8]) -> Buf<160> {
     let mut text = Buf::new();
     for c in s {
         if *c == 0 {
             break;
         }
-        text.put(&[if *c < 32 || *c == 127 || *c == MARK { b' ' } else { *c }]);
+        let last = |i| byte(&text.b, text.n.wrapping_sub(i));
+        let tricky = match (last(2), last(1), *c) {
+            (0xE2, 0x80, 0x8E | 0x8F | 0xA8..=0xAE) | (0xE2, 0x81, 0xA6..=0xA9) => 2,
+            (_, 0xC2, 0x80..=0x9F) | (_, 0xD8, 0x9C) => 1,
+            _ => 0,
+        };
+        text.n = text.n.saturating_sub(tricky);
+        text.put(&[if tricky > 0 || *c < 32 || *c == 127 || *c == MARK { b' ' } else { *c }]);
     }
     text
 }
@@ -952,6 +962,8 @@ impl Node {
             r.put(b"REGISTER <name>: 3-12 letters or digits");
         } else if self.find(name).is_some() {
             r.put(b"That name is taken.");
+        } else if !self.held_owner && self.users.iter().filter(|u| u.level == WAITING).count() >= MOST_WAITING {
+            r.put(b"Too many people are waiting to join. Try again later.");
         } else if self.user_count as usize >= USERS
             || !self.save(disk, b'U', &[&[self.user_count, WAITING], key, name])
         {

@@ -646,3 +646,26 @@ fn only_the_sysop_gets_an_update_password() {
     w.pass(12_000);
     assert_eq!(w.sent.iter().map(|s| (s.1, s.3.as_str())).collect::<Vec<_>>(), [(1, "password 1234")]);
 }
+
+#[test]
+fn strangers_cannot_take_every_place() {
+    let mut w = World::new();
+    for i in 0..60u8 {
+        w.contacts.push([i + 100; 32]);
+        w.dm(i + 100, &format!("REGISTER spam{i}"));
+    }
+    assert_eq!(w.n.users.iter().filter(|u| u.level == WAITING).count(), MOST_WAITING);
+    assert!(w.dm(200, "x").len() < 200);
+    w.dm(1, "BAN spam0");
+    w.contacts.push([99; 32]);
+    assert!(w.dm(99, "REGISTER anna").contains("approve"), "room again once an aide has looked");
+}
+
+#[test]
+fn text_stays_on_its_line() {
+    for tricky in ["\u{2028}", "\u{2029}", "\u{85}", "\u{202e}", "\u{2067}", "\u{200f}", "\u{61c}", "\n", "\u{7f}"] {
+        assert_eq!(clean(format!("a{tricky}#9 bob: ż").as_bytes()).get(), "a #9 bob: ż".as_bytes(), "{tricky:?}");
+    }
+    let fine = "zażółć 🦀 👩\u{200d}🚀 “…” \u{a0}№ ا";
+    assert_eq!(clean(fine.as_bytes()).get(), fine.as_bytes());
+}
