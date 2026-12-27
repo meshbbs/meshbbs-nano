@@ -663,17 +663,21 @@ fn strangers_cannot_take_every_place() {
     for i in 1..20 {
         w.dm(1, &format!("BAN spam{i}"));
     }
-    let places = w.n.user_count;
+    for i in w.n.user_count..USERS as u8 {
+        w.n.save(&mut w.disk, b'U', &[&[i, BANNED], &[250, i, 1, 1, 1, 1, 1, 1], &[0; 24], format!("old{i}").as_bytes()]);
+    }
     for i in 0..60u8 {
-        w.dm(i + 170, &format!("REGISTER more{i}"));
+        w.contacts.push([i + 170; 32]);
+        w.pass(120_000); // the airtime limit is not what is tested here
+        assert!(w.dm(i + 170, &format!("REGISTER more{i}")).contains("approve"), "{i}");
         w.dm(1, &format!("BAN more{i}"));
     }
-    assert!(w.n.user_count <= places + 1, "{} then {}", places, w.n.user_count);
     // Members who were banned keep theirs, with what they wrote
     w.dm(2, "E mine");
     w.dm(1, "BAN bob");
     assert!(w.dm(99, "x").len() < 200 && w.dm(1, "V anna").contains("Done"));
-    w.dm(240, "REGISTER last");
+    w.contacts.push([240; 32]);
+    assert!(w.dm(240, "REGISTER last").contains("approve"));
     let mut w = w.restart();
     assert!(w.dm(1, "R").contains("Bob") && w.dm(1, "R").contains("mine"));
     assert!(w.dm(1, "V bob").contains("Done") && w.dm(2, "W").contains("Bob"));

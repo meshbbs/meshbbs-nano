@@ -973,8 +973,10 @@ impl Node {
             r.put(no);
             return;
         }
-        // Someone banned before ever being let in leaves their place to others
-        let used = (0..self.user_count).find(|i| self.never_in(*i));
+        // Once the board is full, someone banned before ever being let in leaves
+        // their place to others. Until then the ban is worth more.
+        let full = self.user_count as usize >= USERS;
+        let used = (0..self.user_count).find(|i| full && self.never_in(*i));
         let place = used.unwrap_or(self.user_count);
         if place as usize >= USERS || !self.save(disk, b'U', &[&[place, WAITING], key, name]) {
             r.put(b"Sorry, no space for new members.");
