@@ -91,7 +91,10 @@ jobs:
           default: false
       - run: rustup toolchain install stable --profile minimal --target thumbv7em-none-eabihf
         if: matrix.chip == 'nrf52'
+      # Releases use nothing that another build left behind, and the weekly run
+      # with an unknown MeshCore leaves nothing
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/')
         with:
           path: ~/.platformio
           key: platformio-${{ matrix.chip }}-${{ hashFiles('firmware/build.sh', 'firmware/nanobbs.ini') }}

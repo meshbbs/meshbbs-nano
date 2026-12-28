@@ -818,7 +818,7 @@ fn a_bare_flash_chip_works_like_a_file() {
     }
     let chip = w.disk.flash.as_mut().map(|f| f.chip().clone()).unwrap();
     assert!(!chip.data.windows(10).any(|x| x == b"secret two"));
-    assert!(chip.erased.iter().all(|n| (1..=12).contains(n)), "{:?}", chip.erased);
+    assert!(chip.erased.iter().all(|n| (1..=13).contains(n)), "{:?}", chip.erased);
 }
 
 #[test]
@@ -832,6 +832,21 @@ fn a_deleted_message_is_gone_from_the_chip_at_once() {
     assert!(!has(&mut w, b"forget this") && has(&mut w, b"remember this"));
     let mut w = w.restart();
     assert!(w.dm(2, "N").contains("remember") && w.dm(2, "E next").contains("#3"));
+    // Nor does it live on in the half the log has left, whenever that happened
+    for power in (0..400).map(|n| 1 + n * 97) {
+        let mut disk = w.disk.clone();
+        let f = disk.flash.as_mut().unwrap();
+        let mut node = Box::new(Node::new());
+        assert!(f.open());
+        node.boot(f, 7);
+        f.chip().power = Some(power);
+        f.tidy(&mut node);
+        f.chip().power = None;
+        let mut w = World::on(disk);
+        assert!(has(&mut w, b"remember this"));
+        assert!(w.dm(1, "D 1").contains("eleted"));
+        assert!(!has(&mut w, b"remember this"), "{power}");
+    }
 }
 
 /// Cut the power after every step of posting, deleting, reading and tidying.
@@ -879,4 +894,17 @@ fn a_broken_chip_is_noticed() {
     let mut f = w.disk.flash.take().unwrap();
     assert!(f.untidy(&w.n) && !f.tidy(&mut w.n));
     assert!(!Flash::new(Sim { data: vec![0; 8192], power: None, erased: vec![0; 2] }).open(), "too small");
+}
+
+#[test]
+fn a_healthy_chip_is_left_alone() {
+    let mut w = World::members(Mem::chip(32));
+    let long = format!("E {}", "x".repeat(128));
+    for (from, text) in [(2, "E hello"), (1, "N"), (1, ".C Net"), (2, "M"), (2, "E alice a secret"), (1, "M"), (1, "D 2"), (1, "MESH"), (2, "C 1"), (2, &long), (2, &long)] {
+        let answer = w.dm(from, text);
+        let f = w.disk.flash.as_mut().unwrap();
+        println!("{text:.20}: {answer:.40} log {} {}", w.n.log_size(), f.untidy(&w.n));
+        assert!(!f.untidy(&w.n), "{text}");
+    }
+    assert_eq!(w.n.last_id, 4);
 }

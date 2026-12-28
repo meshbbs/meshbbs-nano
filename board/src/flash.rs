@@ -4,7 +4,8 @@
 //! which slowly wears it out. So the chip is split in two halves. One holds the
 //! log, which only grows, and nothing is erased until it is nearly full. Then
 //! what is still needed goes to the other half. Its first bytes are written
-//! last, so a power failure at any moment leaves one good half.
+//! last, so a power failure at any moment leaves one good half. The old half is
+//! erased at once: messages that are deleted later must not live on there.
 use crate::{copy, u32at, Disk, Node};
 use core::cell::RefCell;
 
@@ -94,9 +95,17 @@ impl<C: Chip> Flash<C> {
         self.number = a.max(b);
         if self.number == 0 {
             self.number = 1;
-            if !self.clear(0) || !self.sign(0, 1) {
+            if !self.clear(0) || !self.clear(1) || !self.sign(0, 1) {
                 return false;
             }
+        }
+        // The power failed while moving, or before the old half was erased.
+        // Both leave something at the start
+        let other = 1 - self.half.min(1);
+        let first = self.start(other) - SECTOR;
+        let finished = self.blank(first) && self.blank(first + SECTOR);
+        if !finished && !self.clear(other) {
+            return false;
         }
         // The log has no gaps, so its end can be found by halving
         let (mut low, mut high) = (0, self.room() / CACHE as u32);
@@ -135,6 +144,8 @@ impl<C: Chip> Flash<C> {
             return false;
         }
         (self.half, self.number) = (new, number);
+        // If this fails, `open` tries again
+        self.clear(old);
         true
     }
 
@@ -226,11 +237,11 @@ impl<C: Chip> Flash<C> {
         data.iter().zip(start..).all(|(b, at)| self.load(at) && self.cache.0.get(at as usize % CACHE) == Some(b))
     }
 
-    /// Erase what isn't blank, the name first.
+    /// Erase what isn't blank. The start goes last, to show if it was finished.
     fn clear(&mut self, half: u8) -> bool {
         let first = self.start(half) - SECTOR;
         self.set_end(half, 0);
-        for i in 0..self.room() / SECTOR + 1 {
+        for i in (0..self.room() / SECTOR + 1).rev() {
             let sector = first + i * SECTOR;
             if !self.blank(sector) {
                 self.cached = 0;
