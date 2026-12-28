@@ -4,8 +4,8 @@ A bulletin board that lives inside a [MeshCore](https://meshcore.io) radio:
 rooms and private mail for a town, over LoRa. No computer, no internet. People
 use it by messaging it from the MeshCore app they already have.
 
-**[Try it in your browser](https://meshbbs.github.io/#try)** or
-**[install it](https://meshbbs.github.io/#install)**.
+**[Try it in your browser](https://meshbbs.org/#try)** or
+**[install it](https://meshbbs.org/#install)**.
 
 It has not been tried on a real radio yet, only in an ESP32 emulator with a
 simulated radio.
