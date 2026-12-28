@@ -249,7 +249,7 @@ extern "C" fn start(stack: *const usize) -> ! {
     let mut quiet = false;
     while node.alive {
         let mut out = Buf::new();
-        let wait = node.tick(now(), quiet, &mut out);
+        let wait = node.tick(now(), quiet, &mut disk, &mut out);
         send(port, out.get());
         let mut poll = [port as u64 | 1 << 32];
         let mut time = [(wait / 1000) as u64, (wait % 1000) as u64 * 1_000_000];

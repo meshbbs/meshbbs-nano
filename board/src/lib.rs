@@ -39,7 +39,13 @@ const AIR_MAX: u32 = 90_000;
 const AIR_REFILL: u64 = 40;
 /// Commands per person per minute, and welcomes to strangers per hour.
 const CALLS: u8 = 10;
-const WELCOMES: u8 = 6;
+const WELCOMES: u8 = 12;
+/// Where people log in, they get what they missed: for this many minutes after
+/// the last sign of life, and this many messages before they have to ask.
+const HERE: u32 = 30;
+const HELPING: u8 = 16;
+/// New members start with a few recent posts, not with the first one ever.
+const RECENT: u32 = 10;
 /// New radio keys cost nothing, so strangers can't take every place.
 const MOST_WAITING: usize = 20;
 
@@ -50,6 +56,12 @@ const UPDATES: bool = cfg!(any(test, feature = "updates"));
 const MARK: u8 = 0xFF;
 
 const NOBODY: u8 = 255;
+/// MeshCore's kind of message that starts with a part of its author's key.
+const SIGNED: u8 = 2;
+/// What a radio that people log in to says it is.
+const ROOM_SERVER: u8 = 3;
+/// Whoever logs in first has to hear that it worked, in ms.
+const AFTER_LOGIN: u64 = 2_000;
 const LOBBY: u8 = 0;
 const MAIL: u8 = 1;
 
@@ -273,7 +285,23 @@ struct Out {
     /// The next entry continues this reply.
     more: bool,
     report: bool,
+    /// Whose post this is and when they wrote it, or nobody's: the board's own.
+    from: u8,
+    at: u32,
 }
+
+/// What goes with a text to be sent. See `Out`.
+#[derive(Clone, Copy)]
+struct About {
+    user: u8,
+    room: u8,
+    read: u32,
+    report: bool,
+    from: u8,
+    at: u32,
+}
+
+const ANSWER: About = About { user: NOBODY, room: 0, read: 0, report: false, from: NOBODY, at: 0 };
 
 /// Things to ask the radio, most urgent first.
 const QUERY: u8 = 1;
@@ -330,6 +358,19 @@ pub struct Node {
     /// The last entry is shared by everyone without an account.
     calls: [u8; USERS + 1],
     welcomes: u8,
+
+    /// People log in here, as in MeshCore's rooms, so posts can come to them.
+    hall: bool,
+    /// The minute each of them stops being here, and how much they still get.
+    here: [u32; USERS],
+    helping: [u8; USERS],
+    /// There may be something to hand out, and who is next.
+    fresh: bool,
+    turn: u8,
+    /// Somebody just logged in: say nothing until this time.
+    arrivals: bool,
+    hold: u64,
+
     /// A receipt came while the radio was still accepting a repeat.
     early: bool,
 
@@ -362,7 +403,7 @@ impl Node {
         const USER: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false };
         const MESSAGE: Message = Message { id: 0, at: 0, room: 0, from: 0, to: 0 };
         const OUT: Out = Out {
-            to: [0; 32], text: Buf::new(), user: 0, room: 0, read: 0, more: false, report: false,
+            to: [0; 32], text: Buf::new(), user: 0, room: 0, read: 0, more: false, report: false, from: 0, at: 0,
         };
         Node {
             users: [USER; USERS],
@@ -395,6 +436,13 @@ impl Node {
             minute: 0,
             calls: [0; USERS + 1],
             welcomes: 0,
+            hall: false,
+            here: [0; USERS],
+            helping: [0; USERS],
+            fresh: false,
+            turn: 0,
+            arrivals: false,
+            hold: 0,
             early: false,
             clock: 0,
             held: Buf::new(),
@@ -465,7 +513,11 @@ impl Node {
                 }
             }
             b'L' => {
-                if let Some(u) = self.users.get_mut(x as usize) {
+                let recent = self.last_id.saturating_sub(RECENT);
+                if let (Some(u), Some(marks)) = (self.users.get_mut(x as usize), self.marks.get_mut(x as usize)) {
+                    if u.level < MEMBER && y >= MEMBER && marks.iter().all(|m| *m == 0) {
+                        *marks = [recent; ROOMS];
+                    }
                     u.level = y.min(AIDE);
                 }
             }
@@ -592,7 +644,7 @@ impl Node {
     pub fn tell_updater(&mut self, text: &[u8]) {
         let to = core::mem::take(&mut self.updater);
         if to != [0; 32] {
-            self.reply(&to, text, NOBODY, 0, 0, false);
+            self.reply(&to, text, ANSWER);
         }
     }
 
@@ -618,7 +670,7 @@ impl Node {
                         self.state = 0;
                         let f = core::mem::take(&mut self.frame);
                         self.handle(f.get(), now, disk);
-                        self.pump(now, out);
+                        self.pump(now, disk, out);
                     }
                 }
             }
@@ -627,7 +679,7 @@ impl Node {
 
     /// Do whatever is due. Returns how many milliseconds nothing else will be.
     /// `quiet` means the last wait ended without data: a half frame is dropped.
-    pub fn tick(&mut self, now: Now, quiet: bool, out: &mut Buf<512>) -> u32 {
+    pub fn tick(&mut self, now: Now, quiet: bool, disk: &mut impl Disk, out: &mut Buf<512>) -> u32 {
         if quiet {
             self.state = 0;
         }
@@ -657,17 +709,17 @@ impl Node {
                 self.alive = self.failures < 3;
             }
             if (self.busy == SEND || self.busy == 0) && !self.early {
-                self.missed();
+                self.missed(disk);
             }
             self.busy = 0;
         }
-        self.pump(now, out);
+        self.pump(now, disk, out);
         if self.state != 0 {
             1_000
         } else if self.busy != 0 || self.in_air {
             (self.due.saturating_sub(now.ms) as u32).clamp(1, 60_000)
-        } else if self.waiting > 0 {
-            5_000
+        } else if self.waiting > 0 || self.fresh {
+            if self.hold > now.ms { (self.hold - now.ms) as u32 } else { 5_000 }
         } else {
             60_000
         }
@@ -684,9 +736,16 @@ impl Node {
         self.due = now.ms + 5_000;
     }
 
-    fn pump(&mut self, now: Now, out: &mut Buf<512>) {
+    fn pump(&mut self, now: Now, disk: &mut impl Disk, out: &mut Buf<512>) {
         if self.busy != 0 {
             return;
+        }
+        if core::mem::take(&mut self.arrivals) {
+            self.hold = now.ms + AFTER_LOGIN;
+        }
+        let ready = now.ms >= self.hold;
+        if ready && self.fresh && self.waiting == 0 {
+            self.hand_out(disk);
         }
         // Lowest set bit: the most urgent thing to do
         let what = self.todo & self.todo.wrapping_neg();
@@ -716,8 +775,9 @@ impl Node {
                 }
             }
             _ => {
-                let Some(q) = first.filter(|_| self.waiting > 0 && !self.in_air) else { return };
-                let cost = airtime(q.text.n, self.sf, self.bw);
+                let Some(q) = first.filter(|_| ready && self.waiting > 0 && !self.in_air) else { return };
+                // Where people log in, each message says who wrote it
+                let cost = airtime(q.text.n + if self.hall { 4 } else { 0 }, self.sf, self.bw);
                 if cost > self.air {
                     return;
                 }
@@ -726,9 +786,11 @@ impl Node {
                     self.acks = [0; 4];
                 }
                 let mut msg = Buf::<176>::new();
-                msg.put(&[2, 0, self.tries]);
-                msg.put(&self.sent_at.to_le_bytes());
+                let author = self.users.get(q.from as usize).filter(|_| q.from != NOBODY).and_then(|u| u.key.get(..4));
+                msg.put(&[2, if author.is_some() { SIGNED } else { 0 }, self.tries]);
+                msg.put(&if author.is_some() { q.at } else { self.sent_at }.to_le_bytes());
                 msg.put(q.to.get(..6).unwrap_or(&[]));
+                msg.put(author.unwrap_or(&[]));
                 msg.put(q.text.get());
                 self.air -= cost;
                 self.command(SEND, &[msg.get()], now, out);
@@ -737,29 +799,140 @@ impl Node {
     }
 
     /// No receipt for the message in the air.
-    fn missed(&mut self) {
+    fn missed(&mut self, disk: &mut impl Disk) {
         self.in_air = false;
         if self.waiting == 0 {
             return;
         }
         self.tries += 1;
-        let report = self.queue.get(self.head as usize).is_some_and(|q| q.report);
+        let Some(&Out { report, user, room, from, .. }) = self.queue.get(self.head as usize) else { return };
         if self.tries >= if report || self.flooded { 2 } else { 4 } {
             // Skip the rest of this reply too, so nothing counts as read
             while self.next() {}
+            // They are gone. Nothing more until they come back
+            if let Some(h) = self.here.get_mut(user as usize) {
+                *h = 0;
+            }
+            if from != NOBODY {
+                self.save_mark(user, room, disk);
+            }
         } else if self.tries == 3 {
             self.todo |= RESET;
         }
     }
 
     fn delivered(&mut self, disk: &mut impl Disk) {
-        if let Some(q) = self.queue.get(self.head as usize) {
-            let (u, r, id) = (q.user, q.room, q.read.to_le_bytes());
-            if q.read > 0 {
-                self.save(disk, b'M', &[&[u, r], &id]);
-            }
-        }
+        let Some(&Out { user, room, read, from, .. }) = self.queue.get(self.head as usize) else { return };
         self.next();
+        if read == 0 {
+            return;
+        }
+        if let Some(m) = self.marks.get_mut(user as usize).and_then(|m| m.get_mut(room as usize)) {
+            *m = read.max(*m);
+        }
+        // While more of the same follows, one record at the end will do. Without
+        // it, after a power cut, the last few would come twice
+        let next = self.next_for(user).filter(|_| from != NOBODY);
+        let on = self.is_here(user) && self.helping.get(user as usize).is_some_and(|n| *n > 0);
+        if !on || next.is_none_or(|m| m.room != room) {
+            self.save_mark(user, room, disk);
+        }
+        if next.is_some() && self.is_here(user) && !on {
+            let left = (0..ROOMS as u8).map(|r| self.unread(user, r).count() as u32).sum();
+            let mut r = Buf::<PART>::new();
+            r.put(b"+");
+            r.num(left);
+            r.put(b" more. Write N to go on.");
+            let to = self.users.get(user as usize).map_or([0; 32], |u| u.key);
+            self.reply(&to, r.get(), About { user, ..ANSWER });
+        }
+    }
+
+    fn save_mark(&mut self, user: u8, room: u8, disk: &mut impl Disk) {
+        let mark = self.marks.get(user as usize).and_then(|m| m.get(room as usize)).copied().unwrap_or(0);
+        if mark > 0 {
+            self.save(disk, b'M', &[&[user, room], &mark.to_le_bytes()]);
+        }
+    }
+
+    // Where people log in, posts come to them, one by one and only while they
+    // are here
+
+    fn is_here(&self, u: u8) -> bool {
+        self.here.get(u as usize).is_some_and(|until| *until > self.minute)
+    }
+
+    /// A sign of life from a member.
+    fn arrive(&mut self, u: u8) {
+        if !self.hall || self.users.get(u as usize).is_none_or(|u| u.level < MEMBER || u.clash) {
+            return;
+        }
+        if let (Some(h), Some(n)) = (self.here.get_mut(u as usize), self.helping.get_mut(u as usize)) {
+            (*h, *n) = (self.minute + HERE + 1, HELPING);
+        }
+        self.fresh = true;
+    }
+
+    /// The oldest message in any room that this member may see and hasn't.
+    fn next_for(&self, u: u8) -> Option<Message> {
+        let marks = self.marks.get(u as usize)?;
+        let mark = |r: u8| marks.get(r as usize).copied().unwrap_or(0);
+        let first = self.last_id.saturating_sub(MESSAGES as u32) + 1;
+        (first..self.last_id + 1).find_map(|id| {
+            let m = self.messages.get(id as usize % MESSAGES)?;
+            let theirs = m.from != u && m.from != NOBODY && (m.room != MAIL || m.to == u);
+            (m.id == id && theirs && id > mark(m.room)).then_some(*m)
+        })
+    }
+
+    /// Queue one more message for somebody who is here, everybody in turn.
+    fn hand_out(&mut self, disk: &mut impl Disk) {
+        // Answers come first, so some airtime is kept for them
+        if self.air < AIR_MAX / 6 {
+            return;
+        }
+        for i in 0..self.user_count as usize {
+            let u = (self.turn as usize + i).checked_rem(self.user_count as usize).unwrap_or(0) as u8;
+            let Some(&User { key, room, level, clash, .. }) = self.users.get(u as usize) else { continue };
+            let more = self.helping.get(u as usize).is_some_and(|n| *n > 0);
+            if !more || !self.is_here(u) || level < MEMBER || clash {
+                continue;
+            }
+            let Some(m) = self.next_for(u) else { continue };
+            let mut rec = [0u8; 260];
+            disk.read(m.at, &mut rec);
+            let body = rec.get(3..).and_then(|b| b.get(..byte(&rec, 1) as usize)).unwrap_or(&[]);
+            let words = body.get(11..).unwrap_or(&[]);
+            if u32at(body, 0) != m.id || words.is_empty() {
+                // The disk doesn't work right now
+                if let Some(h) = self.here.get_mut(u as usize) {
+                    *h = 0;
+                }
+                continue;
+            }
+            let mut text = Buf::<260>::new();
+            if m.room == MAIL {
+                text.put(b"Private: ");
+                text.put(words);
+                text.put(b"\nTo answer: M ");
+                text.put(self.name(m.from));
+                text.put(b" ...");
+            } else {
+                if m.room != room {
+                    text.put(b"[");
+                    text.put(self.room_name(m.room));
+                    text.put(b"] ");
+                }
+                text.put(words);
+            }
+            if let Some(n) = self.helping.get_mut(u as usize) {
+                *n -= 1;
+            }
+            self.turn = u.wrapping_add(1);
+            self.reply(&key, text.get(), About { user: u, room: m.room, read: m.id, report: false, from: m.from, at: u32at(body, 7) });
+            return;
+        }
+        self.fresh = false;
     }
 
     /// Drop the first queue entry. True if the next one continues it.
@@ -823,6 +996,7 @@ impl Node {
                 }
             }
             (START, 5) => {
+                self.hall = byte(f, 1) == ROOM_SERVER;
                 self.bw = u32at(f, 52);
                 self.sf = byte(f, 56);
             }
@@ -873,8 +1047,24 @@ impl Node {
 
     /// For radios where people log in: call this for everybody who does, before
     /// passing on what they write. `owner` if they proved to be the owner.
+    ///
+    /// Members then get what they missed. Newcomers are told what to do.
     pub fn login(&mut self, key: &[u8; 32], owner: bool) {
         self.known(key, Some(owner));
+        self.arrivals = true;
+        let mut members = self.users.iter().take(self.user_count as usize);
+        match members.position(|u| u.key.get(..6) == key.get(..6)) {
+            Some(u) => self.arrive(u as u8),
+            None => self.welcome(key),
+        }
+    }
+
+    /// Limited, so two bots can't greet each other forever.
+    fn welcome(&mut self, key: &[u8; 32]) {
+        if self.welcomes < WELCOMES {
+            self.welcomes += 1;
+            self.reply(key, b"New here? Write REGISTER and a name, like REGISTER anna", ANSWER);
+        }
     }
 
     /// Message layout: key prefix (6), path, type, time (4), text.
@@ -910,12 +1100,17 @@ impl Node {
         let text = text.get().trim_ascii();
         let (verb, arg) = word(text.strip_prefix(b"!").unwrap_or(text));
         let mut r = Buf::<REPLY>::new();
-        let mut read = 0;
+        let (mut room, mut read) = (LOBBY, 0);
         let mut report = false;
-        let is = |w: &[u8]| verb.eq_ignore_ascii_case(w);
-        // Too many: silence, since a warning would only add traffic
+        let is = |w: &[u8]| arg.is_empty() && verb.eq_ignore_ascii_case(w);
         match self.calls.get_mut(who.map_or(USERS, |u| u as usize)) {
             Some(n) if *n < CALLS => *n += 1,
+            // Said once, because what they wrote is not kept
+            Some(n) if *n == CALLS && who.is_some() => {
+                *n += 1;
+                self.reply(key, b"Too fast: that one was not kept. Try again in a minute.", ANSWER);
+                return;
+            }
             _ => return,
         }
 
@@ -936,20 +1131,20 @@ impl Node {
             report = true;
             self.summary(now, &mut r);
         } else if let Some(u) = who {
-            read = self.member(u, verb, arg, now, disk, &mut r);
-        } else if is(b"REGISTER") {
+            (room, read) = self.member(u, text, now, disk, &mut r);
+        } else if verb.eq_ignore_ascii_case(b"REGISTER") {
             self.register(key, arg, disk, &mut r);
-        } else if self.welcomes < WELCOMES {
-            // Limited, so two bots can't greet each other forever
-            self.welcomes += 1;
-            r.put(b"New here? REGISTER <name>. Also: MESH, PING");
+        } else {
+            self.welcome(key);
         }
-        let room = who.and_then(|u| self.users.get(u as usize)).map_or(0, |u| u.room);
-        self.reply(key, r.get(), who.unwrap_or(NOBODY), room, read, report);
+        if let Some(u) = who {
+            self.arrive(u);
+        }
+        self.reply(key, r.get(), About { user: who.unwrap_or(NOBODY), room, read, report, ..ANSWER });
     }
 
     /// Queue a reply, split into messages. Nothing is ever cut off.
-    fn reply(&mut self, to: &[u8; 32], mut text: &[u8], user: u8, room: u8, read: u32, report: bool) {
+    fn reply(&mut self, to: &[u8; 32], mut text: &[u8], about: About) {
         // Leave space for the longest reply, so one is never queued by halves
         if self.waiting as usize + 4 > QUEUE {
             return;
@@ -966,9 +1161,10 @@ impl Node {
             q.to = *to;
             q.text.clear();
             q.text.put(part);
-            (q.user, q.room, q.report) = (user, room, report);
+            (q.user, q.room, q.report) = (about.user, about.room, about.report);
+            (q.from, q.at) = (about.from, about.at);
             q.more = !rest.is_empty();
-            q.read = if rest.is_empty() { read } else { 0 };
+            q.read = if rest.is_empty() { about.read } else { 0 };
             self.waiting += 1;
             text = rest;
         }
@@ -1072,41 +1268,44 @@ impl Node {
         r.n + line.n + 16 <= REPLY && r.put(line.get())
     }
 
-    /// Returns the message number to mark as read once this reply arrives.
-    fn member(&mut self, u: u8, verb: &[u8], arg: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> u32 {
-        let Some(&User { level, room, .. }) = self.users.get(u as usize) else { return 0 };
+    /// What a member writes is a post, unless it is exactly a command: "K" lists
+    /// the rooms, "K thanks" is for everyone. An exclamation mark may come first.
+    ///
+    /// Returns the room and the message to mark as read once this reply arrives.
+    fn member(&mut self, u: u8, text: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> (u8, u32) {
+        let Some(&User { level, room, .. }) = self.users.get(u as usize) else { return (0, 0) };
+        let (verb, arg) = word(text.strip_prefix(b"!").unwrap_or(text));
         let is = |w: &[u8]| verb.eq_ignore_ascii_case(w);
+        let alone = arg.is_empty();
+        let one = !alone && !arg.contains(&b' ');
+        let id = number(arg);
+        let by_name = |i: &u8| !alone && self.room_name(*i).eq_ignore_ascii_case(arg);
+        let named = (0..ROOMS as u8).find(by_name);
         if level < MEMBER {
             r.put(b"Waiting for an aide to approve you.");
-            return 0;
-        }
-        if is(b"M") {
-            self.enter(u, MAIL);
-            return self.read_new(u, MAIL, now, disk, r);
-        } else if is(b"N") {
-            return self.read_new(u, room, now, disk, r);
-        } else if is(b"G") {
+        } else if is(b"M") && !alone {
+            // Never a post, whatever follows: it was meant for one person
+            self.mail(u, arg, now, disk, r);
+        } else if is(b"M") {
+            return (MAIL, self.read_mail(u, now, disk, r));
+        } else if is(b"N") && alone {
+            if !self.hall {
+                return (room, self.read_new(u, room, now, disk, r));
+            } else if self.next_for(u).is_none() {
+                r.put(b"Nothing new.");
+            }
+            // Otherwise it comes by itself
+        } else if is(b"G") && alone && !self.hall {
             let next = (0..ROOMS as u8).map(|i| (room + i) % ROOMS as u8).find(|i| self.unread(u, *i).next().is_some());
             let next = next.unwrap_or(room);
             self.enter(u, next);
             r.put(b"[");
             r.put(self.room_name(next));
             r.put(b"]\n");
-            return self.read_new(u, next, now, disk, r);
-        } else if is(b"R") {
-            let from = number(arg).unwrap_or(u32::MAX);
-            let count = self.in_room(u, room).filter(|m| m.id <= from).count();
-            for n in (1..=4).rev() {
-                r.clear();
-                let mut last = self.in_room(u, room).filter(|m| m.id <= from).skip(count.saturating_sub(n));
-                if last.all(|m| self.show(m, now, disk, r)) {
-                    break;
-                }
-            }
-            if count == 0 {
-                r.put(b"No messages here.");
-            }
-        } else if is(b"K") {
+            return (next, self.read_new(u, next, now, disk, r));
+        } else if is(b"R") && (alone || id.is_some()) {
+            self.look_back(u, room, id.unwrap_or(u32::MAX), now, disk, r);
+        } else if is(b"K") && alone {
             for i in 0..ROOMS as u8 {
                 if self.room_name(i).is_empty() {
                     continue;
@@ -1121,10 +1320,10 @@ impl Node {
                 }
                 r.put(if i == room { b"<\n" } else { b"\n" });
             }
-        } else if is(b"C") {
-            let by_name = |i: &u8| self.room_name(*i).eq_ignore_ascii_case(arg);
-            let i = number(arg).map(|n| u8::try_from(n.wrapping_sub(1)).unwrap_or(NOBODY)).or((0..ROOMS as u8).find(by_name));
+        } else if is(b"C") && (alone || id.is_some() || named.is_some()) {
+            let i = id.map(|n| u8::try_from(n.wrapping_sub(1)).unwrap_or(NOBODY)).or(named);
             match i.filter(|i| !self.room_name(*i).is_empty()) {
+                Some(MAIL) => return (MAIL, self.read_mail(u, now, disk, r)),
                 Some(i) => {
                     self.enter(u, i);
                     r.put(self.room_name(i));
@@ -1136,20 +1335,32 @@ impl Node {
                     r.put(b"No such room. K lists them.");
                 }
             }
-        } else if is(b"E") {
-            self.post(u, room, arg, now, disk, r);
-        } else if is(b"D") {
-            let id = number(arg).unwrap_or(0);
-            let m = self.in_room(u, room).find(|m| m.id == id).copied();
-            match m.filter(|m| m.from == u || room == MAIL || level >= AIDE) {
+        } else if is(b"D") && alone {
+            // Only says which: deleting takes the number
+            let last = self.messages.iter().filter(|m| m.id > 0 && m.from == u).max_by_key(|m| m.id).copied();
+            match last {
+                Some(m) => {
+                    r.put(b"Your last one. D ");
+                    r.num(m.id);
+                    r.put(b" deletes it:\n");
+                    self.show(&m, now, disk, r);
+                }
+                None => {
+                    r.put(b"You haven't written anything.");
+                }
+            }
+        } else if let Some(id) = id.filter(|_| is(b"D")) {
+            let m = self.messages.get(id as usize % MESSAGES).copied();
+            let m = m.filter(|m| id > 0 && m.id == id && m.from != NOBODY);
+            match m.filter(|m| m.from == u || (m.room == MAIL && m.to == u) || (m.room != MAIL && level >= AIDE)) {
                 Some(m) if self.erase(&m, disk) => r.put(b"Deleted."),
                 _ => r.put(b"You can't delete that."),
             };
-        } else if is(b"W") {
+        } else if is(b"W") && alone {
             r.put(self.name(u));
             r.put(b" in ");
             r.put(self.room_name(room));
-        } else if level >= AIDE && is(b"P") {
+        } else if level >= AIDE && is(b"P") && alone {
             r.put(b"Waiting:");
             for i in 0..self.user_count {
                 if self.users.get(i as usize).is_some_and(|u| u.level == WAITING) && r.n < PART - 13 {
@@ -1157,7 +1368,7 @@ impl Node {
                     r.put(self.name(i));
                 }
             }
-        } else if (level >= AIDE && (is(b"V") || is(b"BAN"))) || (level >= SYSOP && is(b".A")) {
+        } else if one && ((level >= AIDE && (is(b"V") || is(b"BAN"))) || (level >= SYSOP && is(b".A"))) {
             match self.find(arg) {
                 Some(p) if self.users.get(p as usize).is_some_and(|p| p.level < level) => {
                     let to = if is(b"V") { MEMBER } else if is(b".A") { AIDE } else { BANNED };
@@ -1168,22 +1379,25 @@ impl Node {
                     r.put(b"You can't do that.");
                 }
             }
-        } else if level >= SYSOP && is(b".AD") {
+        } else if level >= SYSOP && is(b".AD") && alone {
             self.todo |= ADVERT;
             r.put(b"Announced to the network.");
-        } else if level >= SYSOP && UPDATES && self.can_update && is(b".UP") {
+        } else if level >= SYSOP && UPDATES && self.can_update && is(b".UP") && alone {
             // The answer comes once the network is open
             self.updater = self.users.get(u as usize).map_or([0; 32], |u| u.key);
             self.update = true;
         } else if level >= SYSOP && is(b".C") {
             let free = (2..ROOMS as u8).find(|i| self.room_name(*i).is_empty());
-            let taken = (0..ROOMS as u8).any(|i| self.room_name(i).eq_ignore_ascii_case(arg));
-            match free.filter(|_| !taken && (1..=15).contains(&arg.len())) {
+            match free.filter(|_| named.is_none() && (1..=15).contains(&arg.len())) {
                 Some(i) if self.save(disk, b'R', &[&[i], arg]) => r.put(b"Done."),
                 _ => r.put(b".C <name>: new, 1-15 letters"),
             };
-        } else {
-            r.put(b"K rooms, C <n> enter, N new, G next, E <text> post, R [id] back, M mail, D <id> delete, W me, MESH, PING");
+        } else if (alone && (is(b"H") || is(b"HELP") || is(b"?") || is(b"!") || is(b"E") || is(b"P") || is(b".AD") || is(b".UP")))
+            || (one && (is(b"V") || is(b"BAN") || is(b".A") || is(b"REGISTER")))
+            || is(b".C")
+        {
+            // Also for what only aides may do: that isn't meant as a post
+            r.put(b"Just write: all members can read it. M <name> <text> is private. M mail, N new, R [id] back, K rooms, C <n> enter, D [id] delete, W me, MESH, PING");
             if level >= AIDE {
                 r.put(b", P waiting, V|BAN <name>");
             }
@@ -1193,8 +1407,59 @@ impl Node {
                     r.put(b", .UP update");
                 }
             }
+        } else if let Some(id) = self.keep(u, room, NOBODY, text, now, disk) {
+            // Where people log in, the app shows that it arrived. That will do
+            if !self.hall {
+                r.put(b"Posted #");
+                r.num(id);
+            }
+        } else {
+            r.put(b"That could not be kept. Please try again later.");
         }
+        (0, 0)
+    }
+
+    fn mail(&mut self, u: u8, arg: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+        let (name, text) = word(arg);
+        let Some(to) = self.find(name) else {
+            r.put(b"Not sent: no member has that name. M <name> <text>");
+            return;
+        };
+        if text.is_empty() {
+            r.put(b"Not sent: M <name> <text>");
+        } else if self.keep(u, MAIL, to, text, now, disk).is_some() {
+            r.put(b"Kept for ");
+            r.put(self.name(to));
+            r.put(b".");
+        } else {
+            r.put(b"That could not be kept. Please try again later.");
+        }
+    }
+
+    /// New mail, or if there is none, the latest again.
+    fn read_mail(&self, u: u8, now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> u32 {
+        if self.unread(u, MAIL).next().is_some() {
+            return self.read_new(u, MAIL, now, disk, r);
+        }
+        r.put(b"No new mail.\n");
+        self.look_back(u, MAIL, u32::MAX, now, disk, r);
         0
+    }
+
+    /// Adds the last few messages up to this one, as many as fit.
+    fn look_back(&self, u: u8, room: u8, from: u32, now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+        let start = r.n;
+        let count = self.in_room(u, room).filter(|m| m.id <= from).count();
+        for n in (1..=4).rev() {
+            r.n = start;
+            let mut last = self.in_room(u, room).filter(|m| m.id <= from).skip(count.saturating_sub(n));
+            if last.all(|m| self.show(m, now, disk, r)) {
+                break;
+            }
+        }
+        if count == 0 && room != MAIL {
+            r.put(b"No messages here.");
+        }
     }
 
     fn enter(&mut self, u: u8, room: u8) {
@@ -1222,26 +1487,12 @@ impl Node {
         last
     }
 
-    fn post(&mut self, u: u8, room: u8, arg: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
-        let (to, text) = if room == MAIL {
-            let (name, text) = word(arg);
-            (self.find(name), text)
-        } else {
-            (Some(NOBODY), arg)
-        };
+    /// Returns the number of the new message.
+    fn keep(&mut self, u: u8, room: u8, to: u8, text: &[u8], now: Now, disk: &mut impl Disk) -> Option<u32> {
         let id = self.last_id + 1;
-        let done = match to {
-            Some(to) if !text.is_empty() => {
-                self.save(disk, b'P', &[&id.to_le_bytes(), &[room, u, to], &now.unix.to_le_bytes(), text])
-            }
-            _ => false,
-        };
-        if done {
-            r.put(b"Posted #");
-            r.num(id);
-        } else {
-            r.put(if room == MAIL { b"E <name> <text>" } else { b"E <text>" });
-        }
+        let kept = !text.is_empty() && self.save(disk, b'P', &[&id.to_le_bytes(), &[room, u, to], &now.unix.to_le_bytes(), text]);
+        self.fresh |= kept && self.hall;
+        kept.then_some(id)
     }
 
     /// Overwrites the text in the log, so deleted means gone, unless a file system

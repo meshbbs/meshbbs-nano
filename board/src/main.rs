@@ -36,7 +36,7 @@ fn main() {
     let mut quiet = false;
     while node.alive {
         let mut out = Buf::new();
-        let wait = node.tick(now(), quiet, &mut out);
+        let wait = node.tick(now(), quiet, &mut disk, &mut out);
         quiet = false;
         port.write_all(out.get()).unwrap();
         port.set_read_timeout(Some(std::time::Duration::from_millis(wait as u64))).unwrap();

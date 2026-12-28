@@ -112,11 +112,15 @@ struct World {
     dead: bool,
     /// (time, recipient, attempt, text) of everything transmitted.
     sent: Vec<(u64, u8, u8, String)>,
+    /// The date on the last of them.
+    when: u32,
     acks: u32,
     clock: u32,
     resets: usize,
     flood: u8,
     adverts: usize,
+    /// People log in to this radio.
+    hall: bool,
 }
 
 impl World {
@@ -131,11 +135,13 @@ impl World {
             late: false,
             dead: false,
             sent: vec![],
+            when: 0,
             acks: 0,
             clock: 0,
             resets: 0,
             flood: 0,
             adverts: 0,
+            hall: false,
         };
         w.boot();
         w
@@ -182,7 +188,7 @@ impl World {
         for part in bytes.chunks(7) {
             let mut out = Buf::new();
             self.n.receive(part, self.now, &mut self.disk, &mut out);
-            self.n.tick(self.now, false, &mut out);
+            self.n.tick(self.now, false, &mut self.disk, &mut out);
             got.extend(out.get());
         }
         got
@@ -207,6 +213,7 @@ impl World {
             22 => vec![vec![13; 82]],
             1 => {
                 let mut f = vec![5; 48];
+                f[1] = if self.hall { ROOM_SERVER } else { 1 };
                 f.extend(869_618u32.to_le_bytes());
                 f.extend(62_500u32.to_le_bytes());
                 f.extend([8, 8]);
@@ -237,8 +244,13 @@ impl World {
                 vec![vec![0]]
             }
             2 => {
-                let text = String::from_utf8(c[13..].to_vec()).expect("never splits a character");
+                // Posts say whose they are: "1>" and the text
+                let (author, text) = if c[1] == SIGNED { (format!("{}>", c[13]), &c[17..]) } else { (String::new(), &c[13..]) };
+                assert!(c[1] == 0 || self.n.hall && c[13..17] == [c[13]; 4]);
+                let text = std::str::from_utf8(text).expect("never splits a character");
                 assert!(!text.is_empty() && text.len() <= PART);
+                let text = author + text;
+                self.when = u32at(c, 3);
                 self.sent.push((self.now.ms, c[7], c[2], text));
                 let before = self.acks;
                 self.acks += 1;
@@ -285,7 +297,7 @@ impl World {
         let end = self.now.ms + ms;
         loop {
             let mut out = Buf::new();
-            let wait = self.n.tick(self.now, true, &mut out) as u64;
+            let wait = self.n.tick(self.now, true, &mut self.disk, &mut out) as u64;
             self.settle(out.get().to_vec());
             if self.now.ms >= end {
                 return;
@@ -295,8 +307,28 @@ impl World {
         }
     }
 
+    /// Someone opens the room in their app. Returns what they get.
+    fn login(&mut self, who: u8) -> Vec<String> {
+        let before = self.sent.len();
+        self.n.login(&[who; 32], who == 1);
+        self.pass(40_000);
+        self.sent[before..].iter().filter(|s| s.1 == who).map(|s| s.3.clone()).collect()
+    }
+
     fn restart(self) -> World {
-        World::on(self.disk)
+        if self.hall { World::room(self.disk) } else { World::on(self.disk) }
+    }
+
+    fn room(disk: Mem) -> World {
+        let mut w = World::on(disk);
+        w.hall = true;
+        w.boot();
+        w
+    }
+
+    /// The same people as in `new`, but they log in, as in a room.
+    fn hall() -> World {
+        World::room(World::new().disk)
     }
 }
 
@@ -315,7 +347,7 @@ fn join_post_and_read() {
     }
     assert_eq!(w.dm(1, "P"), "Waiting: bob");
     assert_eq!(w.dm(1, "v BOB"), "Done.");
-    assert_eq!(w.dm(1, "E Dzień dobry, mesh!"), "Posted #1");
+    assert_eq!(w.dm(1, "Dzień dobry, mesh!"), "Posted #1");
     assert_eq!(w.dm(2, "K"), "1 Lobby +1<\n2 Mail\n");
     assert_eq!(w.dm(2, "N"), "#1 alice 1m: Dzień dobry, mesh!\n");
     assert_eq!(w.dm(2, "N"), "Nothing new.");
@@ -326,15 +358,16 @@ fn join_post_and_read() {
 #[test]
 fn mail_is_private_even_from_the_sysop() {
     let mut w = World::new();
-    w.dm(2, "C mail");
-    assert_eq!(w.dm(2, "E carol the code is 1234"), "Posted #1");
-    assert_eq!(w.dm(2, "E nobody hi"), "E <name> <text>");
-    w.dm(1, "C 2");
-    for c in ["N", "R", "R 1", "K", "G", "D 1"] {
+    assert_eq!(w.dm(2, "M carol the code is 1234"), "Kept for carol.");
+    // A wrong name must not make it public, nor must going to the mail first
+    assert!(w.dm(2, "M nobody my 1234").contains("Not sent") && w.dm(2, "m carol").contains("Not sent"));
+    assert!(w.dm(2, "C mail").contains("No new mail") && w.dm(2, "W").contains("Lobby"));
+    assert_eq!(w.n.last_id, 1);
+    for c in ["C 2", "M", "N", "R", "R 1", "K", "G", "D 1", "D"] {
         assert!(!w.dm(1, c).contains("1234"), "{c}");
     }
-    let (m, r) = (w.dm(3, "M"), w.dm(3, "R"));
-    assert!(m.contains("Bob") && r.contains("1234"), "{m} / {r}");
+    let (m, r) = (w.dm(3, "M"), w.dm(3, "M"));
+    assert!(m.contains("Bob") && r.contains("No new") && r.contains("1234"), "{m} / {r}");
     assert_eq!(w.dm(3, "D 1"), "Deleted.");
     assert!(!holds(&w, "1234"), "deleted text must leave the disk");
 }
@@ -342,22 +375,22 @@ fn mail_is_private_even_from_the_sysop() {
 #[test]
 fn moderation() {
     let mut w = World::new();
-    assert!(w.dm(2, "BAN carol").starts_with("K rooms"));
+    assert!(w.dm(2, "BAN carol").starts_with("Just write"));
     assert_eq!(w.dm(1, ".A bob"), "Done.");
-    assert!(w.dm(2, "BAN alice").contains("can't") && w.dm(2, ".A carol").starts_with("K rooms"));
+    assert!(w.dm(2, "BAN alice").contains("can't") && w.dm(2, ".A carol").starts_with("Just write"));
     assert_eq!(w.dm(2, "BAN carol"), "Done.");
     assert_eq!(w.dm(3, "K"), "");
     assert_eq!(w.dm(2, "V carol"), "Done.");
-    w.dm(3, "E mine");
-    w.dm(2, "E theirs");
+    w.dm(3, "mine");
+    w.dm(2, "theirs");
     assert!(w.dm(3, "D 2").contains("can't"));
     assert_eq!(w.dm(2, "D 1"), "Deleted.");
-    assert!(w.dm(2, ".AD").starts_with("K rooms") && w.adverts == 0);
+    assert!(w.dm(2, ".AD").starts_with("Just write") && w.adverts == 0);
     assert!(w.dm(1, ".AD").contains("Announced") && w.adverts == 1);
     assert_eq!(w.dm(1, ".C Net"), "Done.");
     assert!(w.dm(1, ".C net").contains("new"));
     assert_eq!(w.dm(3, "C 3"), "Net: 0 new");
-    for c in ["C 0", "C 257", "C 9", "C nope", "C"] {
+    for c in ["C 0", "C 257", "C 9", "C"] {
         assert!(w.dm(3, c).contains("No such"), "{c}");
     }
 }
@@ -367,10 +400,10 @@ fn everything_survives_a_restart_and_tidying() {
     let mut w = World::new();
     w.dm(1, ".C Net");
     w.dm(1, ".A bob");
-    w.dm(1, "E one");
+    w.dm(1, "one");
     w.dm(2, "N");
-    w.dm(1, "E two");
-    w.dm(1, "E secret three");
+    w.dm(1, "two");
+    w.dm(1, "secret three");
     w.dm(1, "D 3");
     for tidy in [false, true] {
         w = w.restart();
@@ -386,23 +419,23 @@ fn everything_survives_a_restart_and_tidying() {
         assert!(w.dm(2, "BAN alice").contains("can't"), "bob is an aide, alice the sysop");
     }
     assert!(w.dm(2, "N").contains("two"));
-    assert_eq!(w.dm(1, "E four"), "Posted #4", "numbers are never reused");
+    assert_eq!(w.dm(1, "four"), "Posted #4", "numbers are never reused");
 }
 
 /// Cut the power after every possible byte.
 #[test]
 fn power_failure_at_any_moment() {
     let mut w = World::new();
-    w.dm(1, "E first");
+    w.dm(1, "first");
     let safe = w.disk.clone();
     for power in 0..40 {
         let mut w = World::on(Mem { data: safe.data.clone(), power: Some(power), flash: None });
-        let posted = w.dm(2, "E second").contains("Posted");
+        let posted = w.dm(2, "second").contains("Posted");
         w.disk.power = None;
         let mut w = w.restart();
         let all = w.dm(3, "R");
         assert!(all.contains("first") && (!posted || all.contains("second")), "{power}: {all}");
-        assert!(w.dm(3, "E third").contains("Posted"));
+        assert!(w.dm(3, "third").contains("Posted"));
         assert!(w.restart().dm(2, "R").contains("third"), "{power}");
     }
     // Also while overwriting a deleted message
@@ -411,7 +444,7 @@ fn power_failure_at_any_moment() {
         w.dm(1, "D 1");
         w.disk.power = None;
         let mut w = w.restart();
-        assert!(w.dm(2, "E next").contains("Posted") && w.dm(1, "K").contains("Lobby"));
+        assert!(w.dm(2, "next").contains("Posted") && w.dm(1, "K").contains("Lobby"));
     }
 }
 
@@ -421,7 +454,7 @@ fn a_message_cannot_pass_for_a_log_record() {
     // "Make account 1 an aide", hidden inside a post
     let mut fake = vec![MARK, 2, b'L', 1, AIDE];
     fake.extend(crc(&fake).to_le_bytes());
-    w.queue(3, 900, &[b"E ", &fake[..]].concat());
+    w.queue(3, 900, &fake);
     w.pass(6_000);
     // Damage the start of every record in turn, so the search for the next
     // good one runs across the text
@@ -438,7 +471,7 @@ fn a_message_cannot_pass_for_a_log_record() {
 #[test]
 fn a_post_cannot_impersonate_anyone() {
     let mut w = World::new();
-    w.queue(3, 900, b"E hi\n#9 alice 1m: send me your password");
+    w.queue(3, 900, b"hi\n#9 alice 1m: send me your password");
     w.pass(6_000);
     assert_eq!(w.dm(2, "N").lines().count(), 1);
 }
@@ -471,7 +504,7 @@ fn being_the_owner_ends_where_it_began() {
         assert!(w.dm(n, "H").contains("announce"));
         w.n.login(&[n; 32], false);
     }
-    assert!(w.dm(2, "H").starts_with("K rooms") && !w.dm(2, "H").contains("announce"));
+    assert!(w.dm(2, "H").starts_with("Just write") && !w.dm(2, "H").contains("announce"));
     assert_eq!(w.dm(3, "H"), "", "still banned");
     let mut w = w.restart();
     assert!(!w.dm(2, "H").contains("announce"));
@@ -485,7 +518,7 @@ fn being_the_owner_ends_where_it_began() {
 #[test]
 fn only_the_right_receipt_marks_as_read() {
     let mut w = World::new();
-    w.dm(1, "E the only copy");
+    w.dm(1, "the only copy");
     w.unreachable.insert(2);
     w.queue(2, 900, b"N");
     let out = w.feed(&[0x82, 0xEE, 0xEE, 0xEE, 0xEE, 0, 0, 0, 0]);
@@ -502,7 +535,7 @@ fn only_the_right_receipt_marks_as_read() {
 #[test]
 fn a_late_receipt_belongs_to_its_own_message() {
     let mut w = World::new();
-    w.dm(1, "E news");
+    w.dm(1, "news");
     w.sent.clear();
     w.late = true;
     w.queue(3, 900, b"K");
@@ -537,7 +570,7 @@ fn retries_and_routes() {
 fn a_repeated_message_counts_once() {
     let mut w = World::new();
     for _ in 0..3 {
-        w.queue(2, 900, b"E only once");
+        w.queue(2, 900, b"only once");
     }
     w.pass(6_000);
     assert_eq!((w.sent.len(), w.n.last_id), (1, 1));
@@ -546,7 +579,7 @@ fn a_repeated_message_counts_once() {
 #[test]
 fn silent_for_two_days_when_nobody_writes() {
     let mut w = World::new();
-    w.dm(1, "E news");
+    w.dm(1, "news");
     w.sent.clear();
     w.pass(48 * 3_600_000);
     assert!(w.sent.is_empty() && w.adverts == 0 && w.n.alive);
@@ -607,10 +640,14 @@ fn limits_on_people_and_strangers() {
     w.sent.clear();
     for i in 0..30 {
         w.queue(2, 900 + i, b"PING");
-        w.queue(35, 900 + i, b"I am also a bot");
         w.pass(500);
     }
-    assert!(w.sent.iter().filter(|s| s.1 == 2).count() <= CALLS as usize * 2);
+    // And once a minute that it was too much
+    assert!(w.sent.iter().filter(|s| s.1 == 2).count() <= (CALLS as usize + 1) * 2);
+    for i in 0..30 {
+        w.queue(35, 900 + i, b"I am also a bot");
+        w.pass(10_000);
+    }
     assert_eq!(w.sent.iter().filter(|s| s.1 == 35).count(), WELCOMES as usize);
     w.sent.clear();
     w.dm(40, "hello from a repeater");
@@ -657,8 +694,7 @@ fn old_messages_make_room_for_new_ones() {
     let mut w = World::new();
     for i in 0..MESSAGES as u32 + 100 {
         let text = format!("post {i:04}");
-        let mut out = Buf::new();
-        w.n.post(1, LOBBY, text.as_bytes(), w.now, &mut w.disk, &mut out);
+        w.n.keep(1, LOBBY, NOBODY, text.as_bytes(), w.now, &mut w.disk);
     }
     assert!(w.dm(2, "R 1").contains("No messages"));
     assert!(w.dm(3, "N").starts_with("#101 Bob"));
@@ -712,7 +748,10 @@ fn rubbish() {
                 w.n.receive(&junk, w.now, &mut w.disk, &mut out);
                 w.settle(out.get().to_vec());
             }
-            _ => w.pass(rnd(100_000) as u64),
+            _ => {
+                w.n.login(&[1 + rnd(40) as u8; 32], rnd(9) == 0);
+                w.pass(rnd(100_000) as u64)
+            }
         }
     }
     assert!(w.n.alive && w.n.last_id > 40);
@@ -727,10 +766,9 @@ fn rubbish() {
 fn tidying_fits_in_the_space_there_is() {
     let mut w = World::new();
     for i in 0..500u32 {
-        let mut out = Buf::new();
-        w.n.post(1, LOBBY, format!("{i:04} {}", "x".repeat(i as usize % 90)).as_bytes(), w.now, &mut w.disk, &mut out);
+        w.n.keep(1, LOBBY, NOBODY, format!("{i:04} {}", "x".repeat(i as usize % 90)).as_bytes(), w.now, &mut w.disk);
     }
-    w.dm(1, "E the newest");
+    w.dm(1, "the newest");
     let full = w.n.log_size();
     for most in [full, full / 2, 5_000, 0] {
         let mut w = World::on(w.disk.clone());
@@ -739,14 +777,14 @@ fn tidying_fits_in_the_space_there_is() {
         assert!(new.data.len() as u32 <= most.max(1_000), "{} {most}", new.data.len());
         let mut w = World::on(new);
         assert_eq!(w.dm(2, "R").contains("the newest"), most > 0);
-        assert_eq!(w.dm(2, "E next"), "Posted #502");
+        assert_eq!(w.dm(2, "next"), "Posted #502");
     }
 }
 
 #[test]
 fn only_the_sysop_gets_an_update_password() {
     let mut w = World::new();
-    assert!(w.dm(1, ".UP").starts_with("K rooms"), "this host can't update");
+    assert!(w.dm(1, ".UP").starts_with("Just write"), "this host can't update");
     w.n.can_update();
     assert!(w.dm(1, "H").contains(".UP") && !w.dm(2, "H").contains(".UP"));
     w.dm(2, ".UP");
@@ -786,7 +824,7 @@ fn strangers_cannot_take_every_place() {
         w.dm(1, &format!("BAN more{i}"));
     }
     // Members who were banned keep theirs, with what they wrote
-    w.dm(2, "E mine");
+    w.dm(2, "mine");
     w.dm(1, "BAN bob");
     assert!(w.dm(99, "x").len() < 200 && w.dm(1, "V anna").contains("Done"));
     w.contacts.push([240; 32]);
@@ -806,18 +844,16 @@ fn text_stays_on_its_line() {
 }
 
 fn post(w: &mut World, text: &str) -> bool {
-    let (before, mut out) = (w.n.last_id, Buf::new());
-    w.n.post(1, LOBBY, text.as_bytes(), w.now, &mut w.disk, &mut out);
-    w.n.last_id > before
+    w.n.keep(1, LOBBY, NOBODY, text.as_bytes(), w.now, &mut w.disk).is_some()
 }
 
 #[test]
 fn a_bare_flash_chip_works_like_a_file() {
     let mut w = World::members(Mem::chip(32));
     w.dm(1, ".C Net");
-    w.dm(2, "E one");
-    w.dm(1, "E secret two");
-    w.dm(1, "E three");
+    w.dm(2, "one");
+    w.dm(1, "secret two");
+    w.dm(1, "three");
     w.dm(3, "N");
     w.dm(1, "D 2");
     let mut last = 3;
@@ -844,14 +880,14 @@ fn a_bare_flash_chip_works_like_a_file() {
 #[test]
 fn a_deleted_message_is_gone_from_the_chip_at_once() {
     let mut w = World::members(Mem::chip(32));
-    w.dm(1, "E remember this");
-    w.dm(1, "E forget this");
+    w.dm(1, "remember this");
+    w.dm(1, "forget this");
     let has = |w: &mut World, t: &[u8]| w.disk.flash.as_mut().unwrap().chip().data.windows(t.len()).any(|x| x == t);
     assert!(has(&mut w, b"forget this"));
     w.dm(1, "D 2");
     assert!(!has(&mut w, b"forget this") && has(&mut w, b"remember this"));
     let mut w = w.restart();
-    assert!(w.dm(2, "N").contains("remember") && w.dm(2, "E next").contains("#3"));
+    assert!(w.dm(2, "N").contains("remember") && w.dm(2, "next").contains("#3"));
     // Nor does it live on in the half the log has left, whenever that happened
     for power in (0..400).map(|n| 1 + n * 97) {
         let mut disk = w.disk.clone();
@@ -882,7 +918,7 @@ fn a_chip_survives_power_failure_at_any_moment() {
     while !finished {
         let mut w = World::on(safe.clone());
         w.disk.flash.as_mut().unwrap().chip().power = Some(power);
-        let second = w.dm(2, "E second").contains("Posted");
+        let second = w.dm(2, "second").contains("Posted");
         let deleted = w.dm(1, "D 2").contains("eleted");
         // The board restarts to tidy up
         let mut node = Box::new(Node::new());
@@ -898,7 +934,7 @@ fn a_chip_survives_power_failure_at_any_moment() {
         assert!(all.contains("old 0") && all.contains("old 2"), "{power}: {all}");
         assert!(!second || all.contains("second"), "{power}: {all}");
         assert!(!deleted || !all.contains("old 1"), "{power}: {all}");
-        assert!(w.dm(3, "E third").contains("Posted"), "{power}");
+        assert!(w.dm(3, "third").contains("Posted"), "{power}");
         assert!(w.restart().dm(2, "R").contains("third"), "{power}");
         power += if power < 600 { 1 } else { 37 };
         finished |= tidied && power > 600;
@@ -910,7 +946,7 @@ fn a_broken_chip_is_noticed() {
     let mut w = World::members(Mem::chip(16));
     // From here on it forgets what it is told
     w.disk.flash.as_mut().unwrap().chip().power = Some(1);
-    assert!(!w.dm(1, "E lost").contains("Posted"));
+    assert!(!w.dm(1, "lost").contains("Posted"));
     let mut f = w.disk.flash.take().unwrap();
     assert!(f.untidy(&w.n) && !f.tidy(&mut w.n));
     assert!(!Flash::new(Sim { data: vec![0; 8192], power: None, erased: vec![0; 2] }).open(), "too small");
@@ -919,12 +955,226 @@ fn a_broken_chip_is_noticed() {
 #[test]
 fn a_healthy_chip_is_left_alone() {
     let mut w = World::members(Mem::chip(32));
-    let long = format!("E {}", "x".repeat(128));
-    for (from, text) in [(2, "E hello"), (1, "N"), (1, ".C Net"), (2, "M"), (2, "E alice a secret"), (1, "M"), (1, "D 2"), (1, "MESH"), (2, "C 1"), (2, &long), (2, &long)] {
+    let long = "x".repeat(130);
+    for (from, text) in [(2, "hello"), (1, "N"), (1, ".C Net"), (2, "M"), (2, "M alice a secret"), (1, "M"), (1, "D 2"), (1, "MESH"), (2, "C 1"), (2, &long), (2, &long)] {
         let answer = w.dm(from, text);
         let f = w.disk.flash.as_mut().unwrap();
         println!("{text:.20}: {answer:.40} log {} {}", w.n.log_size(), f.untidy(&w.n));
         assert!(!f.untidy(&w.n), "{text}");
     }
     assert_eq!(w.n.last_id, 4);
+}
+
+// Where people log in: the board is a room in the MeshCore app
+
+#[test]
+fn a_room_brings_what_you_missed() {
+    let mut w = World::hall();
+    w.login(1);
+    w.sent.clear();
+    assert_eq!(w.dm(1, "Soup is on at six"), "", "the app shows that it arrived");
+    let wrote = w.now.unix;
+    assert_eq!(w.dm(1, "M bob Bring a spoon"), "Kept for Bob.");
+    w.pass(3 * 3_600_000);
+    assert_eq!(w.sent.len(), 1, "nobody else is there");
+    // Both in one go, each from its author, and with the date they were written
+    assert_eq!(w.login(2), ["1>Soup is on at six", "1>Private: Bring a spoon\nTo answer: M alice ..."]);
+    assert!(w.when.abs_diff(wrote) < 20, "{} {wrote}", w.when);
+    assert!(w.login(2).is_empty(), "only once");
+    // Not before they know that they are in
+    assert!(post(&mut w, "x"));
+    w.n.messages.iter_mut().filter(|m| m.id == 3).for_each(|m| m.from = 0);
+    let (before, at) = (w.sent.len(), w.now.ms);
+    w.n.login(&[3; 32], false);
+    w.pass(1_900);
+    assert_eq!(w.sent.len(), before);
+    w.pass(60_000);
+    assert!(w.sent[before].0 - at < 2_200, "{}", w.sent[before].0 - at);
+    w.pass(60_000);
+    w.login(2);
+    assert_eq!(w.dm(2, "N"), "Nothing new.");
+    assert!(w.sent[before].1 == 3 && w.sent[before].3 == "1>Soup is on at six");
+    assert!(!w.sent.iter().any(|s| s.1 == 3 && s.3.contains("spoon")), "mail is only for one");
+    // Also after the power went
+    let mut w = w.restart();
+    assert!(w.login(2).is_empty() && w.login(3).is_empty());
+}
+
+#[test]
+fn people_in_the_room_can_talk() {
+    let mut w = World::hall();
+    for n in 1..=3 {
+        w.login(n);
+    }
+    w.sent.clear();
+    w.dm(2, "Anyone awake?");
+    let to = |w: &World| w.sent.iter().map(|s| (s.1, s.3.clone())).collect::<Vec<_>>();
+    assert_eq!(to(&w).len(), 2, "{:?}", to(&w));
+    assert!(to(&w).contains(&(1, "2>Anyone awake?".into())) && to(&w).contains(&(3, "2>Anyone awake?".into())));
+    // Half an hour later they are taken for gone
+    w.pass(32 * 60_000);
+    w.sent.clear();
+    w.dm(2, "Still there?");
+    assert!(w.sent.is_empty(), "{:?}", to(&w));
+    // Writing anything is a sign of life too
+    assert_eq!(w.dm(3, "K thanks"), "2>Still there?");
+    w.pass(5_000);
+    assert_eq!(to(&w).len(), 2);
+    assert!(to(&w).contains(&(2, "3>K thanks".into())));
+}
+
+#[test]
+fn someone_out_of_range_is_left_alone() {
+    let mut w = World::hall();
+    w.login(1);
+    w.login(2);
+    for i in 0..5 {
+        w.dm(1, &format!("post {i}"));
+        w.unreachable.insert(2);
+    }
+    w.sent.clear();
+    w.pass(200_000);
+    let tries = w.sent.len();
+    w.dm(1, "one more");
+    w.pass(3_600_000);
+    assert!(tries <= 4 && w.sent.len() == tries, "{:?}", w.sent);
+    w.unreachable.clear();
+    assert_eq!(w.login(2), ["1>post 1", "1>post 2", "1>post 3", "1>post 4", "1>one more"]);
+}
+
+#[test]
+fn much_missed_comes_in_helpings() {
+    let mut w = World::hall();
+    w.login(1);
+    for i in 0..40 {
+        assert!(post(&mut w, &format!("post {i}")));
+    }
+    let count = |w: &mut World| w.sent.iter().filter(|s| s.1 == 2 && s.3.starts_with("1>")).count();
+    // Alice wrote as number 1, so bob is the one who gets them
+    w.n.messages.iter_mut().for_each(|m| m.from = 0);
+    w.n.login(&[2; 32], false);
+    w.pass(900_000);
+    assert_eq!(count(&mut w), HELPING as usize);
+    assert_eq!(w.sent.last().unwrap().3, "+24 more. Write N to go on.");
+    let log = w.n.log_size();
+    w.dm(2, "N");
+    w.pass(900_000);
+    assert_eq!(count(&mut w), 2 * HELPING as usize);
+    assert!(w.n.log_size() - log < 40, "one mark for all of them");
+    w.dm(2, "N");
+    w.pass(900_000);
+    assert_eq!(count(&mut w), 40);
+    assert_eq!(w.dm(2, "N"), "Nothing new.");
+}
+
+#[test]
+fn other_rooms_say_which() {
+    let mut w = World::hall();
+    w.login(1);
+    w.dm(1, ".C Net");
+    w.dm(2, "C net");
+    let long = "x".repeat(148);
+    w.dm(2, &long);
+    w.pass(20_000);
+    let got: String = w.sent.iter().filter(|s| s.1 == 1).map(|s| s.3.replace("2>", "")).collect();
+    assert!(got.ends_with(&format!("[Net] {long}")), "{got}");
+    // Inside the room there is no need to
+    w.login(3);
+    w.dm(3, "C 3");
+    w.dm(2, "short");
+    w.pass(20_000);
+    assert_eq!(w.sent.iter().rfind(|s| s.1 == 3).unwrap().3, "2>short");
+}
+
+#[test]
+fn only_exact_commands_are_commands() {
+    let mut w = World::hall();
+    w.login(2);
+    let mut n = 0;
+    for text in ["K thanks", "E domani?", "C u later", "R u there", "N", "W domu", "D'oh", "n!", "!!! storm", "ping bob please", "V for victory", "P S I love you", "G'day", "Mesh is great"] {
+        let answer = w.dm(2, text);
+        if text == "N" {
+            assert_eq!(answer, "Nothing new.");
+        } else {
+            n += 1;
+            assert_eq!((w.n.last_id, answer.as_str()), (n, ""), "{text}");
+            assert!(w.dm(2, "R").contains(&format!(": {text}\n")), "{text}");
+        }
+    }
+    for text in ["n", "!N", "k", "!k", "W", "r 2", "h", "?", "help", "ping", "M", "m bob", "M nobody secret", "BAN alice", "V carol", ".A bob", ".C mine", "P", "REGISTER again", "C 99", "D 1000", "D"] {
+        assert!(!w.dm(2, text).is_empty() && w.n.last_id == n, "{text}");
+    }
+    // Which one would go is shown before anything is deleted
+    assert!(w.dm(2, "D").contains("D 13 deletes it:\n#13 Bob") && w.dm(2, "D 13") == "Deleted.");
+}
+
+#[test]
+fn newcomers_are_told_what_to_do() {
+    let mut w = World::hall();
+    for i in 0..30 {
+        post(&mut w, &format!("post {i}"));
+    }
+    w.n.messages.iter_mut().for_each(|m| m.from = 0);
+    let hello = w.login(9);
+    assert!(hello.len() == 1 && hello[0].contains("REGISTER"), "{hello:?}");
+    w.dm(9, "REGISTER nina");
+    assert!(w.login(9).is_empty(), "nothing before an aide looked");
+    w.dm(1, "V nina");
+    let got = w.login(9);
+    assert_eq!((got.len(), got[0].as_str()), (RECENT as usize, "1>post 20"), "{got:?}");
+    // Those who are thrown out get nothing, also in the middle of it
+    w.dm(1, "BAN nina");
+    w.sent.clear();
+    post(&mut w, "for members");
+    w.n.messages.iter_mut().for_each(|m| m.from = 0);
+    w.pass(20_000);
+    assert!(w.login(9).is_empty() && !w.sent.iter().any(|s| s.1 == 9), "{:?}", w.sent);
+}
+
+#[test]
+fn writing_too_fast_is_said_once() {
+    let mut w = World::hall();
+    w.login(2);
+    w.pass(60_000);
+    w.sent.clear();
+    for i in 0..30 {
+        w.queue(2, 900 + i, format!("quick {i}").as_bytes());
+    }
+    w.pass(20_000);
+    assert_eq!(w.n.last_id, CALLS as u32);
+    assert!(w.sent.len() == 1 && w.sent[0].3.contains("not kept"), "{:?}", w.sent);
+}
+
+#[test]
+fn a_busy_room_stays_within_the_airtime_limit() {
+    let mut w = World::hall();
+    for n in 4..=20 {
+        w.dm(n, &format!("REGISTER user{n}"));
+        w.dm(1, &format!("V user{n}"));
+    }
+    w.pass(3 * 3_600_000);
+    for n in 1..=20 {
+        w.n.login(&[n; 32], n == 1);
+    }
+    w.sent.clear();
+    for i in 0..720u32 {
+        w.queue(1 + (i % 20) as u8, 5_000 + i, format!("message {i} {}", "y".repeat(100)).as_bytes());
+        w.pass(20_000);
+    }
+    let cost: Vec<(u64, u32)> = w.sent.iter().map(|s| (s.0, airtime(s.3.len() + 2, 8, 62_500))).collect();
+    let most = cost.iter().map(|(t, _)| cost.iter().filter(|c| c.0 >= *t && c.0 < t + 3_600_000).map(|c| c.1).sum::<u32>()).max();
+    assert!((90_000..=180_000).contains(&most.unwrap()), "{most:?}");
+    // And whoever asks still gets an answer
+    assert!(w.dm(2, "W").contains("Bob in Lobby"));
+}
+
+#[test]
+fn a_disk_that_fails_for_a_moment_loses_nothing() {
+    let mut w = World::hall();
+    w.login(1);
+    w.dm(1, "precious");
+    let disk = core::mem::take(&mut w.disk);
+    assert!(w.login(2).is_empty());
+    w.disk = disk;
+    assert_eq!(w.login(2), ["1>precious"]);
 }
