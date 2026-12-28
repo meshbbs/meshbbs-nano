@@ -30,6 +30,9 @@ pub fn disk() -> &'static mut Host {
 
 #[no_mangle]
 pub extern "C" fn bbs_start(seed: u32) {
+    // May not be the first time.
+    // SAFETY: a new board is all zeros. It is too large for the stack.
+    unsafe { core::ptr::write_bytes(node() as *mut board::Node, 0, 1) };
     node().boot(disk(), seed);
 }
 
