@@ -58,7 +58,8 @@ the processor, as it does on radios without that chip. There is no file system o
 it: a file system would erase the same few blocks each time someone reads, and
 wear them out in a year or so. The log only grows, in one half of the chip, until
 it is three quarters full. Then what is still needed moves to the other half. That
-takes about half a minute, and comes after some 5,000 messages.
+takes about half a minute. It happens after some 5,000 long messages, and then
+after every 1,500 or so.
 
 There is no Wi-Fi, so no `.UP`. Updating over Bluetooth would be possible, as
 MeshCore's repeaters do it.

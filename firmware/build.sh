@@ -78,3 +78,17 @@ for job in "${jobs[@]}"; do wait "$job"; done
 for radio in $RADIOS; do
   ls -l "$WORK/meshcore/.pio/build/$radio"/firmware*.{bin,uf2} 2>/dev/null || true
 done
+
+# The nRF52840 has no extra RAM. What is left over is for MeshCore's own needs
+# while running: about 20 KB
+if [ "$CHIP" = nrf52 ]; then
+  NM="${PLATFORMIO_CORE_DIR:-$HOME/.platformio}/packages/toolchain-gccarmnoneeabi/bin/arm-none-eabi-nm"
+  for radio in $RADIOS; do
+    "$NM" "$WORK/meshcore/.pio/build/$radio/firmware.elf" | python3 -c '
+import sys
+at = {name: int(where, 16) for where, _, name in (line.split() for line in sys.stdin if len(line.split()) == 3)}
+free = at["__HeapLimit"] - at["__HeapBase"]
+print(f"{sys.argv[1]}: {free} bytes of memory left")
+sys.exit(free < 40_000)' "$radio"
+  done
+fi
