@@ -25,6 +25,7 @@ static mut NODE: Node = Node::new();
 static mut PLACE: *mut Node = core::ptr::null_mut();
 static mut IN: [u8; INPUT] = [0; INPUT];
 static mut OUT: Buf<512> = Buf::new();
+static mut WAIT: u32 = 0;
 
 /// SAFETY: single-threaded, and no function here calls another.
 macro_rules! the {
@@ -73,8 +74,15 @@ pub extern "C" fn bbs_receive(len: u32, ms: u64, unix: u32) -> u32 {
 pub extern "C" fn bbs_tick(ms: u64, unix: u32, quiet: u32) -> u32 {
     let out = the!(OUT);
     out.clear();
-    node().tick(Now { ms, unix }, quiet != 0, out);
+    *the!(WAIT) = node().tick(Now { ms, unix }, quiet != 0, out);
     out.get().len() as u32
+}
+
+/// Milliseconds after the last `bbs_tick` until the next one is worth it, unless
+/// something is received before.
+#[no_mangle]
+pub extern "C" fn bbs_wait() -> u32 {
+    *the!(WAIT)
 }
 
 /// Call this for everybody who logs in, before passing on what they write.
