@@ -77,6 +77,14 @@ pub extern "C" fn bbs_tick(ms: u64, unix: u32, quiet: u32) -> u32 {
     out.get().len() as u32
 }
 
+/// This person proved to be the owner, or no longer is. `key` has 32 bytes.
+#[no_mangle]
+pub extern "C" fn bbs_owner(key: *const u8, is: u32) {
+    // SAFETY: the host passes a whole key.
+    let key = unsafe { &*(key as *const [u8; 32]) };
+    node().owner(key, is != 0, disk());
+}
+
 #[no_mangle]
 pub extern "C" fn bbs_output() -> *const u8 {
     the!(OUT).get().as_ptr()

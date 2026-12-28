@@ -856,6 +856,19 @@ impl Node {
         }
     }
 
+    /// This person proved to be the owner, or no longer is. For radios where
+    /// people log in with a password.
+    pub fn owner(&mut self, key: &[u8; 32], is: bool, disk: &mut impl Disk) {
+        let who = self.users.iter().take(self.user_count as usize).position(|u| u.key == *key);
+        let Some((i, u)) = who.and_then(|i| self.users.get_mut(i).map(|u| (i, u))) else { return };
+        if is {
+            u.level = SYSOP;
+        } else if u.level == SYSOP {
+            u.level = MEMBER;
+            self.save(disk, b'L', &[&[i as u8, MEMBER]]);
+        }
+    }
+
     /// Message layout: key prefix (6), path, type, time (4), text.
     fn incoming(&mut self, m: &[u8], now: Now, disk: &mut impl Disk) {
         let id = hash(self.seed, &[m.get(..6).unwrap_or(&[]), m.get(8..).unwrap_or(&[])]);
