@@ -10,133 +10,73 @@
 #pragma once
 
 #include <Arduino.h>
-#include <SPIFFS.h>
 #include <helpers/ArduinoSerialInterface.h>
 #include <target.h>
-#include "BbsUpdate.h"
 
 extern "C" {
+uint8_t *bbs_input();
 const uint8_t *bbs_output();
-uint32_t bbs_memory();
-void bbs_place(uint8_t *at);
-void bbs_start(uint32_t seed);
 uint32_t bbs_receive(uint32_t len, uint64_t ms, uint32_t unix_time);
 uint32_t bbs_tick(uint64_t ms, uint32_t unix_time, uint32_t quiet);
 uint32_t bbs_alive();
-uint32_t bbs_log_size();
-uint32_t bbs_compact(uint32_t most);
-uint32_t bbs_disk_read(uint32_t disk, uint32_t at, uint8_t *to, uint32_t len);
-uint32_t bbs_disk_write(uint32_t disk, uint32_t at, const uint8_t *from, uint32_t len);
 }
 
-static const char *const BBS_LOG = "/bbs.log";
-static const char *const BBS_NEW = "/bbs.new";
-static File bbs_files[2];
-
-// Survives a restart, but not a power cut
-RTC_NOINIT_ATTR static uint32_t bbs_tidy_failed;
-static const uint32_t TIDY_FAILED = 0x7D1FA11E;
-
-uint32_t bbs_disk_read(uint32_t disk, uint32_t at, uint8_t *to, uint32_t len) {
-  File &f = bbs_files[disk & 1];
-  return at < f.size() && f.seek(at) ? f.read(to, len) : 0;
-}
-
-uint32_t bbs_disk_write(uint32_t disk, uint32_t at, const uint8_t *from, uint32_t len) {
-  File &f = bbs_files[disk & 1];
-  if (!f.seek(at)) return 0;
-  uint32_t n = f.write(from, len);
-  f.flush();
-  return n;
-}
+// BbsHost: where the log lives, and other things that differ between chips
+#if defined(NRF52_PLATFORM)
+#include "BbsNrf52.h"
+#else
+#include "BbsEsp32.h"
+#endif
 
 class BbsInterface : public BaseSerialInterface {
   static const uint32_t APP_GONE_MS = 5 * 60 * 1000;
+  static const uint8_t FRAMES = 8;
 
   ArduinoSerialInterface _usb;
-  BbsUpdate _update;
+  BbsHost _host;
   uint8_t _out[512];
   size_t _len = 0, _pos = 0;
-  uint32_t _ticked = 0, _app_at = 0, _space = 0;
-  bool _app = false, _enabled = false, _skip_tidy = false;
+  // From the radio, until there is time for them. MeshCore calls writeFrame
+  // from deep within its own work, where little of the stack is left.
+  struct { uint8_t len, data[MAX_FRAME_SIZE]; } _in[FRAMES];
+  uint8_t _first = 0, _waiting = 0;
+  uint32_t _ticked = 0, _app_at = 0;
+  bool _app = false, _enabled = false;
 
-  static uint64_t now() { return esp_timer_get_time() / 1000; }
-
-  static void open(int i, const char *name) {
-    if (!SPIFFS.exists(name)) SPIFFS.open(name, "w").close();
-    bbs_files[i] = SPIFFS.open(name, "r+");
-  }
-
-  // Keep what the board wants to say until the firmware asks for it
+  // What the board wants to say, until the firmware asks for it
   void collect(uint32_t n) {
-    if (_pos == _len) _pos = _len = 0;
-    if (n <= sizeof(_out) - _len) {
-      memcpy(_out + _len, bbs_output(), n);
-      _len += n;
-    }
-  }
-
-  // While tidying there are two logs: at most half full plus two fifths
-  bool untidy() { return !bbs_trial && !_skip_tidy && bbs_log_size() > _space / 2; }
-
-  void tidy() {
-    SPIFFS.remove(BBS_NEW);
-    open(1, BBS_NEW);
-    bool ok = bbs_compact(_space / 5 * 2);
-    bbs_files[0].close();
-    bbs_files[1].close();
-    if (ok) {
-      SPIFFS.remove(BBS_LOG);
-      SPIFFS.rename(BBS_NEW, BBS_LOG);
-    }
-    // Rather run with a long log than restart forever
-    bbs_tidy_failed = ok ? 0 : TIDY_FAILED;
-    ESP.restart();
+    _pos = _len = 0;
+    if (n > sizeof(_out)) return;
+    memcpy(_out, bbs_output(), n);
+    _len = n;
   }
 
 public:
   void begin(Stream &usb) {
     _usb.begin(usb);
-    // Power failed between the last two steps of tidying
-    if (!SPIFFS.exists(BBS_LOG) && SPIFFS.exists(BBS_NEW)) SPIFFS.rename(BBS_NEW, BBS_LOG);
-    open(0, BBS_LOG);
-    _space = SPIFFS.totalBytes();
-    // The board is too large for the fast memory
-    void *at = heap_caps_aligned_calloc(8, 1, bbs_memory(), MALLOC_CAP_SPIRAM);
-    while (!at) {
-      Serial.println("NanoBBS needs a radio with extra RAM (PSRAM)");
-      delay(5000);
-    }
-    bbs_place((uint8_t *)at);
-    bbs_start(esp_random());
-    _update.begin();
-    _skip_tidy = bbs_tidy_failed == TIDY_FAILED;
-    bbs_tidy_failed = 0;
-    if (untidy()) tidy();
+    _host.begin();
   }
 
   void enable() override { _enabled = true; _usb.enable(); }
   void disable() override { _enabled = false; _usb.disable(); }
   bool isEnabled() const override { return _enabled; }
   bool isConnected() const override { return _enabled; }
-  bool isWriteBusy() const override { return _app ? _usb.isWriteBusy() : _pos < _len; }
+  // There is always room for a few more than one: not everybody asks first
+  bool isWriteBusy() const override { return _app ? _usb.isWriteBusy() : _waiting > FRAMES / 2; }
 
   // From the radio
   size_t writeFrame(const uint8_t src[], size_t len) override {
     if (_app) return _usb.writeFrame(src, len);
-    if (len == 0 || len > MAX_FRAME_SIZE) return 0;
-    uint8_t *in = bbs_input();
-    in[0] = '>';
-    in[1] = len;
-    in[2] = 0;
-    memcpy(in + 3, src, len);
-    collect(bbs_receive(len + 3, now(), rtc_clock.getCurrentTime()));
+    if (len == 0 || len > MAX_FRAME_SIZE || _waiting == FRAMES) return 0;
+    auto &f = _in[(_first + _waiting++) % FRAMES];
+    f.len = len;
+    memcpy(f.data, src, len);
     return len;
   }
 
   // To the radio
   size_t checkRecvFrame(uint8_t dest[]) override {
-    if (millis() > 60000 && bbs_alive()) bbs_trial_passed();
+    if (millis() > 60000 && bbs_alive()) _host.works();
     size_t n = _usb.checkRecvFrame(dest);
     if (n > 0) {
       _app = true;
@@ -144,14 +84,25 @@ public:
       return n;
     }
     if (_app) {
-      if (millis() - _app_at > APP_GONE_MS) ESP.restart();
+      if (millis() - _app_at > APP_GONE_MS) _host.restart();
       return 0;
+    }
+    if (_pos == _len && _waiting > 0) {
+      auto &f = _in[_first];
+      uint8_t *in = bbs_input();
+      in[0] = '>';
+      in[1] = f.len;
+      in[2] = 0;
+      memcpy(in + 3, f.data, f.len);
+      _first = (_first + 1) % FRAMES;
+      _waiting--;
+      collect(bbs_receive(in[1] + 3, _host.now(), rtc_clock.getCurrentTime()));
     }
     if (_pos == _len && millis() - _ticked >= 100) {
       _ticked = millis();
-      collect(bbs_tick(now(), rtc_clock.getCurrentTime(), 1));
-      if (!bbs_alive() || untidy()) ESP.restart();
-      _update.loop();
+      collect(bbs_tick(_host.now(), rtc_clock.getCurrentTime(), 1));
+      if (!bbs_alive() || _host.untidy()) _host.restart();
+      _host.loop();
     }
     if (_pos + 3 > _len) return 0;
     // Strip the '<' and length used on a real cable

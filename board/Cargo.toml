@@ -9,6 +9,7 @@ publish = false
 [features]
 # Room for more people and messages. The log format is the same.
 large = []
+medium = []
 # The `.UP` command, for radios that can receive an update over Wi-Fi
 updates = []
 

@@ -1,0 +1,275 @@
+//! The log on a bare flash chip, without a file system.
+//!
+//! Flash can only turn ones into zeros. Turning them back means erasing 4 KB,
+//! which slowly wears it out. So the chip is split in two halves. One holds the
+//! log, which only grows, and nothing is erased until it is nearly full. Then
+//! what is still needed goes to the other half. Its first bytes are written
+//! last, so a power failure at any moment leaves one good half.
+use crate::{copy, u32at, Disk, Node};
+use core::cell::RefCell;
+
+const SECTOR: u32 = 4096;
+const PAGE: usize = 256;
+const CACHE: usize = 1024;
+const NAME: &[u8; 8] = b"NanoBBS1";
+/// A record may end in bytes that look blank, but never in this many.
+const TAIL: u32 = 8;
+
+/// A flash chip. Positions and lengths are always multiples of 4, and buffers
+/// are aligned to 4 in memory. A write stays within one page of 256 bytes.
+pub trait Chip {
+    fn size(&self) -> u32;
+    fn read(&mut self, at: u32, buf: &mut [u8]) -> bool;
+    fn write(&mut self, at: u32, data: &[u8]) -> bool;
+    /// Erase the 4 KB that start here.
+    fn erase(&mut self, at: u32) -> bool;
+}
+
+#[derive(Clone)]
+#[repr(align(4))]
+struct Aligned<const N: usize>([u8; N]);
+
+#[derive(Clone)]
+pub struct Flash<C> {
+    chip: C,
+    /// Which half holds the log, and how often it has moved.
+    half: u8,
+    number: u32,
+    /// For each half, where the last byte that isn't blank ends.
+    end: [u32; 2],
+    page: Aligned<PAGE>,
+    /// Many records are read in a row, and asking the chip takes long.
+    cache: Aligned<CACHE>,
+    /// The position after the start of what is in the cache, or 0.
+    cached: u32,
+    failed: bool,
+}
+
+/// One half as a disk.
+struct Half<'a, 'b, C>(&'a RefCell<&'b mut Flash<C>>, u8);
+
+impl<C: Chip> Disk for Half<'_, '_, C> {
+    fn read(&mut self, at: u32, buf: &mut [u8]) -> usize {
+        self.0.try_borrow_mut().map_or(0, |mut f| f.read_half(self.1, at, buf))
+    }
+    fn write(&mut self, at: u32, data: &[u8]) -> bool {
+        self.0.try_borrow_mut().is_ok_and(|mut f| f.write_half(self.1, at, data))
+    }
+}
+
+/// The current log.
+impl<C: Chip> Disk for Flash<C> {
+    fn read(&mut self, at: u32, buf: &mut [u8]) -> usize {
+        self.read_half(self.half, at, buf)
+    }
+    fn write(&mut self, at: u32, data: &[u8]) -> bool {
+        self.write_half(self.half, at, data)
+    }
+}
+
+impl<C: Chip> Flash<C> {
+    /// All zeros, if the chip is.
+    pub const fn new(chip: C) -> Self {
+        Flash {
+            chip,
+            half: 0,
+            number: 0,
+            end: [0; 2],
+            page: Aligned([0; PAGE]),
+            cache: Aligned([0; CACHE]),
+            cached: 0,
+            failed: false,
+        }
+    }
+
+    /// Find the log, or start one. Whatever else was on the chip is lost.
+    pub fn open(&mut self) -> bool {
+        self.cached = 0;
+        self.failed = false;
+        if self.room() < 4 * SECTOR {
+            return false;
+        }
+        let (a, b) = (self.number_of(0), self.number_of(1));
+        self.half = (b > a) as u8;
+        self.number = a.max(b);
+        if self.number == 0 {
+            self.number = 1;
+            if !self.clear(0) || !self.sign(0, 1) {
+                return false;
+            }
+        }
+        // The log has no gaps, so its end can be found by halving
+        let (mut low, mut high) = (0, self.room() / CACHE as u32);
+        while low < high {
+            let middle = (low + high) / 2;
+            let Some(blank) = self.blank_from(self.start(self.half) + middle * CACHE as u32) else { return false };
+            (low, high) = if blank == 0 { (low, middle) } else { (middle + 1, high) };
+        }
+        let mut end = 0;
+        if low > 0 {
+            let last = (low - 1) * CACHE as u32;
+            let Some(n) = self.blank_from(self.start(self.half) + last) else { return false };
+            end = last + n;
+        }
+        self.set_end(self.half, end);
+        true
+    }
+
+    /// Time to `tidy`: nearly full, or something at the end is damaged.
+    pub fn untidy(&self, node: &Node) -> bool {
+        self.failed || node.log_size() > self.room() / 4 * 3 || self.end_of(self.half) > node.log_size()
+    }
+
+    /// Move what is still needed to the other half. Afterwards the board has to
+    /// `boot` again, also if this fails: then the old half still counts.
+    pub fn tidy(&mut self, node: &mut Node) -> bool {
+        let (old, new) = (self.half, 1 - self.half.min(1));
+        if !self.clear(new) {
+            return false;
+        }
+        self.failed = false;
+        let (most, number) = (self.room() / 2, self.number + 1);
+        let this = RefCell::new(&mut *self);
+        let moved = node.compact(&mut Half(&this, old), &mut Half(&this, new), most);
+        if !moved || self.failed || !self.sign(new, number) {
+            return false;
+        }
+        (self.half, self.number) = (new, number);
+        true
+    }
+
+    /// Bytes for the log in each half.
+    fn room(&self) -> u32 {
+        (self.chip.size() / 2 / SECTOR).saturating_sub(1) * SECTOR
+    }
+
+    fn start(&self, half: u8) -> u32 {
+        half as u32 * (self.room() + SECTOR) + SECTOR
+    }
+
+    fn end_of(&self, half: u8) -> u32 {
+        self.end.get(half as usize).copied().unwrap_or(0)
+    }
+
+    fn set_end(&mut self, half: u8, to: u32) {
+        if let Some(e) = self.end.get_mut(half as usize) {
+            *e = to;
+        }
+    }
+
+    /// Bring the part with this position into the cache.
+    fn load(&mut self, at: u32) -> bool {
+        let from = at / CACHE as u32 * CACHE as u32;
+        if self.cached != from + 1 {
+            self.cached = if self.chip.read(from, &mut self.cache.0) { from + 1 } else { 0 };
+        }
+        self.cached != 0
+    }
+
+    /// Where the blank rest of this part of the chip begins.
+    fn blank_from(&mut self, at: u32) -> Option<u32> {
+        self.load(at).then(|| self.cache.0.iter().rposition(|b| *b != 0xFF).map_or(0, |p| p as u32 + 1))
+    }
+
+    fn read_half(&mut self, half: u8, at: u32, buf: &mut [u8]) -> usize {
+        let start = self.start(half);
+        let most = (self.end_of(half) + TAIL).min(self.room()).saturating_sub(at) as usize;
+        let want = buf.len().min(most);
+        let mut done = 0;
+        while done < want {
+            let here = start + at + done as u32;
+            if !self.load(here) {
+                break;
+            }
+            let from = self.cache.0.get(here as usize % CACHE..).unwrap_or(&[]);
+            let n = from.len().min(want - done);
+            copy(buf.get_mut(done..want).unwrap_or(&mut []), from);
+            done += n;
+        }
+        done
+    }
+
+    /// The chip must be blank there, or the data all zeros.
+    fn write_half(&mut self, half: u8, at: u32, data: &[u8]) -> bool {
+        if at.saturating_add(data.len() as u32) > self.room() {
+            return false;
+        }
+        let start = self.start(half) + at;
+        let ok = self.put(start, data);
+        // Also after a failure: something may have been written
+        self.set_end(half, self.end_of(half).max(at + data.len() as u32));
+        self.failed |= !ok;
+        ok
+    }
+
+    fn put(&mut self, start: u32, data: &[u8]) -> bool {
+        let mut rest = data;
+        let mut at = start;
+        while !rest.is_empty() {
+            // Whole words within one page. Writing ones changes nothing
+            let lead = at as usize % 4;
+            let first = at - lead as u32;
+            let space = PAGE - first as usize % PAGE;
+            let (now, later) = rest.split_at_checked(space - lead).unwrap_or((rest, &[]));
+            self.page.0 = [0xFF; PAGE];
+            copy(self.page.0.get_mut(lead..).unwrap_or(&mut []), now);
+            let whole = (lead + now.len()).next_multiple_of(4);
+            if !self.page.0.get(..whole).is_some_and(|p| self.chip.write(first, p)) {
+                self.cached = 0;
+                return false;
+            }
+            at += now.len() as u32;
+            rest = later;
+        }
+        self.cached = 0;
+        // Did it really happen?
+        data.iter().zip(start..).all(|(b, at)| self.load(at) && self.cache.0.get(at as usize % CACHE) == Some(b))
+    }
+
+    /// Erase what isn't blank, the name first.
+    fn clear(&mut self, half: u8) -> bool {
+        let first = self.start(half) - SECTOR;
+        self.set_end(half, 0);
+        for i in 0..self.room() / SECTOR + 1 {
+            let sector = first + i * SECTOR;
+            if !self.blank(sector) {
+                self.cached = 0;
+                if !self.chip.erase(sector) || !self.blank(sector) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn blank(&mut self, sector: u32) -> bool {
+        (0..SECTOR / CACHE as u32).all(|i| self.blank_from(sector + i * CACHE as u32) == Some(0))
+    }
+
+    fn sign(&mut self, half: u8, number: u32) -> bool {
+        let at = self.start(half) - SECTOR;
+        let mut name = [0; 16];
+        copy(&mut name, NAME);
+        copy(name.get_mut(8..).unwrap_or(&mut []), &number.to_le_bytes());
+        copy(name.get_mut(12..).unwrap_or(&mut []), &(!number).to_le_bytes());
+        self.put(at, &name)
+    }
+
+    /// The number of the log in this half, or 0 if there is none.
+    fn number_of(&mut self, half: u8) -> u32 {
+        let at = self.start(half) - SECTOR;
+        if !self.load(at) {
+            return 0;
+        }
+        let name = self.cache.0.get(at as usize % CACHE..).unwrap_or(&[]);
+        let number = u32at(name, 8);
+        if name.starts_with(NAME) && u32at(name, 12) == !number { number } else { 0 }
+    }
+}
+
+#[cfg(test)]
+impl<C> Flash<C> {
+    pub fn chip(&mut self) -> &mut C {
+        &mut self.chip
+    }
+}

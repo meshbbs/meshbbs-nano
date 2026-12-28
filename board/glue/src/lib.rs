@@ -5,14 +5,7 @@
 #![no_std]
 
 use core::ptr::addr_of_mut;
-use board::{Buf, Disk, Node, Now};
-
-#[cfg_attr(target_arch = "wasm32", link(wasm_import_module = "env"))]
-extern "C" {
-    /// Disk 0 is the log. Disk 1 is the new, empty one while tidying up.
-    fn bbs_disk_read(disk: u32, at: u32, to: *mut u8, len: u32) -> u32;
-    fn bbs_disk_write(disk: u32, at: u32, from: *const u8, len: u32) -> u32;
-}
+use board::{Buf, Node, Now};
 
 /// If any code path could panic, linking fails on this name.
 #[panic_handler]
@@ -22,18 +15,6 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
         fn this_program_could_panic() -> !;
     }
     unsafe { this_program_could_panic() }
-}
-
-struct Host(u32);
-
-impl Disk for Host {
-    fn read(&mut self, at: u32, buf: &mut [u8]) -> usize {
-        // SAFETY: the host fills at most `len` bytes. Clamped in case it lies.
-        unsafe { (bbs_disk_read(self.0, at, buf.as_mut_ptr(), buf.len() as u32) as usize).min(buf.len()) }
-    }
-    fn write(&mut self, at: u32, data: &[u8]) -> bool {
-        unsafe { bbs_disk_write(self.0, at, data.as_ptr(), data.len() as u32) == data.len() as u32 }
-    }
 }
 
 const INPUT: usize = 512;
@@ -71,11 +52,6 @@ pub extern "C" fn bbs_place(at: *mut u8) {
     unsafe { PLACE = at as *mut Node }
 }
 
-#[no_mangle]
-pub extern "C" fn bbs_start(seed: u32) {
-    node().boot(&mut Host(0), seed);
-}
-
 /// Where to put received bytes: 512 at most.
 #[no_mangle]
 pub extern "C" fn bbs_input() -> *mut u8 {
@@ -88,7 +64,7 @@ pub extern "C" fn bbs_receive(len: u32, ms: u64, unix: u32) -> u32 {
     let out = the!(OUT);
     out.clear();
     let data = the!(IN).get(..len as usize).unwrap_or(&[]);
-    node().receive(data, Now { ms, unix }, &mut Host(0), out);
+    node().receive(data, Now { ms, unix }, disk(), out);
     out.get().len() as u32
 }
 
@@ -122,12 +98,16 @@ pub extern "C" fn bbs_memory() -> u32 {
     core::mem::size_of::<Node>() as u32
 }
 
-/// Copy what is still needed from disk 0 to disk 1, `most` bytes of it. The
-/// host then swaps them.
-#[no_mangle]
-pub extern "C" fn bbs_compact(most: u32) -> u32 {
-    node().compact(&mut Host(0), &mut Host(1), most) as u32
-}
+// Where the log lives
+
+#[cfg(not(feature = "flash"))]
+mod files;
+#[cfg(not(feature = "flash"))]
+use files::disk;
+#[cfg(feature = "flash")]
+mod chip;
+#[cfg(feature = "flash")]
+use chip::disk;
 
 // For hosts that can receive an update
 

@@ -6,13 +6,22 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-/// `large` is for Linux and for radios with extra RAM. `MESSAGES` is how many
-/// stay readable: older ones fall off the end.
-#[cfg(not(feature = "large"))]
+pub mod flash;
+
+/// `large` is for Linux and for radios with extra RAM, `medium` for radios with
+/// 256 KB in all. `MESSAGES` is how many stay readable: older ones fall off the
+/// end.
+#[cfg(not(any(feature = "large", feature = "medium")))]
 mod size {
     pub const USERS: usize = 128;
     pub const MESSAGES: usize = 1024;
     pub const BYTES: usize = 40 * 1024;
+}
+#[cfg(all(feature = "medium", not(feature = "large")))]
+mod size {
+    pub const USERS: usize = 250;
+    pub const MESSAGES: usize = 4096;
+    pub const BYTES: usize = 84 * 1024;
 }
 #[cfg(feature = "large")]
 mod size {
@@ -213,18 +222,11 @@ fn airtime(len: usize, sf: u8, bw: u32) -> u32 {
     ((preamble + 13 + blocks * 8) as u64 * sym_us as u64 / 1000) as u32 + 1
 }
 
-/// Overwrite a record with zeros, keeping its length and the start of its body.
-fn wipe(disk: &mut impl Disk, at: u32, kind: u8, keep: &[u8]) -> bool {
-    let mut head = [0u8; 3];
+/// Overwrite a whole record with zeros. Bare flash can do that too.
+fn wipe(disk: &mut impl Disk, at: u32) -> bool {
+    let mut head = [0u8; 2];
     disk.read(at, &mut head);
-    let len = byte(&head, 1) as usize;
-    let mut rec = Buf::<260>::new();
-    rec.put(&[MARK, len as u8, kind]);
-    rec.put(keep);
-    while rec.n < len + 3 && rec.put(&[0]) {}
-    let sum = crc(rec.get()).to_le_bytes();
-    rec.put(&sum);
-    disk.write(at, rec.get())
+    disk.write(at, [0u8; 260].get(..byte(&head, 1) as usize + 5).unwrap_or(&[]))
 }
 
 // State
@@ -429,8 +431,11 @@ impl Node {
                     at += len as u32 + 2;
                     self.log_end = at;
                 }
-                // Damaged: look for the next good record
-                None => at += 1,
+                // Deleted or damaged: look for the next good record
+                None => {
+                    let next = rec.get(1..n).and_then(|r| r.iter().position(|c| *c == MARK));
+                    at += next.map_or(n, |p| p + 1) as u32;
+                }
             }
         }
     }
@@ -462,11 +467,16 @@ impl Node {
                     *m = u32at(b, 2).max(*m);
                 }
             }
-            b'P' | b'X' => {
+            // A post, a deleted one, or just the last number
+            b'P' | b'X' | b'N' => {
                 let id = u32at(b, 0);
                 self.last_id = self.last_id.max(id);
-                if let (b'P', Some(m)) = (kind, self.messages.get_mut(id as usize % MESSAGES)) {
-                    *m = Message { id, at, room: byte(b, 4), from: byte(b, 5), to: byte(b, 6) };
+                match self.messages.get_mut(id as usize % MESSAGES) {
+                    Some(m) if kind == b'P' => {
+                        *m = Message { id, at, room: byte(b, 4), from: byte(b, 5), to: byte(b, 6) };
+                    }
+                    Some(m) if kind == b'X' && m.id == id => m.from = NOBODY,
+                    _ => {}
                 }
             }
             _ => {}
@@ -524,7 +534,7 @@ impl Node {
             }
         }
         // Numbers are never used twice, even if the newest message was deleted
-        ok &= self.save(new, b'X', &[&self.last_id.to_le_bytes()]);
+        ok &= self.save(new, b'N', &[&self.last_id.to_le_bytes()]);
         let mut first = self.last_id + 1;
         let mut size = self.log_end;
         while first > self.last_id.saturating_sub(MESSAGES as u32) + 1 {
@@ -1215,13 +1225,7 @@ impl Node {
 
     /// Overwrites the text in the log, so deleted really means gone.
     fn erase(&mut self, m: &Message, disk: &mut impl Disk) -> bool {
-        if !wipe(disk, m.at, b'X', &m.id.to_le_bytes()) {
-            return false;
-        }
-        if let Some(x) = self.messages.get_mut(m.id as usize % MESSAGES) {
-            x.from = NOBODY;
-        }
-        true
+        self.save(disk, b'X', &[&m.id.to_le_bytes()]) && wipe(disk, m.at)
     }
 
     // Network statistics: adverts from repeaters and room servers only

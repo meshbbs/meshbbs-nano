@@ -12,7 +12,10 @@ doctest = false
 
 [features]
 large = ["board/large"]
+medium = ["board/medium"]
 updates = ["board/updates"]
+# The log goes straight onto a flash chip, for radios without a file system for it
+flash = []
 
 [dependencies]
 board = { path = ".." }

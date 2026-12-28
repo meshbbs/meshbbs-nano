@@ -2,6 +2,7 @@
 //! and a lot of rubbish. Debug builds also stop on any arithmetic overflow.
 
 use super::*;
+use crate::flash::{Chip, Flash};
 use std::collections::{HashSet, VecDeque};
 
 #[derive(Clone, Default)]
@@ -9,16 +10,87 @@ struct Mem {
     data: Vec<u8>,
     /// Bytes that can still be written before the power fails.
     power: Option<usize>,
+    /// The same on a bare flash chip.
+    flash: Option<Flash<Sim>>,
+}
+
+/// A small chip that behaves like a real one, and complains if misused.
+#[derive(Clone)]
+struct Sim {
+    data: Vec<u8>,
+    power: Option<usize>,
+    erased: Vec<u32>,
+}
+
+impl Sim {
+    /// Whether there is still power for one more step.
+    fn on(&mut self) -> bool {
+        self.power = self.power.map(|p| p.saturating_sub(1));
+        self.power != Some(0)
+    }
+}
+
+fn whole(at: usize, buf: &[u8]) -> bool {
+    [at, buf.len(), buf.as_ptr() as usize].iter().all(|n| n.is_multiple_of(4))
+}
+
+impl Chip for Sim {
+    fn size(&self) -> u32 {
+        self.data.len() as u32
+    }
+    fn read(&mut self, at: u32, buf: &mut [u8]) -> bool {
+        assert!(whole(at as usize, buf));
+        buf.copy_from_slice(&self.data[at as usize..][..buf.len()]);
+        self.power != Some(0)
+    }
+    fn write(&mut self, at: u32, data: &[u8]) -> bool {
+        assert!(whole(at as usize, data) && !data.is_empty());
+        assert_eq!(at as usize / 256, (at as usize + data.len() - 1) / 256, "one page at a time");
+        for (i, b) in data.iter().enumerate() {
+            if !self.on() {
+                return false;
+            }
+            self.data[at as usize + i] &= b;
+        }
+        true
+    }
+    fn erase(&mut self, at: u32) -> bool {
+        assert_eq!(at % 4096, 0);
+        self.erased[at as usize / 4096] += 1;
+        // Halfway through, anything can be there
+        for i in 0..4 {
+            if !self.on() {
+                return false;
+            }
+            self.data[at as usize..][i * 1024..][..1024].fill(if i == 2 { 0xA7 } else { 0xFF });
+        }
+        self.data[at as usize..][..4096].fill(0xFF);
+        true
+    }
+}
+
+impl Mem {
+    /// A chip that was used for something else before.
+    fn chip(sectors: usize) -> Mem {
+        let data = (0..sectors * 4096).map(|i| (i * 7 + i / 300) as u8).collect();
+        Mem { flash: Some(Flash::new(Sim { data, power: None, erased: vec![0; sectors] })), ..Mem::default() }
+    }
 }
 
 impl Disk for Mem {
     fn read(&mut self, at: u32, buf: &mut [u8]) -> usize {
+        if let Some(f) = &mut self.flash {
+            return f.read(at, buf);
+        }
         let d = self.data.get(at as usize..).unwrap_or(&[]);
         let n = d.len().min(buf.len());
         buf[..n].copy_from_slice(&d[..n]);
         n
     }
     fn write(&mut self, at: u32, data: &[u8]) -> bool {
+        if let Some(f) = &mut self.flash {
+            return f.write(at, data);
+        }
         let n = self.power.map_or(data.len(), |p| p.min(data.len()));
         self.power = self.power.map(|p| p - n);
         let end = at as usize + n;
@@ -65,14 +137,35 @@ impl World {
             flood: 0,
             adverts: 0,
         };
-        w.n.boot(&mut w.disk, 7);
-        w.pass(1);
+        w.boot();
         w
+    }
+
+    /// What radio firmware does when it starts.
+    fn boot(&mut self) {
+        if let Some(mut f) = self.disk.flash.take() {
+            assert!(f.open(), "the chip works");
+            self.n.boot(&mut f, 7);
+            if f.untidy(&self.n) {
+                assert!(f.tidy(&mut self.n), "tidied");
+                *self.n = Node::new();
+                self.n.boot(&mut f, 7);
+                assert!(!f.untidy(&self.n));
+            }
+            self.disk.flash = Some(f);
+        } else {
+            self.n.boot(&mut self.disk, 7);
+        }
+        self.pass(1);
     }
 
     /// alice owns the board, bob and carol are members. Keys 1 to 3.
     fn new() -> World {
-        let mut w = World::on(Mem::default());
+        World::members(Mem::default())
+    }
+
+    fn members(disk: Mem) -> World {
+        let mut w = World::on(disk);
         for (n, m) in [(1, "REGISTER alice"), (2, "register Bob"), (3, "!REGISTER carol"), (1, "V bob"), (1, "V carol")] {
             w.dm(n, m);
         }
@@ -303,7 +396,7 @@ fn power_failure_at_any_moment() {
     w.dm(1, "E first");
     let safe = w.disk.clone();
     for power in 0..40 {
-        let mut w = World::on(Mem { data: safe.data.clone(), power: Some(power) });
+        let mut w = World::on(Mem { data: safe.data.clone(), power: Some(power), flash: None });
         let posted = w.dm(2, "E second").contains("Posted");
         w.disk.power = None;
         let mut w = w.restart();
@@ -314,7 +407,7 @@ fn power_failure_at_any_moment() {
     }
     // Also while overwriting a deleted message
     for power in 0..30 {
-        let mut w = World::on(Mem { data: safe.data.clone(), power: Some(power) });
+        let mut w = World::on(Mem { data: safe.data.clone(), power: Some(power), flash: None });
         w.dm(1, "D 1");
         w.disk.power = None;
         let mut w = w.restart();
@@ -606,7 +699,7 @@ fn rubbish() {
     // Random bytes as a log
     for _ in 0..300 {
         let data = (0..rnd(3_000)).map(|_| if rnd(4) == 0 { MARK } else { rnd(256) as u8 }).collect();
-        World::on(Mem { data, power: None }).dm(1, "REGISTER alice");
+        World::on(Mem { data, power: None, flash: None }).dm(1, "REGISTER alice");
     }
 }
 
@@ -690,4 +783,100 @@ fn text_stays_on_its_line() {
     }
     let fine = "zażółć 🦀 👩\u{200d}🚀 “…” \u{a0}№ ا";
     assert_eq!(clean(fine.as_bytes()).get(), fine.as_bytes());
+}
+
+fn post(w: &mut World, text: &str) -> bool {
+    let (before, mut out) = (w.n.last_id, Buf::new());
+    w.n.post(1, LOBBY, text.as_bytes(), w.now, &mut w.disk, &mut out);
+    w.n.last_id > before
+}
+
+#[test]
+fn a_bare_flash_chip_works_like_a_file() {
+    let mut w = World::members(Mem::chip(32));
+    w.dm(1, ".C Net");
+    w.dm(2, "E one");
+    w.dm(1, "E secret two");
+    w.dm(1, "E three");
+    w.dm(3, "N");
+    w.dm(1, "D 2");
+    let mut last = 3;
+    for round in 0..12 {
+        w = w.restart();
+        assert_eq!(w.n.last_id, last, "{round}");
+        assert_eq!(w.dm(3, "K").contains("1 Lobby<\n"), round == 0, "carol had read everything at first");
+        assert!(w.dm(2, "K").contains("3 Net"));
+        // More than fits in one half, so it moves to the other one and back
+        for i in 0..400 {
+            if w.disk.flash.as_ref().is_some_and(|f| f.untidy(&w.n)) {
+                w = w.restart();
+            }
+            assert!(post(&mut w, &format!("round {round} post {i} {}", "x".repeat(i % 90))));
+            last += 1;
+        }
+        assert!(w.dm(1, "R").contains(&format!("round {round} post 399")));
+    }
+    let chip = w.disk.flash.as_mut().map(|f| f.chip().clone()).unwrap();
+    assert!(!chip.data.windows(10).any(|x| x == b"secret two"));
+    assert!(chip.erased.iter().all(|n| (1..=12).contains(n)), "{:?}", chip.erased);
+}
+
+#[test]
+fn a_deleted_message_is_gone_from_the_chip_at_once() {
+    let mut w = World::members(Mem::chip(32));
+    w.dm(1, "E remember this");
+    w.dm(1, "E forget this");
+    let has = |w: &mut World, t: &[u8]| w.disk.flash.as_mut().unwrap().chip().data.windows(t.len()).any(|x| x == t);
+    assert!(has(&mut w, b"forget this"));
+    w.dm(1, "D 2");
+    assert!(!has(&mut w, b"forget this") && has(&mut w, b"remember this"));
+    let mut w = w.restart();
+    assert!(w.dm(2, "N").contains("remember") && w.dm(2, "E next").contains("#3"));
+}
+
+/// Cut the power after every step of posting, deleting, reading and tidying.
+#[test]
+fn a_chip_survives_power_failure_at_any_moment() {
+    let mut w = World::members(Mem::chip(10));
+    for i in 0..3 {
+        post(&mut w, &format!("old {i}"));
+    }
+    let safe = w.disk.clone();
+    let mut finished = false;
+    let mut power = 1;
+    while !finished {
+        let mut w = World::on(safe.clone());
+        w.disk.flash.as_mut().unwrap().chip().power = Some(power);
+        let second = w.dm(2, "E second").contains("Posted");
+        let deleted = w.dm(1, "D 2").contains("eleted");
+        // The board restarts to tidy up
+        let mut node = Box::new(Node::new());
+        let mut f = w.disk.flash.take().unwrap();
+        let tidied = f.open() && {
+            node.boot(&mut f, 7);
+            f.tidy(&mut node)
+        };
+        f.chip().power = None;
+        finished = tidied && f.chip().power.is_none() && power > 20_000;
+        let mut w = World::on(Mem { flash: Some(f), ..Mem::default() });
+        let all = w.dm(3, "R 9");
+        assert!(all.contains("old 0") && all.contains("old 2"), "{power}: {all}");
+        assert!(!second || all.contains("second"), "{power}: {all}");
+        assert!(!deleted || !all.contains("old 1"), "{power}: {all}");
+        assert!(w.dm(3, "E third").contains("Posted"), "{power}");
+        assert!(w.restart().dm(2, "R").contains("third"), "{power}");
+        power += if power < 600 { 1 } else { 37 };
+        finished |= tidied && power > 600;
+    }
+}
+
+#[test]
+fn a_broken_chip_is_noticed() {
+    let mut w = World::members(Mem::chip(16));
+    // From here on it forgets what it is told
+    w.disk.flash.as_mut().unwrap().chip().power = Some(1);
+    assert!(!w.dm(1, "E lost").contains("Posted"));
+    let mut f = w.disk.flash.take().unwrap();
+    assert!(f.untidy(&w.n) && !f.tidy(&mut w.n));
+    assert!(!Flash::new(Sim { data: vec![0; 8192], power: None, erased: vec![0; 2] }).open(), "too small");
 }

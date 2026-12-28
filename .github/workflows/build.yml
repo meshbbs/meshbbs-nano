@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        size: ["", "--features large"]
+        size: ["", "--features medium", "--features large"]
     defaults:
       run:
         working-directory: board
@@ -70,6 +70,10 @@ jobs:
   firmware:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: [esp32, nrf52]
     env:
       # The weekly run tries the newest MeshCore, everything else the known one
       MESHCORE: ${{ github.event_name == 'schedule' && 'origin/main' || '' }}
@@ -80,33 +84,40 @@ jobs:
           python-version: "3.13"
       - run: pip install platformio==6.2.0
       - uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
+        if: matrix.chip == 'esp32'
         with:
           buildtargets: esp32s3
           ldproxy: false
           default: false
+      - run: rustup toolchain install stable --profile minimal --target thumbv7em-none-eabihf
+        if: matrix.chip == 'nrf52'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.platformio
-          key: platformio-${{ hashFiles('firmware/build.sh', 'firmware/nanobbs.ini') }}
-          restore-keys: platformio-
-      - run: firmware/build.sh
+          key: platformio-${{ matrix.chip }}-${{ hashFiles('firmware/build.sh', 'firmware/nanobbs.ini') }}
+          restore-keys: platformio-${{ matrix.chip }}-
+      - run: firmware/build.sh ${{ matrix.chip }}
       - run: |
           mkdir out
-          cd firmware/build/meshcore/.pio/build
-          cp nanobbs_xiao_s3_wio/firmware.bin $GITHUB_WORKSPACE/out/nanobbs-xiao-s3.bin
-          cp nanobbs_xiao_s3_wio/firmware-merged.bin $GITHUB_WORKSPACE/out/nanobbs-xiao-s3-full.bin
-          cp nanobbs_repeater_xiao_s3_wio/firmware.bin $GITHUB_WORKSPACE/out/nanobbs-repeater-xiao-s3.bin
-          cp nanobbs_repeater_xiao_s3_wio/firmware-merged.bin $GITHUB_WORKSPACE/out/nanobbs-repeater-xiao-s3-full.bin
-          cd $GITHUB_WORKSPACE
-          tools/licenses.sh firmware/build > out/THIRD-PARTY.txt
+          B=firmware/build/meshcore/.pio/build
+          if [ ${{ matrix.chip }} = esp32 ]; then
+            cp $B/nanobbs_xiao_s3_wio/firmware.bin out/nanobbs-xiao-s3.bin
+            cp $B/nanobbs_xiao_s3_wio/firmware-merged.bin out/nanobbs-xiao-s3-full.bin
+            cp $B/nanobbs_repeater_xiao_s3_wio/firmware.bin out/nanobbs-repeater-xiao-s3.bin
+            cp $B/nanobbs_repeater_xiao_s3_wio/firmware-merged.bin out/nanobbs-repeater-xiao-s3-full.bin
+            # An update has to fit in one of the two slots of 1.875 MB
+            for f in out/nanobbs-xiao-s3.bin out/nanobbs-repeater-xiao-s3.bin; do
+              test "$(stat -c %s $f)" -lt 1966080
+            done
+          else
+            cp $B/nanobbs_wio_l1/firmware.uf2 out/nanobbs-wio-l1.uf2
+            cp $B/nanobbs_repeater_wio_l1/firmware.uf2 out/nanobbs-repeater-wio-l1.uf2
+          fi
+          tools/licenses.sh ${{ matrix.chip }} firmware/build > out/THIRD-PARTY-${{ matrix.chip }}.txt
           ls -l out
-          # An update has to fit in one of the two slots of 1.875 MB
-          for f in out/nanobbs-xiao-s3.bin out/nanobbs-repeater-xiao-s3.bin; do
-            test "$(stat -c %s $f)" -lt 1966080
-          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: firmware
+          name: firmware-${{ matrix.chip }}
           path: out/
 
   release:
@@ -125,6 +136,6 @@ jobs:
           cd out
           sha256sum * > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            --notes "Not tried on a real radio yet. The full files are for the first installation and erase the radio. The others are for updates with .UP."
+            --notes "Not tried on a real radio yet. XIAO: the full files are for the first installation and erase the radio, the others are for updates with .UP. Wio Tracker L1: one file for both."
         env:
           GH_TOKEN: ${{ github.token }}
