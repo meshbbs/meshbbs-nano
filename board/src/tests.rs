@@ -463,6 +463,26 @@ fn a_copied_key_prefix_locks_the_door() {
 }
 
 #[test]
+fn being_the_owner_ends_where_it_began() {
+    let mut w = World::new();
+    w.dm(1, "BAN carol");
+    for n in [2, 3] {
+        w.n.login(&[n; 32], true);
+        assert!(w.dm(n, "H").contains("announce"));
+        w.n.login(&[n; 32], false);
+    }
+    assert!(w.dm(2, "H").starts_with("K rooms") && !w.dm(2, "H").contains("announce"));
+    assert_eq!(w.dm(3, "H"), "", "still banned");
+    let mut w = w.restart();
+    assert!(!w.dm(2, "H").contains("announce"));
+    // Somebody whose key only starts the same locks the door, as anywhere else
+    let mut key = [2; 32];
+    key[31] = 9;
+    w.n.login(&key, false);
+    assert_eq!(w.dm(2, "K"), "");
+}
+
+#[test]
 fn only_the_right_receipt_marks_as_read() {
     let mut w = World::new();
     w.dm(1, "E the only copy");

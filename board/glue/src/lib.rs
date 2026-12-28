@@ -77,12 +77,13 @@ pub extern "C" fn bbs_tick(ms: u64, unix: u32, quiet: u32) -> u32 {
     out.get().len() as u32
 }
 
-/// This person proved to be the owner, or no longer is. `key` has 32 bytes.
+/// Call this for everybody who logs in, before passing on what they write.
+/// `key` has 32 bytes, `owner` is 1 if they proved to be the owner.
 #[no_mangle]
-pub extern "C" fn bbs_owner(key: *const u8, is: u32) {
+pub extern "C" fn bbs_login(key: *const u8, owner: u32) {
     // SAFETY: the host passes a whole key.
     let key = unsafe { &*(key as *const [u8; 32]) };
-    node().owner(key, is != 0, disk());
+    node().login(key, owner != 0);
 }
 
 #[no_mangle]

@@ -236,10 +236,22 @@ struct User {
     key: [u8; 32],
     name: [u8; 12],
     level: u8,
+    /// What the owner is without being the owner. The log only knows this one.
+    was: u8,
     room: u8,
     /// Another key with the same first six bytes was seen: we can no longer
     /// tell the two apart, so neither gets in.
     clash: bool,
+}
+
+impl User {
+    fn own(&mut self, is: bool) {
+        if is && self.level != SYSOP {
+            (self.was, self.level) = (self.level, SYSOP);
+        } else if !is && self.level == SYSOP {
+            self.level = self.was;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -347,7 +359,7 @@ pub struct Node {
 impl Node {
     /// All zeros, so it takes no space in the program file. `boot` does the rest.
     pub const fn new() -> Node {
-        const USER: User = User { key: [0; 32], name: [0; 12], level: BANNED, room: LOBBY, clash: false };
+        const USER: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false };
         const MESSAGE: Message = Message { id: 0, at: 0, room: 0, from: 0, to: 0 };
         const OUT: Out = Out {
             to: [0; 32], text: Buf::new(), user: 0, room: 0, read: 0, more: false, report: false,
@@ -844,11 +856,14 @@ impl Node {
         if f.len() < 33 {
             return;
         }
-        let key = key_at(f, 1);
+        self.known(&key_at(f, 1), owner.then_some(true));
+    }
+
+    fn known(&mut self, key: &[u8; 32], owner: Option<bool>) {
         for u in self.users.iter_mut().take(self.user_count as usize) {
-            if u.key == key {
-                if owner {
-                    u.level = SYSOP;
+            if u.key == *key {
+                if let Some(is) = owner {
+                    u.own(is);
                 }
             } else if u.key.get(..6) == key.get(..6) {
                 u.clash = true;
@@ -856,17 +871,10 @@ impl Node {
         }
     }
 
-    /// This person proved to be the owner, or no longer is. For radios where
-    /// people log in with a password.
-    pub fn owner(&mut self, key: &[u8; 32], is: bool, disk: &mut impl Disk) {
-        let who = self.users.iter().take(self.user_count as usize).position(|u| u.key == *key);
-        let Some((i, u)) = who.and_then(|i| self.users.get_mut(i).map(|u| (i, u))) else { return };
-        if is {
-            u.level = SYSOP;
-        } else if u.level == SYSOP {
-            u.level = MEMBER;
-            self.save(disk, b'L', &[&[i as u8, MEMBER]]);
-        }
+    /// For radios where people log in: call this for everybody who does, before
+    /// passing on what they write. `owner` if they proved to be the owner.
+    pub fn login(&mut self, key: &[u8; 32], owner: bool) {
+        self.known(key, Some(owner));
     }
 
     /// Message layout: key prefix (6), path, type, time (4), text.
@@ -1006,7 +1014,7 @@ impl Node {
         } else if let Some(u) = self.users.get_mut(place as usize) {
             (u.room, u.clash) = (LOBBY, false);
             if self.held_owner {
-                u.level = SYSOP;
+                u.own(true);
                 r.put(b"Welcome, sysop. H = help");
             } else {
                 r.put(b"Welcome! An aide must approve you first.");
