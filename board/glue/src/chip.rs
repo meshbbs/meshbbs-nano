@@ -44,6 +44,9 @@ pub extern "C" fn bbs_open(seed: u32) -> u32 {
     if !disk().open() {
         return 0;
     }
+    // May not be the first time.
+    // SAFETY: a new board is all zeros. It is too large for the stack.
+    unsafe { core::ptr::write_bytes(node() as *mut Node, 0, 1) };
     node().boot(disk(), seed);
     if disk().untidy(node()) {
         unsafe { GAVE_UP = !disk().tidy(node()) };
