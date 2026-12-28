@@ -14,23 +14,25 @@ pub mod flash;
 #[cfg(not(any(feature = "large", feature = "medium")))]
 mod size {
     pub const USERS: usize = 128;
+    pub const ROOMS: usize = 8;
     pub const MESSAGES: usize = 1024;
-    pub const BYTES: usize = 40 * 1024;
+    pub const BYTES: usize = 36 * 1024;
 }
 #[cfg(all(feature = "medium", not(feature = "large")))]
 mod size {
     pub const USERS: usize = 250;
+    pub const ROOMS: usize = 16;
     pub const MESSAGES: usize = 4096;
     pub const BYTES: usize = 84 * 1024;
 }
 #[cfg(feature = "large")]
 mod size {
     pub const USERS: usize = 250;
+    pub const ROOMS: usize = 16;
     pub const MESSAGES: usize = 8192;
     pub const BYTES: usize = 160 * 1024;
 }
 pub use size::*;
-pub const ROOMS: usize = 16;
 const QUEUE: usize = 12;
 const PART: usize = 150;
 const REPLY: usize = PART * 3;
