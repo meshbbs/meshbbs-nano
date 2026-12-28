@@ -1223,7 +1223,8 @@ impl Node {
         }
     }
 
-    /// Overwrites the text in the log, so deleted really means gone.
+    /// Overwrites the text in the log, so deleted means gone, unless a file system
+    /// below keeps old bytes.
     fn erase(&mut self, m: &Message, disk: &mut impl Disk) -> bool {
         self.save(disk, b'X', &[&m.id.to_le_bytes()]) && wipe(disk, m.at)
     }
