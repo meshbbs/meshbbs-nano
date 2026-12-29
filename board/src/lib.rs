@@ -42,6 +42,10 @@ const AIR_REFILL: u64 = 40;
 /// Commands per person per minute, and welcomes to strangers per hour.
 const CALLS: u8 = 10;
 const WELCOMES: u8 = 12;
+/// The sysop's own words for newcomers. How to join has to fit after them.
+const GREETING: usize = 100;
+const JOIN: &[u8] = b"New here? Write REGISTER and a name";
+const _: () = assert!(GREETING + 1 + JOIN.len() <= PART);
 /// Where people log in, they get what they missed: for this many minutes after
 /// the last sign of life, and this many messages before they have to ask.
 const HERE: u32 = 30;
@@ -360,6 +364,7 @@ pub struct Node {
     /// The last entry is shared by everyone without an account.
     calls: [u8; USERS + 1],
     welcomes: u8,
+    greeting: Buf<GREETING>,
 
     /// People log in here, as in MeshCore's rooms, so posts can come to them.
     hall: bool,
@@ -438,6 +443,7 @@ impl Node {
             minute: 0,
             calls: [0; USERS + 1],
             welcomes: 0,
+            greeting: Buf::new(),
             hall: false,
             here: [0; USERS],
             helping: [0; USERS],
@@ -1061,11 +1067,27 @@ impl Node {
         }
     }
 
+    /// The sysop's own words for newcomers, 100 bytes at most. A new board has
+    /// none, so call this after every start.
+    pub fn greet(&mut self, text: &[u8]) {
+        self.greeting.clear();
+        self.greeting.put(clean(text).get().trim_ascii());
+    }
+
     /// Limited, so two bots can't greet each other forever.
     fn welcome(&mut self, key: &[u8; 32]) {
         if self.welcomes < WELCOMES {
             self.welcomes += 1;
-            self.reply(key, b"New here? Write REGISTER and a name, like REGISTER anna", ANSWER);
+            let mut r = Buf::<PART>::new();
+            if self.greeting.n > 0 {
+                r.put(self.greeting.get());
+                r.put(b"\n");
+                r.put(JOIN);
+            } else {
+                r.put(JOIN);
+                r.put(b", like REGISTER anna");
+            }
+            self.reply(key, r.get(), ANSWER);
         }
     }
 

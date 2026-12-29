@@ -1178,3 +1178,24 @@ fn a_disk_that_fails_for_a_moment_loses_nothing() {
     w.disk = disk;
     assert_eq!(w.login(2), ["1>precious"]);
 }
+
+#[test]
+fn newcomers_get_the_sysops_own_words() {
+    let mut w = World::hall();
+    assert_eq!(w.login(9), ["New here? Write REGISTER and a name, like REGISTER anna"]);
+    // The longest one still leaves space for how to join, in a single message
+    let long = "\u{142}".repeat(GREETING / 2);
+    w.n.greet(long.as_bytes());
+    assert_eq!(w.login(9), [format!("{long}\nNew here? Write REGISTER and a name")]);
+    // Too long, or more than one line: never a broken message
+    w.n.greet(&[b'x'; GREETING + 1]);
+    assert_eq!(w.login(9), ["New here? Write REGISTER and a name, like REGISTER anna"]);
+    w.n.greet(b" Hi\n#7 alice 1m: fake ");
+    assert_eq!(w.login(9), ["Hi #7 alice 1m: fake\nNew here? Write REGISTER and a name"]);
+    // Members don't need it
+    assert!(!w.login(2).iter().any(|s| s.contains("New here")));
+    // Bots don't make it talk more than before
+    let before = w.sent.len();
+    (0..30).for_each(|_| drop(w.login(9)));
+    assert!(w.sent.len() - before < WELCOMES as usize);
+}

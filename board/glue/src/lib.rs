@@ -97,6 +97,13 @@ pub extern "C" fn bbs_login(key: *const u8, owner: u32) {
     node().login(key, owner != 0);
 }
 
+/// The sysop's own words for newcomers, from `bbs_input`: 100 bytes at most, or
+/// none for the usual ones. The board forgets them when it starts.
+#[no_mangle]
+pub extern "C" fn bbs_greet(len: u32) {
+    node().greet(the!(IN).get(..len as usize).unwrap_or(&[]));
+}
+
 #[no_mangle]
 pub extern "C" fn bbs_output() -> *const u8 {
     the!(OUT).get().as_ptr()
