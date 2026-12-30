@@ -1318,17 +1318,19 @@ fn who_wants_to_join_is_announced_once() {
     assert!(w.dm(4, "REGISTER dora").contains("An admin has to add you first"));
     w.dm(5, "REGISTER emil");
     w.pass(HOUR);
-    let ask = |name: &str| format!("{name} wants to read and write here. To allow it: ADD {name}");
-    assert_eq!(to(&w, 1), [ask("dora"), ask("emil")]);
+    let ask = |name: &str, or: &str| format!("{name} wants to read and write here. To allow it: ADD {name} guest{or}. To ban: BAN {name}");
+    let all = " (or permguest, user, admin)";
+    assert_eq!(to(&w, 1), [ask("dora", all), ask("emil", all)]);
     assert!(to(&w, 2).is_empty(), "not a matter for users: {:?}", to(&w, 2));
     // Whoever is added hears that. Then nobody else has to hear about it any more
     assert_eq!(w.dm(1, "ADD dora"), "dora is a guest now, and can read and write.");
     w.pass(60_000);
-    assert_eq!(to(&w, 4).last().unwrap(), "You're in. Just write, everyone here can read it.");
+    assert_eq!(to(&w, 4).last().unwrap(), "You're in as a guest. Just write, everyone here can read it.");
     w.unreachable.clear();
     w.sent.clear();
     w.pass(5 * HOUR);
-    assert_eq!(to(&w, 3), [ask("emil")]);
+    // An admin can only let guests in
+    assert_eq!(to(&w, 3), [ask("emil", "")]);
     // Not again after a restart, and nothing is left of it after a week
     let mut w = w.restart();
     w.pass(5 * HOUR);
@@ -1343,6 +1345,37 @@ fn who_wants_to_join_is_announced_once() {
     assert!(w.dm(4, "REGISTER dora").contains("has to add you"));
     w.dm(1, "ADD dora");
     assert!(w.dm(1, "M").contains("Remember me"));
+}
+
+#[test]
+fn whoever_is_let_in_hears_as_what() {
+    let mut w = casa();
+    // Also with the longest names this fits into one message
+    for (who, what, hears) in [
+        (4, "", "You're in as a guest."),
+        (5, " guest", "You're in as a guest."),
+        (6, " permguest", "You're in as a permguest: your account stays."),
+        (7, " user", "You're in as a user."),
+        (8, " admin", "You're in as an admin."),
+    ] {
+        let name = format!("christophe{who:02}");
+        w.sent.clear();
+        w.dm(who, &format!("REGISTER {name}"));
+        w.pass(HOUR);
+        let asked = to(&w, 1);
+        assert!(asked.len() == 1 && asked[0].ends_with(&format!("To ban: BAN {name}")), "{asked:?}");
+        w.dm(1, &format!("ADD {name}{what}"));
+        w.pass(HOUR);
+        assert_eq!(to(&w, who).last().unwrap(), &format!("{hears} Just write, everyone here can read it."));
+    }
+    // Banned instead: they hear nothing, and nobody is asked again
+    w.dm(9, "REGISTER pest");
+    w.pass(HOUR);
+    assert_eq!(w.dm(1, "BAN pest"), "pest is banned.");
+    w.sent.clear();
+    assert_eq!((w.dm(9, "hello"), w.dm(9, "REGISTER pest")), (String::new(), String::new()));
+    w.pass(5 * HOUR);
+    assert!(w.sent.is_empty(), "{:?}", w.sent);
 }
 
 #[test]
@@ -1429,7 +1462,7 @@ fn rooms_are_made_with_one_word() {
 fn the_help_fits_the_person() {
     let mut w = World::hall();
     w.login(1);
-    let all = "Just write, everyone here can read it. Only for Anna: M Anna hello";
+    let all = "Msgs sent here are public by default. Private msgs: M Anna hello";
     let sysop = "\nADD <name>, or ADD <name> permguest, user or admin. BAN, UNBAN <name>. USERS. NEWROOM <name>, or NEWROOM <name> private";
     assert_eq!((w.dm(3, "H"), w.dm(1, "help")), (all.into(), format!("{all}{sysop}")));
     w.dm(1, "NEWROOM Casa private");
@@ -1624,7 +1657,7 @@ fn a_room_can_become_private() {
     assert!(!w.dm(3, "K").contains("Net") && w.dm(2, "K").contains("Net"));
     // All of the help arrives
     let help = w.dm(1, "H");
-    assert!(help.starts_with("Just write") && help.ends_with("NEWROOM <name> private"), "{help}");
+    assert!(help.starts_with("Msgs sent here") && help.ends_with("NEWROOM <name> private"), "{help}");
     // Without any private room everybody starts in the Lobby
     let mut w = World::hall();
     w.login(1);
@@ -1644,7 +1677,7 @@ fn the_password_for_users_is_enough_to_join() {
     w.known.insert(6);
     join(&mut w, 6);
     assert!(to(&w, 6)[0].contains("REGISTER"));
-    assert!(w.dm(6, "REGISTER fay").starts_with("Welcome! Just write, everyone here can read it."));
+    assert!(w.dm(6, "REGISTER fay").starts_with("Welcome! You're in as a user. Just write, everyone here can read it."));
     w.pass(HOUR);
     // A few recent posts, not everything there ever was
     let posts = |w: &World, n| to(w, n).iter().filter(|t| t.starts_with("1>post")).count();
@@ -1667,7 +1700,7 @@ fn accounts_of_guests_go_when_nobody_uses_them() {
     w.dm(1, "V dora");
     w.dm(1, "V emil");
     assert!(w.dm(1, ".S emil").contains("stays for good"));
-    assert!(w.dm(1, ".S bob").contains("stays anyway") && w.dm(3, ".S emil").starts_with("Just write"));
+    assert!(w.dm(1, ".S bob").contains("stays anyway") && w.dm(3, ".S emil").starts_with("Msgs sent here"));
     w.dm(4, "I was here");
     w.dm(1, "M dora Are you still there?");
     // Nobody approved fritz within a week
@@ -1760,7 +1793,7 @@ fn a_long_list_of_accounts_comes_in_parts() {
     let mut w = World::room(w.disk);
     w.login(1);
     w.login(2);
-    assert!(w.dm(2, "U").starts_with("Just write"));
+    assert!(w.dm(2, "U").starts_with("Msgs sent here"));
     let (mut next, mut all) = ("U".to_string(), String::new());
     for _ in 0..5 {
         let part = w.dm(1, &next);

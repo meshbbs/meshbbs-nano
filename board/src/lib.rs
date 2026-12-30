@@ -1217,6 +1217,9 @@ impl Node {
                 text.put(words);
                 text.put(b". To allow it: ADD ");
                 text.put(self.name(m.from));
+                // Admins can only let guests in
+                text.put(if level >= SYSOP { b" guest (or permguest, user, admin). To ban: BAN " } else { b" guest. To ban: BAN " });
+                text.put(self.name(m.from));
             } else if m.room == MAIL {
                 text.put(b"Private: ");
                 text.put(words);
@@ -1742,7 +1745,7 @@ impl Node {
         } else if owner {
             r.put(b"Welcome, sysop. H = help");
         } else if user {
-            r.put(b"Welcome! ");
+            r.put(b"Welcome! You're in as a user. ");
             r.put(WRITE);
         } else {
             r.put(b"Welcome! An admin has to add you first.");
@@ -1991,8 +1994,7 @@ impl Node {
 
     /// Where messages come by themselves there isn't much to know.
     fn help(&self, u: u8, level: u8, r: &mut Buf<REPLY>) {
-        r.put(WRITE);
-        r.put(b" Only for Anna: M Anna hello");
+        r.put(b"Msgs sent here are public by default. Private msgs: M Anna hello");
         let theirs = |i: &u8| *i != MAIL && !self.room_name(*i).is_empty() && self.may_see(u, *i);
         if (0..ROOMS as u8).filter(theirs).count() > 1 {
             r.put(b"\nOther rooms: K lists them, C 3 goes to number 3");
@@ -2073,7 +2075,12 @@ impl Node {
         // Being told is what they waited for
         if ok && x.level == WAITING {
             let mut hello = Buf::<PART>::new();
-            hello.put(b"You're in. ");
+            hello.put(match flags {
+                _ if admin => b"You're in as an admin. ",
+                USER => b"You're in as a user. ",
+                STICKY => b"You're in as a permguest: your account stays. ",
+                _ => &b"You're in as a guest. "[..],
+            });
             hello.put(WRITE);
             self.reply(&x.key, hello.get(), About { user: p, ..ANSWER });
         }
