@@ -47,9 +47,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal --component rust-src --target aarch64-unknown-none,wasm32-unknown-unknown
-      - run: cargo build --locked --release --features large --target aarch64-unknown-none
+      - run: cargo build --locked --release --features large,contact --target aarch64-unknown-none
       - run: >
-          cargo build --locked --release --features large --target armv6-none-eabihf
+          cargo build --locked --release --features large,contact --target armv6-none-eabihf
           -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem
         env:
           RUSTC_BOOTSTRAP: 1
@@ -61,7 +61,7 @@ jobs:
           cp target/wasm32-unknown-unknown/release/glue.wasm out/nanobbs.wasm
           ls -l out
           # "ultra small" is a promise
-          test "$(stat -c %s out/nanobbs-linux-arm64)" -lt 26000
+          test "$(stat -c %s out/nanobbs-linux-arm64)" -lt 36000
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-and-web

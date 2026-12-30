@@ -12,6 +12,8 @@ large = []
 medium = []
 # The `.UP` command, for radios that can receive an update over Wi-Fi
 updates = []
+# Only for a radio that is a contact, not a room. Leaves out all that needs a login
+contact = []
 
 [workspace]
 members = ["glue"]
@@ -23,7 +25,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "nanobbs"
 path = "src/main.rs"
-required-features = ["large"]
+required-features = ["large", "contact"]
 test = false
 
 [profile.release]

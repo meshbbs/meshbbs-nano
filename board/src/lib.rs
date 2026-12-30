@@ -845,7 +845,7 @@ impl Node {
         if quiet {
             self.state = 0;
         }
-        let (most, refill) = if self.hall { (HALL_AIR_MAX, HALL_AIR_REFILL) } else { (AIR_MAX, AIR_REFILL) };
+        let (most, refill) = if self.hall() { (HALL_AIR_MAX, HALL_AIR_REFILL) } else { (AIR_MAX, AIR_REFILL) };
         let gained = now.ms.saturating_sub(self.air_at) / refill;
         self.air = self.air.saturating_add(gained as u32).min(most);
         self.air_at += gained * refill;
@@ -904,6 +904,11 @@ impl Node {
         }
     }
 
+    /// Whether people log in to the radio itself, as to a room.
+    fn hall(&self) -> bool {
+        cfg!(not(feature = "contact")) && self.hall
+    }
+
     /// Some radios forget the time without power. What is in the log was written
     /// before now, so it can't be earlier than that.
     fn dated(&mut self, now: Now) -> Now {
@@ -916,7 +921,7 @@ impl Node {
     /// Without guests there is nothing to do, and nothing is written.
     fn tend(&mut self, now: Now, disk: &mut impl Disk) {
         let guest = |u: &User| u.level > BANNED && !u.stays();
-        if !self.hall || !self.users.iter().take(self.user_count as usize).any(guest) {
+        if !self.hall() || !self.users.iter().take(self.user_count as usize).any(guest) {
             return;
         }
         let quarter = self.quarter.wrapping_add(1);
@@ -1007,7 +1012,7 @@ impl Node {
             self.hold = now.ms + AFTER_LOGIN;
         }
         let ready = now.ms >= self.hold;
-        if ready && self.fresh && self.waiting == 0 && self.hall {
+        if ready && self.fresh && self.waiting == 0 && self.hall() {
             self.hand_out(disk);
         }
         // Lowest set bit: the most urgent thing to do
@@ -1040,7 +1045,7 @@ impl Node {
             _ => {
                 let Some(q) = first.filter(|_| ready && self.waiting > 0 && !self.in_air) else { return };
                 // Where people log in, each message says who wrote it
-                let cost = airtime(q.text.n + if self.hall { 4 } else { 0 }, self.sf, self.bw);
+                let cost = airtime(q.text.n + if self.hall() { 4 } else { 0 }, self.sf, self.bw);
                 if cost > self.air {
                     return;
                 }
@@ -1135,8 +1140,9 @@ impl Node {
     /// A sign of life from a member.
     fn arrive(&mut self, u: u8) {
         let quarter = self.quarter;
+        let hall = self.hall();
         match self.users.get_mut(u as usize) {
-            Some(x) if self.hall && x.level >= MEMBER && !x.clash => x.used = quarter,
+            Some(x) if hall && x.level >= MEMBER && !x.clash => x.used = quarter,
             _ => return,
         }
         if let (Some(h), Some(n)) = (self.here.get_mut(u as usize), self.helping.get_mut(u as usize)) {
@@ -1293,7 +1299,7 @@ impl Node {
                         self.held_key = key_at(f, 1);
                         self.held_owner = byte(f, 34) & 1 == 1;
                         // Elsewhere this bit is about telemetry
-                        self.held_user = self.hall && byte(f, 34) & 3 != 0;
+                        self.held_user = self.hall() && byte(f, 34) & 3 != 0;
                         self.held_matches = self.held_matches.saturating_add(1);
                     }
                 }
@@ -1310,7 +1316,7 @@ impl Node {
             (START, 5) => {
                 self.hall = byte(f, 1) == ROOM_SERVER;
                 // Something may have come in just before the power went
-                self.fresh |= self.hall;
+                self.fresh |= self.hall();
                 self.quarter_at = now.ms;
                 self.bw = u32at(f, 52);
                 self.sf = byte(f, 56);
@@ -1375,7 +1381,7 @@ impl Node {
         self.arrivals = true;
         match self.who(key) {
             Some(u) => {
-                if role != Role::Guest && self.hall && self.users.get(u as usize).is_some_and(|x| x.key == *key) {
+                if role != Role::Guest && self.hall() && self.users.get(u as usize).is_some_and(|x| x.key == *key) {
                     self.adopt(u, disk);
                 }
                 // Nobody should tell guests what was meant for a private room
@@ -1646,7 +1652,7 @@ impl Node {
         // Strangers can't use up the airtime of those who belong here. Nor can
         // those whom nobody approved yet
         let member = self.users.get(about.user as usize).is_some_and(|u| u.level >= MEMBER);
-        if self.hall && !member && self.air < HALL_AIR_MAX / 2 {
+        if self.hall() && !member && self.air < HALL_AIR_MAX / 2 {
             return;
         }
         while !text.is_empty() {
@@ -1711,7 +1717,7 @@ impl Node {
             return;
         }
         let minute = (now.ms / 60_000) as u32 + 1;
-        let guest = self.hall && !owner && !user;
+        let guest = self.hall() && !owner && !user;
         let oldest = self.joined.iter_mut().min();
         if let Some(until) = oldest.as_ref().filter(|m| guest && ***m > 0).map(|m| **m + DAY).filter(|m| *m > minute) {
             r.put(b"Enough new people for one day. Try again in ");
@@ -1740,7 +1746,7 @@ impl Node {
         if user {
             self.adopt(place, disk);
         }
-        if owner && self.hall {
+        if owner && self.hall() {
             r.put(b"Welcome, sysop. When somebody wants to join, you get a message. HELP shows what you can do.");
         } else if owner {
             r.put(b"Welcome, sysop. H = help");
@@ -1831,13 +1837,13 @@ impl Node {
         } else if is(b"M") {
             return (MAIL, self.read_mail(u, now, disk, r));
         } else if is(b"N") && alone {
-            if !self.hall {
+            if !self.hall() {
                 return (room, self.read_new(u, room, now, disk, r));
             } else if self.next_in(u, |_| true).is_none() {
                 r.put(b"Nothing new.");
             }
             // Otherwise it comes by itself
-        } else if is(b"G") && alone && !self.hall {
+        } else if is(b"G") && alone && !self.hall() {
             let next = (0..ROOMS as u8).map(|i| (room + i) % ROOMS as u8).find(|i| self.unread(u, *i).next().is_some());
             let next = next.unwrap_or(room);
             self.enter(u, next);
@@ -1910,13 +1916,13 @@ impl Node {
                     r.put(self.name(i));
                 }
             }
-        } else if self.hall && level >= ADMIN && is(b"ADD") && (one || self.is_level(arg) || self.has_name(arg)) {
+        } else if self.hall() && level >= ADMIN && is(b"ADD") && (one || self.is_level(arg) || self.has_name(arg)) {
             self.add(arg, level, disk, r);
-        } else if self.hall && level >= ADMIN && one && (is(b"BAN") || is(b"UNBAN")) {
+        } else if self.hall() && level >= ADMIN && one && (is(b"BAN") || is(b"UNBAN")) {
             self.ban(arg, is(b"BAN"), level, disk, r);
-        } else if self.hall && level >= ADMIN && is(b"USERS") && (alone || id.is_some()) {
+        } else if self.hall() && level >= ADMIN && is(b"USERS") && (alone || id.is_some()) {
             self.list(id.unwrap_or(1), level, r);
-        } else if self.hall && level >= SYSOP && is(b"NEWROOM") {
+        } else if self.hall() && level >= SYSOP && is(b"NEWROOM") {
             self.new_room(arg, disk, r);
         } else if one && ((level >= ADMIN && (is(b"V") || is(b"BAN"))) || (level >= SYSOP && is(b".A"))) {
             match self.find(arg) {
@@ -1928,10 +1934,10 @@ impl Node {
                     r.put(b"You can't do that.");
                 }
             }
-        } else if level >= SYSOP && self.hall && is(b"U") && (alone || id.is_some_and(|n| n > 9)) {
+        } else if level >= SYSOP && self.hall() && is(b"U") && (alone || id.is_some_and(|n| n > 9)) {
             // "U 2" is something people write. No list starts that early
             self.list(id.unwrap_or(1), level, r);
-        } else if level >= SYSOP && self.hall && is(b".S") && one {
+        } else if level >= SYSOP && self.hall() && is(b".S") && one {
             match self.find(arg).and_then(|p| self.users.get(p as usize).map(|x| (p, *x))) {
                 Some((_, x)) if x.trusted() => {
                     r.put(b"That account stays anyway.");
@@ -1944,10 +1950,10 @@ impl Node {
                     r.put(b"You can't do that.");
                 }
             }
-        } else if level >= SYSOP && self.hall && is(b".U") && one {
+        } else if level >= SYSOP && self.hall() && is(b".U") && one {
             let done = self.find(arg).is_some_and(|p| self.adopt(p, disk));
             r.put(if done { b"Done." } else { b"You can't do that." });
-        } else if level >= SYSOP && self.hall && is(b".P") {
+        } else if level >= SYSOP && self.hall() && is(b".P") {
             let done = (1..=15).contains(&arg.len()) && self.close(named, arg, disk);
             r.put(if done { b"Done. Only users see it." } else { b".P <name>: private room, 1-15 letters" });
         } else if level >= SYSOP && is(b".AD") && alone {
@@ -1966,7 +1972,7 @@ impl Node {
             || is(b".P")
         {
             // Also for what only admins may do: that isn't meant as a post
-            if self.hall {
+            if self.hall() {
                 self.help(u, level, r);
                 return (0, 0);
             }
@@ -1982,7 +1988,7 @@ impl Node {
             }
         } else if let Some(id) = self.keep(u, room, NOBODY, text, now, disk) {
             // Where people log in, the app shows that it arrived. That will do
-            if !self.hall {
+            if !self.hall() {
                 r.put(b"Posted #");
                 r.num(id);
             }
@@ -2230,7 +2236,7 @@ impl Node {
         } else if left > 0 {
             r.put(b"+");
             r.num(left);
-            r.put(if self.hall { b" more: M" } else { b" more: N" });
+            r.put(if self.hall() { b" more: M" } else { b" more: N" });
         }
         last
     }
@@ -2239,7 +2245,7 @@ impl Node {
     fn keep(&mut self, u: u8, room: u8, to: u8, text: &[u8], now: Now, disk: &mut impl Disk) -> Option<u32> {
         let id = self.last_id + 1;
         let kept = !text.is_empty() && self.save(disk, b'P', &[&id.to_le_bytes(), &[room, u, to], &now.unix.to_le_bytes(), text]);
-        self.fresh |= kept && self.hall;
+        self.fresh |= kept && self.hall();
         kept.then_some(id)
     }
 

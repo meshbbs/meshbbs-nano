@@ -19,7 +19,7 @@ with a simulated radio. Of the nRF52840 firmware, only the board itself did.
 | Can also be a repeater | yes, as a second firmware | yes, as a second firmware |
 | Updates | over a Wi-Fi network of its own, going back by itself if the new version fails | over USB |
 
-It also runs on Linux, as a single 24 KB file.
+It also runs on Linux, as a single 34 KB file.
 
 It has sisters: [MicroBBS](https://github.com/meshbbs/meshbbs-micro) for a
 Raspberry Pi, and [MiniBBS](https://github.com/meshbbs/meshbbs-mini), planned.
@@ -45,8 +45,8 @@ something no longer fits.
 ```sh
 cd board
 cargo test && cargo test --features medium && cargo test --features large
-cargo build --release --features large --target aarch64-unknown-none
-RUSTC_BOOTSTRAP=1 cargo build --release --features large \
+cargo build --release --features large,contact --target aarch64-unknown-none
+RUSTC_BOOTSTRAP=1 cargo build --release --features large,contact \
   --target armv6-none-eabihf -Zbuild-std=core \
   -Zbuild-std-features=compiler-builtins-mem
 # For the website
