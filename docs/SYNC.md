@@ -250,11 +250,13 @@ the board remembers the last 64 of them (16 on a handheld), writes them down no 
 
 | | Question | Answer |
 |---|---|---|
-| 12 | **Leave**: the name of my account, text | result `u8`, as for Write |
+| 12 | **Leave**: the date from Hello `u32`, the name of my account, text | result `u8`, as for Write |
 
 This deletes the account with all its radios, its mail, and everything it posted in rooms (Luca,
-2026-12-30). If the name isn't right, nothing happens (3), nor if the question is more than an hour old by the board's clock (6): it could be a recording. The board overwrites the texts, a
-few at a time, also across a restart, and the name and key the next time it tidies the chip.
+2026-12-30). If the name isn't right, nothing happens (3), nor if the board said that date more
+than an hour ago (6): then it could be a recording. The board overwrites the texts, a few at a
+time, also across a restart, and the name and key the next time it tidies the chip.
+
 What stays: private messages that others got, which are theirs, and what was said on channels,
 because the board can't know who that was. It goes after 7 or 90 days. Afterwards the board
 doesn't know this radio any more, so no answer at all can also mean that it worked.

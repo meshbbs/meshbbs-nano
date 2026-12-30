@@ -275,7 +275,7 @@ class App:
             a = await self.question(HELLO, bytes([first]))
             if a.u8() != 1:
                 raise Refused("this board speaks a newer language")
-            self.level, self.me, _, names, first = a.u8(), a.u8(), a.u32(), a.u16(), a.u8()
+            self.level, self.me, self.date, names, first = a.u8(), a.u8(), a.u32(), a.u16(), a.u8()
             while a.more():
                 room, kind, oldest, newest, read = a.u8(), a.u8(), a.var(), a.var(), a.var()
                 name = a.bytes(a.u8()).decode(errors="replace")
@@ -493,7 +493,8 @@ class App:
     async def leave(self, name):
         """Deletes the account with all its posts and mail. The board doesn't know this radio
         afterwards, so no answer at all can also mean that it worked."""
-        a = await self.question(LEAVE, name.encode())
+        await self.hello()
+        a = await self.question(LEAVE, struct.pack("<I", self.date) + name.encode())
         return RESULTS[a.u8()]
 
     async def report(self, number, why):

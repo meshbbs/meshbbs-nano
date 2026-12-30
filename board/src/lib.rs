@@ -866,6 +866,9 @@ impl Node {
                     let log = matches!(y & !LOG_PRIVATE, LOG_ON | LOG_OFF);
                     (*c, *l) = (y == 1 || (log && y & LOG_PRIVATE > 0), if log { y & !LOG_PRIVATE } else { 0 });
                 }
+                if !LINKS {
+                    return;
+                }
                 // With the key of its channel, if that isn't #Public
                 for c in self.channels.iter_mut().filter(|c| c.0 == x) {
                     c.0 = 0;
@@ -886,7 +889,7 @@ impl Node {
             }
             // A post, a deleted one, or just the last number
             // Deleted from a channel: its date and fingerprint. The one deleted first makes room
-            b'Z' => {
+            b'Z' if LINKS => {
                 let one = (u32at(b, 0), u32at(b, 4));
                 if !self.deleted.contains(&one) {
                     if let Some(d) = self.deleted.get_mut(self.deleted_next as usize % DELETED) {
@@ -1090,7 +1093,7 @@ impl Node {
             let marks = self.marks.get(i as usize).copied().unwrap_or([0; ROOMS]);
             // Whoever left leaves only their number, once nothing here is from them. Of a radio
             // that was removed the key stays, or a recording of it would work again
-            if u.is(LEAVES) && self.unused(i, false) {
+            if LINKS && u.is(LEAVES) && self.unused(i, false) {
                 ok &= self.save(new, b'U', &[&[i, BANNED], &[0; 32]]) && self.save(new, b'F', &[&[i, GONE]]);
                 continue;
             }
@@ -1120,12 +1123,12 @@ impl Node {
         for i in 2..ROOMS as u8 {
             let Some(name) = self.rooms.get(i as usize).copied() else { break };
             // A channel that nobody listens to any more goes with its last message
-            let over = self.logs.get(i as usize) == Some(&LOG_OFF) && !self.all().any(|m| m.room == i);
+            let over = LINKS && self.logs.get(i as usize) == Some(&LOG_OFF) && !self.all().any(|m| m.room == i);
             if byte(&name, 0) != 0 && !over {
                 if self.is_closed(i) || self.is_log(i) {
                     let log = self.logs.get(i as usize).copied().unwrap_or(0);
                     let kind = if log > 0 { log | if self.is_closed(i) { LOG_PRIVATE } else { 0 } } else { 1 };
-                    let key = self.key_of(i);
+                    let key = self.key_of(i).filter(|_| LINKS);
                     ok &= self.save(new, b'K', &[&[i, kind], key.as_ref().map_or(&[], |k| k)]);
                 }
                 ok &= self.save(new, b'R', &[&[i], &name]);
@@ -1154,7 +1157,7 @@ impl Node {
                     (left, log_left) = (left - size, log_left - size);
                 }
                 continue;
-            } else if m.from == HEARD {
+            } else if LINKS && m.from == HEARD {
                 // The dates on a channel come from everybody's radios, so they say nothing
                 // about the messages before
                 if size > left || (sure && self.date.saturating_sub(date) > KEPT) {
@@ -1179,7 +1182,7 @@ impl Node {
         }
         // The one deleted first comes first. They are all there already, so saving them
         // doesn't change the list
-        for i in 0..DELETED {
+        for i in (0..DELETED).filter(|_| LINKS) {
             let at = (self.deleted_next as usize + i) % DELETED;
             let Some((date, print)) = self.deleted.get(at).copied().filter(|d| *d != (0, 0)) else { continue };
             ok &= self.save(new, b'Z', &[&date.to_le_bytes(), &print.to_le_bytes()]);
@@ -1325,11 +1328,11 @@ impl Node {
             }
             self.busy = 0;
         }
-        if !self.settled {
+        if LINKS && !self.settled {
             self.clear_out(disk, STEP);
         }
         self.pump(now, disk, out);
-        if !self.settled {
+        if LINKS && !self.settled {
             STEP_WAIT
         } else if self.state != 0 {
             1_000
@@ -1975,7 +1978,7 @@ impl Node {
 
     /// What was heard on a channel that is open to everybody. That goes first.
     fn passes(&self, m: &Message) -> bool {
-        m.from == HEARD && !self.is_closed(m.room)
+        LINKS && m.from == HEARD && !self.is_closed(m.room)
     }
 
     fn key_of(&self, room: u8) -> Option<[u8; 16]> {
@@ -2340,7 +2343,7 @@ impl Node {
         let waiting = self.users.iter().filter(|u| u.level == WAITING).count();
         let (owner, user) = (self.held_owner, self.held_user);
         // Whoever comes back while the last posts are still going doesn't find them again
-        while !self.settled {
+        while LINKS && !self.settled {
             let before = self.log_end;
             self.clear_out(disk, MESSAGES);
             if !self.settled && self.log_end == before {
@@ -3119,7 +3122,7 @@ impl Node {
     /// Overwrites the text in the log, so deleted means gone, unless a file system
     /// below keeps old bytes.
     fn erase(&mut self, m: &Message, disk: &mut impl Disk) -> bool {
-        if m.from == HEARD {
+        if LINKS && m.from == HEARD {
             let mut rec = [0u8; 260];
             disk.read(m.at, &mut rec);
             let body = rec.get(3..).and_then(|b| b.get(..m.len as usize)).unwrap_or(&[]);

@@ -643,12 +643,15 @@ impl Node {
 impl Node {
     /// Whoever leaves takes their posts with them. The name has to be right, so that it
     /// can't happen by accident.
-    fn farewell(&mut self, u: u8, q: Reader, sent: u32, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
-        let (account, name) = (self.main(u), clean(q.0));
+    fn farewell(&mut self, u: u8, mut q: Reader, sent: u32, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        // The board's own date, which the app has from Hello
+        let (date, account) = (q.u32()?, self.main(u));
+        let name = clean(q.0);
         let x = *self.users.get(u as usize)?;
-        // A recording must not throw out somebody who came back. The date is saved first, but
-        // it goes with the account when the chip is tidied, so an old one doesn't count either
-        let old = sent <= x.wrote.max(x.sent) || sent.saturating_add(3600) < now.unix;
+        // A recording must not throw out somebody who came back. When this one was sent is
+        // saved first, but goes with the account when the chip is tidied. After an hour it
+        // doesn't count any more, whatever the clock of the radio says
+        let old = sent <= x.wrote.max(x.sent) || !(now.unix.saturating_sub(3600)..=now.unix).contains(&date);
         let result = if !self.name(account).eq_ignore_ascii_case(name.get().trim_ascii()) {
             FORBIDDEN
         } else if old {

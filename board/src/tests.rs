@@ -4088,7 +4088,8 @@ fn whoever_leaves_takes_everything_along() {
     let leave = |w: &mut World, name: &str| {
         w.now.unix += 5;
         w.clock = w.clock.max(w.now.unix);
-        let mut a = asks(w, 2, &[&[12][..], name.as_bytes(), &[0; 3]].concat(), 156);
+        let date = w.now.unix.to_le_bytes();
+        let mut a = asks(w, 2, &[&[12][..], &date, name.as_bytes(), &[0; 3]].concat(), 156);
         (a.u8(), a.u8())
     };
     // Not by accident
@@ -4143,7 +4144,8 @@ fn leaving_and_coming_back() {
     let ask = |w: &mut World, sent: u32| {
         let mut out = Buf::new();
         (w.n.air, w.n.asked) = (HALL_AIR_MAX, [0; USERS]);
-        w.n.ask(&[2; 32], &crate::sync::Question { text: b"\x0cbob", sent, most: 156 }, w.now, &mut w.disk, &mut out).then(|| out.get().to_vec())
+        let q = [&[12][..], &w.now.unix.to_le_bytes(), b"bob"].concat();
+        w.n.ask(&[2; 32], &crate::sync::Question { text: &q, sent, most: 156 }, w.now, &mut w.disk, &mut out).then(|| out.get().to_vec())
     };
     assert_eq!(ask(&mut w, sent), Some(vec![12, 0]));
     // Before the first step
@@ -4320,11 +4322,14 @@ fn a_recorded_goodbye_throws_nobody_out() {
     let mut w = casa();
     w.pass(HOUR);
     let sent = w.now.unix;
-    let ask = |w: &mut World, sent: u32| {
+    // `date` is what the board said, `sent` is by the clock of the radio
+    let ask = |w: &mut World, date: u32, sent: u32| {
         let mut out = Buf::new();
         (w.n.air, w.n.asked) = (HALL_AIR_MAX, [0; USERS]);
-        w.n.ask(&[2; 32], &crate::sync::Question { text: b"\x0cbob", sent, most: 156 }, w.now, &mut w.disk, &mut out).then(|| out.get().to_vec())
+        let q = [&[12][..], &date.to_le_bytes(), b"bob"].concat();
+        w.n.ask(&[2; 32], &crate::sync::Question { text: &q, sent, most: 156 }, w.now, &mut w.disk, &mut out).then(|| out.get().to_vec())
     };
+    let (yes, old) = (Some(vec![12, 0]), Some(vec![12, 6]));
     let back = |w: &mut World| {
         let mut r = Answer::new();
         let now = w.now;
@@ -4332,13 +4337,14 @@ fn a_recorded_goodbye_throws_nobody_out() {
         w.n.settle(1, &mut w.disk);   // as ADD does
         assert!(w.n.save(&mut w.disk, b'L', &[&[1, MEMBER]]) && w.n.named(b"bob") == Some(1));
     };
-    assert_eq!(ask(&mut w, sent), Some(vec![12, 0]));
+    assert_eq!(ask(&mut w, sent, sent), yes);
     // At once, although the clock of the phone is behind the one of the radio
     back(&mut w);
     assert!(w.n.users[1].sent < sent && w.n.users[1].wrote == sent);
-    assert_eq!(ask(&mut w, sent), Some(vec![12, 6]));
-    // And when everything about the old account is gone
-    assert_eq!(ask(&mut w, sent + 1), Some(vec![12, 0]));
+    assert_eq!(ask(&mut w, sent, sent), old);
+    // And when everything about the old account is gone, also if that radio is years ahead
+    let ahead = sent + 100_000_000;
+    assert_eq!(ask(&mut w, sent, ahead), yes);
     w.pass(HOUR + 60_000);
     let mut new = Mem::default();
     assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
@@ -4346,10 +4352,13 @@ fn a_recorded_goodbye_throws_nobody_out() {
     w.n.boot(&mut w.disk, 7);
     back(&mut w);
     assert_eq!((w.n.users[1].sent, w.n.users[1].wrote), (0, 0));
-    assert_eq!(ask(&mut w, sent + 1), Some(vec![12, 6]));
-    let today = w.now.unix;
+    assert_eq!(ask(&mut w, sent, ahead), old);
     // Nor one from before they registered again, if that was just now
+    let today = w.now.unix;
     let typed = |w: &mut World, date: u32| w.n.save(&mut w.disk, b'W', &[&[1], &date.to_le_bytes(), &[0; 4]]);
-    assert!(typed(&mut w, today + 10) && ask(&mut w, today + 5) == Some(vec![12, 6]) && typed(&mut w, today - 1));
-    assert_eq!(ask(&mut w, today), Some(vec![12, 0]), "but the real one works");
+    assert!(typed(&mut w, today + 10) && ask(&mut w, today, today + 5) == old && typed(&mut w, 0));
+    // Nor a date that the board never said
+    assert_eq!((ask(&mut w, today + 1, today), ask(&mut w, 0, today), ask(&mut w, u32::MAX, today)), (old.clone(), old.clone(), old));
+    // But the real one works, also from a radio that is years behind
+    assert_eq!(ask(&mut w, today - 3_000, 5), yes);
 }
