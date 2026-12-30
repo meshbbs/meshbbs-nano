@@ -515,7 +515,8 @@ class App:
             to = number - 1
 
     async def have_these(self, numbers):
-        """The phone has them, so the board can delete them."""
+        """The phone has them, so the board can delete them. Or those that I sent, once my radio
+        has a receipt: then the board needn't send them any more."""
         numbers, done = list(numbers), 0
         while numbers:
             some, numbers = numbers[:25], numbers[25:]
@@ -526,9 +527,10 @@ class App:
         """My radio lost these before the phone had them. They come as usual, from the radio."""
         await self.question(MISSING, bytes([QUEUE, PICK, 0, len(numbers)]) + b"".join(struct.pack("<I", n) for n in numbers))
 
-    async def was_heard(self, to, receipt, tries=1):
-        """There was no receipt for a message to this account."""
-        a = await self.question(HAND_IN, struct.pack("<BBIB", QUEUE, to, receipt, tries))
+    async def was_heard(self, to, ago, receipts):
+        """There was no receipt for a message to this account. The first try was so many seconds
+        ago, and any of these receipts would have done."""
+        a = await self.question(HAND_IN, struct.pack("<BBHB", QUEUE, to, ago, len(receipts)) + b"".join(struct.pack("<I", r) for r in receipts))
         return RESULTS[a.u8()]
 
     async def radios(self, account):

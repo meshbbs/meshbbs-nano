@@ -268,8 +268,13 @@ What a board keeps, and when it stops:
 
 - It only keeps what goes between two people of this board. The keys of their radios may not
   begin with the same byte as anybody else's here, because more isn't readable in the packet.
-- It can't check who made a packet. So of those that no app asked for, it keeps 20 for each
-  person, and 100 that the other radio confirmed. All of them count for the limits of the mailbox.
+- It can't check who made a packet, because anybody can put these two bytes in front of rubbish.
+  So whatever no app asked for has a small space of its own, where the oldest makes room: 20 for
+  each person, 100 that the other radio confirmed, 512 for all (on a P1 Pro). It doesn't count for anybody's
+  mailbox. What an app asked for does, and goes out first.
+- A receipt that comes as a packet with a way (`PATH`) can be made up too: it only shows between
+  whom it is. Whoever is near enough can make the board stop sending. With an app at the other
+  end nothing is lost by that, because the message stays until that app has it.
 
 **In Hello,** whoever has something in there gets a room with number 200, kind 8 and the name
 Queue. Nobody else hears about it.
@@ -278,15 +283,23 @@ Queue. Nobody else hears about it.
 |---|---|---|
 | 2 | **Missing**: 200 `u8`, 0 `u8`, up to `var` or 0 | more `u8`, then what waits for me and from me, the newest first |
 | 2 | **Missing**: 200 `u8`, 8 `u8`, 0 `u8`, how many `u8`, numbers `u32` each | 0 `u8`. The board sends these to my radio again |
-| 10 | **Hand in**: 200 `u8`, to whom `u8`, receipt `u32`, how many tries `u8` | result `u8`: 0 the board has it, 7 send it again |
-| 11 | **Have**: how many `u8`, numbers `var` each | how many of them are deleted `u8` |
+| 10 | **Hand in**: 200 `u8`, to whom `u8`, seconds since the first try `u16`, how many receipts `u8` (1 to 4), receipts `u32` each | result `u8`: 0 the board has it, 7 send it again |
+| 11 | **Have**: how many `u8`, numbers `var` each | for how many of them that changed something `u8` |
 | 13 | **Radios**: account `u8` | how many `u8`, and their keys, 32 bytes each. The one used last comes first |
 
 **What waits:** distance to the number before `var` (for the first one, the number itself), author
 `u8`, to whom `u8`, state `u8`, seconds since the one before `var` as in messages, length of the
 packet `u8`, receipt `u32`. In the state, 1 means that the other radio has confirmed it, and 2
 that the app of the sender has asked about it. The date is when the board heard it. If the
-receipt is 0, nobody told the board.
+receipt is 0, nobody told the board. Otherwise it's the first one from Hand in.
+
+**One message, several entries:** the board keeps each try of a message of up to 11 letters,
+because they look different and it can't open them. After Hand in they have the same receipt, so
+an app shows them as one. Once one of them is confirmed, the board deletes the others. At most 8
+from the time that the app names, the first ones first.
+
+**Have** from the one who got it: my phone has it, delete it. From the one who sent it: my radio
+got a receipt, so stop sending it. The board can miss a receipt that comes another way.
 
 **The receipt** is the number that a radio gives the app when it sends (`expected_ack`, in
 `RESP_CODE_SENT`). The app of the recipient calculates it: the first 4 bytes of SHA-256 of the
@@ -295,9 +308,10 @@ date `u32`, the number of the try modulo 4 `u8`, the text, and the key of the se
 What an app does:
 
 1. **Send** as usual, with a few tries. All of them have the same date and text, and the number of
-   the try is different. If there is a receipt: "On Anna's radio".
-2. **No receipt:** ask with Hand in, before the next message to the same person. 0 means
-   "Waiting for Anna". For 7, send it once more by flood and ask again.
+   the try is different, so each has a receipt of its own. Any of them will do: "On Anna's radio".
+2. **No receipt:** ask with Hand in, before the next message to the same person, and name all the
+   receipts. 0 means "Waiting for Anna". For 7, send it once more by flood and ask again. If a
+   receipt comes later, tell the board with Have.
 3. **When it syncs,** ask for the queue if Hello lists it. Whatever is in there for me and in the
    phone too goes into Have. What is confirmed but not in the phone was lost in the radio: ask for
    it with 8. It comes from the radio like any message.
@@ -314,7 +328,8 @@ between, or a radio that stayed on has lost the message, it may never get throug
 simulation not within 12 hours, because nobody else was talking). So the app of the sender
 sends it once more by flood when it has been waiting for some hours, at most every 6 hours:
 same date, same text, and a higher number of the try, from 4 on. That is a new packet for
-everybody, and still the same message for the other app. The board keeps the new one instead.
+everybody, and still the same message for the other app. If there is no receipt again, ask with
+Hand in and the same receipts as the first time: the board has it already, and answers 0.
 
 ### Leaving, and telling those in charge
 

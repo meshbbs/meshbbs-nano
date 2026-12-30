@@ -190,17 +190,18 @@ pub extern "C" fn bbs_between(to: u32, from: u32) -> u32 {
 
 /// The radio overheard such a message: in `bbs_input` the number of its receipt, 4 bytes, or
 /// 0 if nobody knows it, and then the packet without its header and path. `what` is 1 if
-/// the other radio confirmed it, plus 2 if the app of the sender asked for it. The board
-/// can't open it, but sends it again. Returns 1 if that is taken care of.
+/// the other radio confirmed it, plus 256 for each second since then. The board can't open
+/// it, but sends it again. Returns 1 if that is taken care of.
 #[no_mangle]
 pub extern "C" fn bbs_overheard(len: u32, what: u32, ms: u64, unix: u32) -> u32 {
     let Some((receipt, packet)) = the!(IN).get(..len as usize).and_then(|b| b.split_first_chunk::<4>()) else { return 0 };
-    node().overheard(packet, u32::from_le_bytes(*receipt), what & 1 > 0, what & 2 > 0, Now { ms, unix }, disk()) as u32
+    node().overheard(packet, u32::from_le_bytes(*receipt), what & 1 > 0, what >> 8, Now { ms, unix }, disk()) as u32
 }
 
 /// The command to send something with type 127 has only the number of a message instead of a
-/// text: a packet to be sent as it is. This puts it in `bbs_output`, after the number of its
-/// receipt or 0. Returns the length of both, or 0 if it is gone.
+/// text: a packet to be sent as it is. This puts it in `bbs_output`, after four numbers of 4
+/// bytes: any of these receipts will do, and zeros mean nobody knows. Returns the length of
+/// all, or 0 if it is gone.
 #[no_mangle]
 pub extern "C" fn bbs_locked(id: u32) -> u32 {
     let out = the!(OUT);

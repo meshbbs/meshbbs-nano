@@ -720,15 +720,14 @@ impl Node {
         let to = if to == 0 { u32::MAX } else { to };
         let (mut id_before, mut date_before) = (0u32, 0u32);
         for m in self.all().rev().filter(|m| m.id <= to && crate::is_locked(m.room) && (m.to == me || m.from == me)) {
-            let mut body = [0u8; crate::LOCKED];
-            disk.read(m.at + 3, &mut body);
-            let date = crate::u32at(&body, 7);
+            let mut raw = Buf::new();
+            let Some(date) = self.unlocked_record(m, disk, &mut raw) else { continue };
             let mut one = Buf::<32>::new();
             one.var(m.id.abs_diff(id_before));
             one.put(&[m.from, m.to, m.room - crate::QUEUE_ROOM]);
             one.signed(date.wrapping_sub(date_before) as i32);
-            one.put(&[(m.len as usize).saturating_sub(crate::LOCKED) as u8]);
-            one.put(body.get(11..)?);
+            one.put(&[raw.n.saturating_sub(crate::RECEIPTS) as u8]);
+            one.put(raw.get().get(..4)?);
             if out.n + one.n > most {
                 *out.b.get_mut(1)? = 1;
                 break;
@@ -740,62 +739,74 @@ impl Node {
     }
 
     /// The app of the sender had no receipt from the other radio, and asks if the board heard
-    /// the message at least. It also says how often it was sent: of a short one the board has
-    /// each try, and doesn't know that they are the same.
+    /// the message at least: to whom, how many seconds ago the first try was, and the numbers
+    /// of all receipts that would do. The board can't know which packet it is, so it takes all
+    /// from that time, the first ones first. Once one is confirmed, the others go too.
     fn was_heard(&mut self, u: u8, mut q: Reader, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
-        let (_, to, receipt) = (q.u8()?, q.u8()?, q.u32()?);
-        let tries = q.u8().unwrap_or(1);
+        let (_, to, ago, count) = (q.u8()?, q.u8()?, u16::from_le_bytes([q.u8()?, q.u8()?]) as u32, q.u8()? as usize);
+        let mut receipts = [0u8; crate::RECEIPTS];
+        copy(&mut receipts, q.0.get(..count * 4).filter(|r| (4..=crate::RECEIPTS).contains(&r.len()))?);
         let me = self.main(u);
-        let mut newest = None;
-        for m in self.all().rev().filter(|m| crate::is_locked(m.room) && (m.from, m.to) == (me, to)) {
-            let mut rec = [0u8; 260];
-            disk.read(m.at, &mut rec);
-            let body = rec.get(3..)?;
-            let (date, number) = (crate::u32at(body, 7), crate::u32at(body, 11));
-            // The latest one of which nobody knew the number has to be it
-            if number == receipt || (number == 0 && newest.is_none() && now.unix.saturating_sub(date) < 600) {
-                newest = Some((*m, number, rec));
-            }
-            if number == receipt {
-                break;
+        let since = now.unix.saturating_sub(ago.min(3600) + 5);
+        let (mut raw, mut there) = (Buf::new(), false);
+        let mut found = [0u32; crate::TRIES];
+        for m in self.all().filter(|m| crate::is_locked(m.room) && (m.from, m.to) == (me, to)) {
+            let Some(date) = self.unlocked_record(m, disk, &mut raw) else { continue };
+            let asked = m.room & crate::ASKED_FOR > 0;
+            // Asked already, but the answer got lost
+            there |= asked && raw.get().get(..4) == receipts.get(..4);
+            // If the board knows the number of its receipt, that has to be one of them
+            let number = raw.get().get(..4).unwrap_or(&[]);
+            let may_be = !asked && date >= since && (number == [0; 4] || receipts.as_chunks::<4>().0.iter().any(|r| r == number));
+            if let Some(free) = found.iter_mut().find(|f| **f == 0).filter(|_| may_be) {
+                *free = m.id;
             }
         }
-        let result = match newest {
-            Some((m, number, mut rec)) => {
-                for _ in 1..tries.min(8) {
-                    let early = |x: &&Message| x.id < m.id && crate::is_locked(x.room) && x.room & crate::ASKED_FOR == 0 && (x.from, x.to, x.len) == (m.from, m.to, m.len);
-                    let Some(x) = self.all().rev().find(early).copied().filter(|x| number != receipt && x.len as usize == crate::LOCKED + 20) else { break };
-                    self.erase(&x, disk);
+        let result = if there {
+            // It was sent once more, and the first one is here already
+            for id in found {
+                if let Some(m) = self.numbered(id).copied() {
+                    self.erase(&m, disk);
                 }
-                let room = m.room | crate::ASKED_FOR;
-                let done = if number == receipt {
-                    room == m.room || self.save(disk, b'H', &[&m.id.to_le_bytes(), &[room]])
-                } else {
-                    // The number is in the middle of the record, so once more with it
-                    let id = self.last_id + 1;
-                    copy(rec.get_mut(3..7)?, &id.to_le_bytes());
-                    copy(rec.get_mut(7..8)?, &[room]);
-                    copy(rec.get_mut(14..18)?, &receipt.to_le_bytes());
-                    self.save(disk, b'P', &[rec.get(3..3 + m.len as usize)?]) && self.erase(&m, disk)
-                };
-                if done { KEPT } else { BROKEN }
             }
-            None if !self.is_member(to) || self.main(to) != to || to == me => NOWHERE,
-            None if self.mail_full(me, to).is_some() => FULL,
-            None => AGAIN,
+            KEPT
+        } else if to == me || !self.is_member(to) || self.main(to) != to {
+            NOWHERE
+        } else if self.mail_full(me, to).is_some() {
+            FULL
+        } else {
+            let mut result = AGAIN;
+            for id in found.into_iter().filter(|id| *id > 0) {
+                let Some(m) = self.numbered(id).copied() else { continue };
+                let Some(date) = self.unlocked_record(&m, disk, &mut raw) else { continue };
+                if self.mail_full(me, to).is_some() {
+                    break;
+                }
+                copy(raw.b.get_mut(..crate::RECEIPTS)?, &receipts);
+                // The numbers are in the middle of the record, so once more with them
+                let done = self.save_locked(m.room | crate::ASKED_FOR, m.from, m.to, date, raw.get(), disk) && self.erase(&m, disk);
+                result = if done { KEPT } else { BROKEN };
+            }
+            result
         };
         out.put(&[HAND_IN, result]);
         Some(())
     }
 
-    /// The app has these now, so nobody needs them here any more.
+    /// The app has these now, so nobody needs them here any more. If the sender's app says it,
+    /// the other radio has confirmed them there, which the board can miss.
     fn have(&mut self, u: u8, mut q: Reader, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (count, me) = (q.u8()?, self.main(u));
         let mut done = 0;
         for _ in 0..count {
             let id = q.var()?;
-            let mine = self.numbered(id).copied().filter(|m| crate::is_locked(m.room) && m.to == me);
-            done += mine.is_some_and(|m| self.erase(&m, disk)) as u8;
+            let Some(m) = self.numbered(id).copied().filter(|m| crate::is_locked(m.room)) else { continue };
+            if m.to == me {
+                done += self.erase(&m, disk) as u8;
+            } else if m.from == me && m.room & crate::ON_RADIO == 0 {
+                self.on_radio(id, disk);
+                done += 1;
+            }
         }
         out.put(&[HAVE, done]);
         Some(())
