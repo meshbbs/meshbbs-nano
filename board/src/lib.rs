@@ -304,6 +304,9 @@ struct User {
     /// The quarter in which they last did something, and what the log says.
     used: u16,
     noted: u16,
+    /// The date, by their own clock, on the last message that changed something.
+    /// Whatever is older was recorded and sent again.
+    sent: u32,
 }
 
 impl User {
@@ -479,7 +482,7 @@ pub struct Node {
 impl Node {
     /// All zeros, so it takes no space in the program file. `boot` does the rest.
     pub const fn new() -> Node {
-        const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, used: 0, noted: 0 };
+        const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, used: 0, noted: 0, sent: 0 };
         const MESSAGE: Message = Message { id: 0, at: 0, room: 0, from: 0, to: 0 };
         const OUT: Out = Out {
             to: [0; 32], text: Buf::new(), user: 0, room: 0, read: 0, more: false, report: false, from: 0, at: 0,
@@ -605,7 +608,7 @@ impl Node {
                     u.key = key_at(b, 2);
                     u.name = [0; 12];
                     copy(&mut u.name, b.get(34..).unwrap_or(&[]));
-                    (u.flags, u.used, u.noted) = (0, self.quarter, self.quarter);
+                    (u.flags, u.used, u.noted, u.sent) = (0, self.quarter, self.quarter, 0);
                     self.user_count = self.user_count.max(x.saturating_add(1));
                 }
                 // Somebody else may have had this place before
@@ -638,6 +641,11 @@ impl Node {
                 if let Some(u) = self.users.get_mut(x as usize) {
                     u.noted = u16::from_le_bytes([y, byte(b, 2)]);
                     u.used = u.noted;
+                }
+            }
+            b'W' => {
+                if let Some(u) = self.users.get_mut(x as usize) {
+                    u.sent = u32at(b, 1).max(u.sent);
                 }
             }
             b'T' => {
@@ -718,6 +726,9 @@ impl Node {
             }
             if u.used != self.quarter {
                 ok &= self.save(new, b'D', &[&[i], &u.used.to_le_bytes()]);
+            }
+            if u.sent > 0 {
+                ok &= self.save(new, b'W', &[&[i], &u.sent.to_le_bytes()]);
             }
             if let Some(x) = self.users.get_mut(i as usize) {
                 *x = User { noted: u.used, ..u };
@@ -1430,9 +1441,11 @@ impl Node {
         self.account(self.who(key)?).filter(|(k, _)| k.starts_with(key))
     }
 
-    /// No message written before the board started has a later date than this.
-    pub fn last_date(&self) -> u32 {
-        self.date
+    /// The date on their last message that changed something, by their own clock,
+    /// or 0. After a restart the radio has to refuse whatever is older: a command
+    /// that somebody recorded must not work a second time.
+    pub fn last_sent(&self, key: &[u8; 32]) -> u32 {
+        self.who(key).and_then(|u| self.users.get(u as usize)).filter(|u| u.key == *key).map_or(0, |u| u.sent)
     }
 
     /// The sysop's own words for newcomers, 100 bytes at most. A new board has
@@ -1501,10 +1514,12 @@ impl Node {
         let (mut room, mut read) = (LOBBY, 0);
         let mut report = false;
         let is = |w: &[u8]| arg.is_empty() && verb.eq_ignore_ascii_case(w);
-        match self.calls.get_mut(who.map_or(USERS, |u| u as usize)) {
+        // Until somebody approved them they are strangers like any other
+        let member = who.filter(|u| self.users.get(*u as usize).is_some_and(|u| u.level >= MEMBER));
+        match self.calls.get_mut(member.map_or(USERS, |u| u as usize)) {
             Some(n) if *n < CALLS => *n += 1,
             // Said once, because what they wrote is not kept
-            Some(n) if *n == CALLS && who.is_some() => {
+            Some(n) if *n == CALLS && member.is_some() => {
                 *n += 1;
                 self.reply(key, b"Too fast: that one was not kept. Try again in a minute.", About { user: who.unwrap_or(NOBODY), ..ANSWER });
                 return;
@@ -1513,6 +1528,7 @@ impl Node {
         }
 
         let theirs = u32at(m, 8);
+        let before = self.log_end;
         let owner = who.and_then(|u| self.users.get(u as usize)).is_some_and(|u| u.level == SYSOP);
         if owner && theirs > now.unix.saturating_add(120) {
             self.clock = theirs;
@@ -1536,6 +1552,9 @@ impl Node {
         } else {
             self.welcome(key);
         }
+        if let Some(u) = who.or_else(|| self.who(key)).filter(|_| self.log_end != before) {
+            self.save(disk, b'W', &[&[u], &theirs.to_le_bytes()]);
+        }
         if let Some(u) = who {
             self.arrive(u);
         }
@@ -1548,8 +1567,10 @@ impl Node {
         if self.waiting as usize + 4 > QUEUE {
             return;
         }
-        // Strangers can't use up the airtime of those who belong here
-        if self.hall && about.user == NOBODY && self.air < HALL_AIR_MAX / 2 {
+        // Strangers can't use up the airtime of those who belong here. Nor can
+        // those whom nobody approved yet
+        let member = self.users.get(about.user as usize).is_some_and(|u| u.level >= MEMBER);
+        if self.hall && !member && self.air < HALL_AIR_MAX / 2 {
             return;
         }
         while !text.is_empty() {

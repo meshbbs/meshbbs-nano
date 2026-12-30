@@ -1364,7 +1364,7 @@ fn users_do_not_have_to_come_back_after_a_power_cut() {
     // The radio's clock starts from zero, but dates never go back
     let mut n = Box::new(Node::new());
     n.boot(&mut w.disk, 7);
-    let known = n.last_date();
+    let known = n.date;
     assert!(known > 1_800_000_000);
     assert_eq!(n.dated(Now { ms: 500, unix: 5 }).unix, known);
     assert_eq!(n.dated(Now { ms: 10_500, unix: 15 }).unix, known + 10);
@@ -1663,4 +1663,54 @@ fn strangers_cannot_use_up_the_airtime() {
     w.dm(1, "Does this still arrive?");
     assert_eq!(to(&w, 2), ["1>Does this still arrive?"]);
     assert!(w.dm(2, "W").contains("Casa"));
+    // Nor can those who registered, but whom nobody approved
+    let mut w = casa();
+    for n in 10..18 {
+        assert!(w.dm(n, &format!("REGISTER guest{n}")).contains("approve"));
+    }
+    w.pass(3 * HOUR);
+    for i in 0..3 * 720u32 {
+        w.queue(10 + (i % 8) as u8, 9_000 + i, if i % 2 == 0 { b"PING" } else { b"MESH" });
+        w.pass(5_000);
+    }
+    assert!(w.n.air >= HALL_AIR_MAX / 3, "{}", w.n.air);
+    w.sent.clear();
+    w.dm(1, "And this?");
+    assert_eq!(to(&w, 2), ["1>And this?"]);
+}
+
+#[test]
+fn the_board_knows_the_last_thing_each_of_them_changed() {
+    let mut w = casa();
+    w.dm(1, ".A carol");
+    let start = w.n.last_sent(&[3; 32]);
+    // Nothing changed, so sending it again would do no harm
+    for c in ["K", "PING", "W", "V nobody", "R"] {
+        w.dm(3, c);
+    }
+    assert_eq!(w.n.last_sent(&[3; 32]), start);
+    // Every command that does something counts, not only posts
+    for c in ["BAN bob", "V bob", "hello", "M alice psst", "D 1", "BAN bob"] {
+        let before = w.n.last_sent(&[3; 32]);
+        w.dm(3, c);
+        assert!(w.n.last_sent(&[3; 32]) == w.clock && w.clock > before, "{c}");
+    }
+    let last = w.clock;
+    for c in [".C Net", ".P Net", ".S carol", ".U carol"] {
+        w.dm(1, c);
+        assert_eq!(w.n.last_sent(&[1; 32]) == w.clock, c != ".S carol", "{c}");
+    }
+    w.dm(6, "REGISTER fay");
+    assert_eq!(w.n.last_sent(&[6; 32]), w.clock);
+    // Also after a restart, and after tidying up
+    let mut new = Mem::default();
+    assert!(w.restart().n.last_sent(&[3; 32]) == last);
+    let mut w = casa();
+    w.clock = 100;
+    w.dm(3, "hello");
+    let last = w.clock;
+    assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+    w.disk = new;
+    let w = w.restart();
+    assert_eq!((w.n.last_sent(&[3; 32]), w.n.last_sent(&[9; 32])), (last, 0));
 }

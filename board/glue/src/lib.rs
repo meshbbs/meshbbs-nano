@@ -133,11 +133,13 @@ fn found(account: Option<(&[u8; 32], bool)>, to: *mut u8) -> u32 {
     1 + user as u32
 }
 
-/// The date of the latest thing in the log. Whatever claims to be older was
-/// written before the board started.
+/// The date on the last message of this account that changed something, by its
+/// sender's own clock, or 0. Refuse whatever is older after a restart, or somebody
+/// could record a command and use it again. `key` has 32 bytes.
 #[no_mangle]
-pub extern "C" fn bbs_last_date() -> u32 {
-    node().last_date()
+pub extern "C" fn bbs_last_sent(key: *const u8) -> u32 {
+    // SAFETY: the host passes a whole key.
+    node().last_sent(unsafe { &*(key as *const [u8; 32]) })
 }
 
 /// Call this when the app of somebody who logged in says that it is still there,
