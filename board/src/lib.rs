@@ -336,6 +336,8 @@ struct User {
     /// The date on their last message, by their own clock. Whatever is older was
     /// recorded and sent again.
     sent: u32,
+    /// The same for what their app wrote, but by the clock of their radio.
+    wrote: u32,
 }
 
 impl User {
@@ -517,7 +519,7 @@ pub struct Node {
 impl Node {
     /// All zeros, so it takes no space in the program file. `boot` does the rest.
     pub const fn new() -> Node {
-        const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, used: 0, noted: 0, sent: 0 };
+        const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, used: 0, noted: 0, sent: 0, wrote: 0 };
         const MESSAGE: Message = Message { id: 0, at: 0, room: 0, from: 0, to: 0 };
         const OUT: Out = Out {
             to: [0; 32], text: Buf::new(), user: 0, room: 0, read: 0, more: false, report: false, from: 0, at: 0,
@@ -645,11 +647,11 @@ impl Node {
                 if let Some(u) = self.users.get_mut(x as usize) {
                     u.level = y.min(ADMIN);
                     // Somebody who comes back is still the same person
-                    let sent = if u.key == key_at(b, 2) { u.sent } else { 0 };
+                    let (sent, wrote) = if u.key == key_at(b, 2) { (u.sent, u.wrote) } else { (0, 0) };
                     u.key = key_at(b, 2);
                     u.name = [0; 12];
                     copy(&mut u.name, b.get(34..).unwrap_or(&[]));
-                    (u.flags, u.used, u.noted, u.sent) = (0, self.quarter, self.quarter, sent);
+                    (u.flags, u.used, u.noted, u.sent, u.wrote) = (0, self.quarter, self.quarter, sent, wrote);
                     self.user_count = self.user_count.max(x.saturating_add(1));
                 }
                 // Somebody else may have had this place before
@@ -687,6 +689,9 @@ impl Node {
             b'W' => {
                 if let Some(u) = self.users.get_mut(x as usize) {
                     u.sent = u32at(b, 1);
+                    if b.len() >= 9 {
+                        u.wrote = u32at(b, 5);
+                    }
                 }
             }
             b'T' => {
@@ -768,8 +773,8 @@ impl Node {
             if u.used != self.quarter {
                 ok &= self.save(new, b'D', &[&[i], &u.used.to_le_bytes()]);
             }
-            if u.sent > 0 {
-                ok &= self.save(new, b'W', &[&[i], &u.sent.to_le_bytes()]);
+            if u.sent > 0 || u.wrote > 0 {
+                ok &= self.save(new, b'W', &[&[i], &u.sent.to_le_bytes(), &u.wrote.to_le_bytes()]);
             }
             if let Some(x) = self.users.get_mut(i as usize) {
                 *x = User { noted: u.used, ..u };
@@ -1555,8 +1560,8 @@ impl Node {
     /// everything from them looks old. No date is later than `now` after this.
     pub fn forgive(&mut self, now: u32, disk: &mut impl Disk) {
         for i in 0..self.user_count {
-            if self.users.get(i as usize).is_some_and(|u| u.sent > now) {
-                self.save(disk, b'W', &[&[i], &now.to_le_bytes()]);
+            if let Some(u) = self.users.get(i as usize).copied().filter(|u| u.sent > now || u.wrote > now) {
+                self.save(disk, b'W', &[&[i], &u.sent.min(now).to_le_bytes(), &u.wrote.min(now).to_le_bytes()]);
             }
         }
     }

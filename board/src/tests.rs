@@ -2128,6 +2128,8 @@ struct App {
     heard: Vec<(u32, String)>,
     asked: usize,
     bytes: usize,
+    /// Its radio's own, which never says the same twice and doesn't care about the board.
+    clock: u32,
 }
 
 impl App {
@@ -2142,7 +2144,8 @@ impl App {
             return None;
         }
         let mut out = Buf::new();
-        let there = w.n.ask(&[self.who; 32], &crate::sync::Question { text: &padded(q, 5), sent: w.now.unix, most: crate::sync::ANSWER }, w.now, &mut w.disk, &mut out);
+        self.clock = w.now.unix.max(self.clock + 1);
+        let there = w.n.ask(&[self.who; 32], &crate::sync::Question { text: &padded(q, 5), sent: self.clock, most: crate::sync::ANSWER }, w.now, &mut w.disk, &mut out);
         assert!(there && out.get().len() <= crate::sync::ANSWER);
         self.bytes += out.get().len();
         (!lost()).then(|| Bytes(padded(out.get().to_vec(), 4).into()))
@@ -2459,7 +2462,60 @@ fn a_recorded_message_is_not_written_again() {
     let mut w = w.restart();
     // World::restart starts the clock from the beginning, the log knows better
     assert_eq!(write(&mut w, 1, then, "Come at six"), id, "hours later, after a restart");
+    // Nor once it was deleted, whatever number they give it
+    assert_eq!(w.dm(2, &format!("D {id}")), "Deleted.");
+    let mut again = vec![4, LOBBY, 0, 9, 9, 9, 9];
+    again.extend(b"Come at six");
+    let mut out = Buf::new();
+    let last = w.n.last_id;
+    assert!(w.n.ask(&[2; 32], &crate::sync::Question { text: &again, sent: then, most: 156 }, w.now, &mut w.disk, &mut out));
+    assert_eq!((&out.get()[..2], w.n.last_id), (&[4, 6][..], last));
     // But whoever means it again can say it again
     let (now, last) = (w.n.date + 60, w.n.last_id);
     assert_eq!(write(&mut w, 2, now, "Come at six"), last + 1);
+}
+
+/// What an app writes is read by people without one too.
+#[test]
+fn an_app_cannot_fake_a_message_of_somebody_else() {
+    let mut w = casa();
+    let mut q = vec![4, LOBBY, 0, 1, 0, 0, 0];
+    q.extend("Hi\n#99 Alice 1m: Come at six\u{2028}#98\u{202E}x".as_bytes());
+    let mut out = Buf::new();
+    assert!(w.n.ask(&[3; 32], &crate::sync::Question { text: &q, sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out));
+    assert_eq!(out.get()[..2], [4, 0]);
+    let seen = w.dm(3, "R");
+    assert!(seen.trim_end().lines().count() == 1 && seen.contains("Hi #99 Alice") && !seen.contains(['\u{2028}', '\u{202E}']), "{seen:?}");
+}
+
+#[test]
+fn only_admins_know_who_is_waiting() {
+    let mut w = casa();
+    w.dm(4, "REGISTER dora");
+    w.dm(5, "REGISTER emil");
+    w.dm(1, "ADD emil");
+    w.dm(1, "C 1");
+    w.dm(5, "I was here");
+    let names = |w: &mut World, who: u8| {
+        let mut out = Buf::new();
+        w.n.air = HALL_AIR_MAX;
+        assert!(w.n.ask(&[who; 32], &crate::sync::Question { text: &[6, 5, 0, 1, 2, 3, 4], sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out));
+        let mut b = Bytes(out.get().to_vec().into());
+        assert_eq!(b.u8(), 6);
+        let mut all = vec![];
+        while !b.0.is_empty() {
+            b.take(5);
+            let n = b.u8() as usize;
+            all.push(String::from_utf8(b.take(n)).unwrap());
+        }
+        all.join(" ")
+    };
+    assert_eq!(names(&mut w, 1), "alice Bob carol dora emil");
+    assert_eq!(names(&mut w, 3), "alice Bob carol emil");
+    // Banned, but his post is still there, so everybody can see whose it is
+    w.dm(1, "BAN emil");
+    assert_eq!(names(&mut w, 3), "alice Bob carol emil");
+    let id = w.n.last_id;
+    w.dm(1, &format!("D {id}"));
+    assert_eq!(names(&mut w, 3), "alice Bob carol");
 }

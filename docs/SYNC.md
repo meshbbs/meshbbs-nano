@@ -175,7 +175,8 @@ last messages of the same author instead: the same text within ten minutes count
 as a repetition.
 
 Results: 0 kept, 1 too fast, 2 mailbox full, 3 not allowed, 4 no such room or
-person, 5 the flash chip doesn't work.
+person, 5 the flash chip doesn't work, 6 older than the last one from this radio (a
+recording, or its clock was set back).
 
 ### Several radios, one account
 

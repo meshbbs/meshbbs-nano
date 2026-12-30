@@ -2,7 +2,7 @@
 //!
 //! It says every time what it has, and the board remembers nothing about it. So a
 //! packet that gets lost costs nothing but the same question again.
-use crate::{airtime, byte, copy, crc, u32at, Buf, Disk, Message, Node, Now, ADMIN, HALL_AIR_MAX, MAIL, MEMBER, MESSAGES, NOBODY, ROOMS, USERS};
+use crate::{airtime, byte, clean, copy, crc, u32at, Buf, Disk, Message, Node, Now, ADMIN, HALL_AIR_MAX, MAIL, MEMBER, MESSAGES, NOBODY, ROOMS, USERS};
 
 /// What fits in the frame from a radio to its phone.
 pub const ANSWER: usize = 156;
@@ -37,6 +37,7 @@ const FAST: u8 = 1;
 const FORBIDDEN: u8 = 3;
 const NOWHERE: u8 = 4;
 const BROKEN: u8 = 5;
+const OLD: u8 = 6;
 
 /// What kind of room.
 const PRIVATE: u8 = 1;
@@ -193,7 +194,7 @@ impl Node {
             Some(REST) => self.rest(u, q, most, disk, out),
             Some(WRITE) => self.written(u, q, sent, now, disk, out),
             Some(READ) => self.read_to(u, q, disk, out),
-            Some(WHO) => self.people(q, most, out),
+            Some(WHO) => self.people(u, q, most, out),
             _ => None,
         };
         if done.is_none() {
@@ -209,7 +210,8 @@ impl Node {
         let first = q.u8()?;
         let me = self.users.get(u as usize)?;
         // Changes when anybody's name does, so that an app only then asks who is who
-        let names = self.users.iter().take(self.user_count as usize).fold(0u16, |all, x| {
+        let members = self.users.iter().take(self.user_count as usize).filter(|x| x.level >= MEMBER && !x.is(crate::GONE));
+        let names = members.fold(0u16, |all, x| {
             all.rotate_left(1) ^ crc(&x.name) ^ crc(x.key.get(..4).unwrap_or(&[]))
         });
         out.put(&[HELLO, VERSION, me.level | (self.trusted(u) as u8) << 4, u]);
@@ -310,12 +312,15 @@ impl Node {
 
     fn written(&mut self, u: u8, mut q: Reader, sent: u32, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (room, to, own, text) = (q.u8()?, q.u8()?, q.u32()?, q.0);
-        // Packets are filled up with zeros
-        let end = text.iter().rposition(|b| *b != 0).map_or(0, |p| p + 1);
-        let text = text.get(..end).filter(|t| !t.is_empty())?;
+        // As with what people type: up to the first zero, and nothing in it that could
+        // look like a message from somebody else
+        let text = clean(text);
+        let text = Some(text.get()).filter(|t| !t.trim_ascii().is_empty())?;
         let draft = Draft { from: u, room, to, own, sent, text };
         let (result, id) = match self.repeated(&draft, now, disk) {
             Some(id) => (KEPT, id),
+            // Nor can something recorded be written again once it was deleted
+            None if self.users.get(u as usize).is_none_or(|x| sent <= x.wrote) => (OLD, 0),
             None => self.write(&draft, now, disk),
         };
         let date = self.visible(u, id).and_then(|m| Kept::read(m, disk)).map_or(0, |k| k.date());
@@ -351,7 +356,7 @@ impl Node {
     }
 
     fn write(&mut self, d: &Draft, now: Now, disk: &mut impl Disk) -> (u8, u32) {
-        let Draft { from: u, room, to, own, text, .. } = *d;
+        let Draft { from: u, room, to, own, sent, text } = *d;
         if self.room_name(room).is_empty() || !self.may_see(u, room) {
             return (NOWHERE, 0);
         }
@@ -359,7 +364,7 @@ impl Node {
         if room == MAIL && !reader.is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE)) {
             return (NOWHERE, 0);
         }
-        if core::str::from_utf8(text).is_err() || text.iter().any(|b| *b < b' ' && *b != b'\n') {
+        if core::str::from_utf8(text).is_err() {
             return (FORBIDDEN, 0);
         }
         let Some(calls) = self.calls.get_mut(u as usize) else { return (FORBIDDEN, 0) };
@@ -368,6 +373,10 @@ impl Node {
         }
         *calls += 1;
         let to = if room == MAIL { to } else { NOBODY };
+        let typed = self.users.get(u as usize).map_or(0, |x| x.sent);
+        if !self.save(disk, b'W', &[&[u], &typed.to_le_bytes(), &sent.to_le_bytes()]) {
+            return (BROKEN, 0);
+        }
         let Some(id) = self.keep(u, room, to, text, now, disk) else { return (BROKEN, 0) };
         if let Some(w) = self.written.get_mut(self.written_next as usize % WRITTEN) {
             *w = (u, own, id);
@@ -394,11 +403,21 @@ impl Node {
         Some(())
     }
 
-    fn people(&self, mut q: Reader, most: usize, out: &mut Buf<ANSWER>) -> Option<()> {
+    /// Whether somebody may know who has this account: members, and whoever wrote or got
+    /// something they can read. Who is waiting or banned is for admins only.
+    fn may_know(&self, u: u8, other: u8) -> bool {
+        let admin = self.users.get(u as usize).is_some_and(|x| x.level >= ADMIN);
+        let member = self.users.get(other as usize).is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE));
+        let seen = || self.messages.iter().any(|m| (m.from == other || (m.room == MAIL && m.to == other)) && self.visible(u, m.id).is_some());
+        admin || member || seen()
+    }
+
+    fn people(&self, u: u8, mut q: Reader, most: usize, out: &mut Buf<ANSWER>) -> Option<()> {
         out.put(&[WHO]);
         let count = q.u8()? as usize;
         for i in q.0.get(..count)? {
-            let Some(x) = self.users.get(..self.user_count as usize).and_then(|all| all.get(*i as usize)) else { continue };
+            let all = self.users.get(..self.user_count as usize);
+            let Some(x) = all.and_then(|all| all.get(*i as usize)).filter(|_| self.may_know(u, *i)) else { continue };
             let name = self.name(*i);
             if out.n + 6 + name.len() > most {
                 break;
