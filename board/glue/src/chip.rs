@@ -32,6 +32,8 @@ impl Chip for Host {
 static mut FLASH: Flash<Host> = Flash::new(Host);
 /// Tidying failed. Rather run with a long log than try again forever.
 static mut GAVE_UP: bool = false;
+/// The owner wants it now.
+static mut ASKED: bool = false;
 
 pub fn disk() -> &'static mut Flash<Host> {
     // SAFETY: single-threaded, and nothing keeps it.
@@ -48,7 +50,7 @@ pub extern "C" fn bbs_open(seed: u32) -> u32 {
     // SAFETY: a new board is all zeros. It is too large for the stack.
     unsafe { core::ptr::write_bytes(node() as *mut Node, 0, 1) };
     node().boot(disk(), seed);
-    if disk().untidy(node()) {
+    if disk().untidy(node()) || unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(ASKED)) } {
         unsafe { GAVE_UP = !disk().tidy(node()) };
         // SAFETY: a new board is all zeros. It is too large for the stack.
         unsafe { core::ptr::write_bytes(node() as *mut Node, 0, 1) };
@@ -58,6 +60,12 @@ pub extern "C" fn bbs_open(seed: u32) -> u32 {
         node().boot(disk(), seed);
     }
     1
+}
+
+/// Tidy up at the next `bbs_open`, also if it isn't time yet.
+#[no_mangle]
+pub extern "C" fn bbs_tidy() {
+    unsafe { ASKED = true }
 }
 
 /// 1 if it is time to restart, so that `bbs_open` can tidy up.

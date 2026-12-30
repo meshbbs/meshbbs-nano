@@ -23,7 +23,7 @@ mod size {
     pub const USERS: usize = 250;
     pub const ROOMS: usize = 16;
     pub const MESSAGES: usize = 4096;
-    pub const BYTES: usize = 84 * 1024;
+    pub const BYTES: usize = 88 * 1024;
 }
 #[cfg(feature = "large")]
 mod size {
@@ -39,6 +39,10 @@ const REPLY: usize = PART * 3;
 /// Airtime saved up at most, in ms. Refills at 2.5%, so no hour exceeds 5%.
 const AIR_MAX: u32 = 90_000;
 const AIR_REFILL: u64 = 40;
+/// Where people log in, posts go out by themselves. That gets 1%, and no hour
+/// exceeds 2%.
+const HALL_AIR_MAX: u32 = 36_000;
+const HALL_AIR_REFILL: u64 = 100;
 /// Commands per person per minute, and welcomes to strangers per hour.
 const CALLS: u8 = 10;
 const WELCOMES: u8 = 12;
@@ -46,10 +50,26 @@ const WELCOMES: u8 = 12;
 const GREETING: usize = 100;
 const JOIN: &[u8] = b"New here? Write REGISTER and a name";
 const _: () = assert!(GREETING + 1 + JOIN.len() <= PART);
-/// Where people log in, they get what they missed: for this many minutes after
-/// the last sign of life, and this many messages before they have to ask.
+/// Where people log in, guests get what they missed: for this many minutes after
+/// the last sign of life, and this many messages before they have to ask. Having
+/// the room open in the app is a sign of life, see `stay`.
 const HERE: u32 = 30;
 const HELPING: u8 = 16;
+/// Users get private messages, and what is in private rooms, without any of
+/// that. Whoever doesn't confirm is tried again after an hour, and after so many
+/// times every four hours. In minutes.
+const RETRY: u32 = 60;
+const RETRIES: u8 = 12;
+const RETRY_LATER: u32 = 240;
+/// Accounts of guests go when nobody uses them. This is counted in quarters of a
+/// day that the board was running, because after a restart its clock is wrong.
+const QUARTER: u64 = 6 * 3_600_000;
+const UNUSED: u16 = 60 * 4;
+const WARNING: u16 = 53 * 4;
+const UNWANTED: u16 = 7 * 4;
+/// New guests in 24 hours.
+const JOINERS: usize = 8;
+const DAY: u32 = 24 * 60;
 /// New members start with a few recent posts, not with the first one ever.
 const RECENT: u32 = 10;
 /// New radio keys cost nothing, so strangers can't take every place.
@@ -73,9 +93,29 @@ const MAIL: u8 = 1;
 
 const BANNED: u8 = 0;
 const WAITING: u8 = 1;
+/// Guests and users. What makes the difference is `USER`, so that older versions
+/// can still read the log.
 const MEMBER: u8 = 2;
-const AIDE: u8 = 3;
+const ADMIN: u8 = 3;
 const SYSOP: u8 = 4;
+
+/// Knows the password for users, or a sysop said so. Stays for good.
+const USER: u8 = 1;
+/// A guest who stays for good.
+const STICKY: u8 = 2;
+/// Was told that the account is about to go.
+const WARNED: u8 = 4;
+/// Deleted. Only here because posts need an author. Also banned, for older
+/// versions that don't know this.
+const GONE: u8 = 8;
+
+/// How somebody logged in.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Role {
+    Guest,
+    User,
+    Owner,
+}
 
 /// The memory budget. Growing past it is a compile error.
 const _: () = assert!(core::mem::size_of::<Node>() <= BYTES);
@@ -260,9 +300,24 @@ struct User {
     /// Another key with the same first six bytes was seen: we can no longer
     /// tell the two apart, so neither gets in.
     clash: bool,
+    flags: u8,
+    /// The quarter in which they last did something, and what the log says.
+    used: u16,
+    noted: u16,
 }
 
 impl User {
+    fn is(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+    /// A user, or more than that.
+    fn trusted(&self) -> bool {
+        self.is(USER) || self.level >= ADMIN
+    }
+    /// Never deleted for not being used.
+    fn stays(&self) -> bool {
+        self.trusted() || self.is(STICKY)
+    }
     fn own(&mut self, is: bool) {
         if is && self.level != SYSOP {
             (self.was, self.level) = (self.level, SYSOP);
@@ -365,12 +420,25 @@ pub struct Node {
     calls: [u8; USERS + 1],
     welcomes: u8,
     greeting: Buf<GREETING>,
+    /// Strangers who were told how to join. Apps log in again and again.
+    greeted: [u32; 16],
+    greeted_next: u8,
 
     /// People log in here, as in MeshCore's rooms, so posts can come to them.
     hall: bool,
     /// The minute each of them stops being here, and how much they still get.
     here: [u32; USERS],
     helping: [u8; USERS],
+    /// How often in a row they didn't confirm, and the minute of the next try.
+    failed: [u8; USERS],
+    retry: [u32; USERS],
+    /// Private rooms: guests don't get to know about them.
+    closed: [bool; ROOMS],
+    /// Quarters of a day so far, and when the last one began.
+    quarter: u16,
+    quarter_at: u64,
+    /// When the latest guests joined, in minutes plus one.
+    joined: [u32; JOINERS],
     /// There may be something to hand out, and who is next.
     fresh: bool,
     turn: u8,
@@ -383,12 +451,16 @@ pub struct Node {
 
     /// The time on the owner's phone, for radios that forget it without power.
     clock: u32,
+    /// The latest date known for sure, and when that was: from the next call on.
+    date: u32,
+    date_at: Option<u64>,
 
     /// One message from someone whose full key we are looking up.
     held: Buf<176>,
     held_key: [u8; 32],
     held_matches: u8,
     held_owner: bool,
+    held_user: bool,
     seen: [u32; 32],
     seen_next: u8,
 
@@ -407,13 +479,13 @@ pub struct Node {
 impl Node {
     /// All zeros, so it takes no space in the program file. `boot` does the rest.
     pub const fn new() -> Node {
-        const USER: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false };
+        const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, used: 0, noted: 0 };
         const MESSAGE: Message = Message { id: 0, at: 0, room: 0, from: 0, to: 0 };
         const OUT: Out = Out {
             to: [0; 32], text: Buf::new(), user: 0, room: 0, read: 0, more: false, report: false, from: 0, at: 0,
         };
         Node {
-            users: [USER; USERS],
+            users: [NEW; USERS],
             user_count: 0,
             rooms: [[0; 16]; ROOMS],
             marks: [[0; ROOMS]; USERS],
@@ -444,19 +516,30 @@ impl Node {
             calls: [0; USERS + 1],
             welcomes: 0,
             greeting: Buf::new(),
+            greeted: [0; 16],
+            greeted_next: 0,
             hall: false,
             here: [0; USERS],
             helping: [0; USERS],
+            failed: [0; USERS],
+            retry: [0; USERS],
+            closed: [false; ROOMS],
+            quarter: 0,
+            quarter_at: 0,
+            joined: [0; JOINERS],
             fresh: false,
             turn: 0,
             arrivals: false,
             hold: 0,
             early: false,
             clock: 0,
+            date: 0,
+            date_at: None,
             held: Buf::new(),
             held_key: [0; 32],
             held_matches: 0,
             held_owner: false,
+            held_user: false,
             seen: [0; 32],
             seen_next: 0,
             mesh: Mesh { since: 0, heard: 0, unique: 0, hops: [0; 5], hubs: [0; 256], recent: [(0, 0); 128], next: 0 },
@@ -473,6 +556,8 @@ impl Node {
     /// is ignored and overwritten by the next one.
     pub fn boot(&mut self, disk: &mut impl Disk, seed: u32) {
         self.seed = seed;
+        // The log says how old each account is, so the time has to start over too
+        self.quarter = 0;
         self.todo = QUERY | START | TIME | CONTACTS | SYNC;
         (self.sf, self.bw) = (10, 250_000);
         self.air = AIR_MAX;
@@ -506,6 +591,9 @@ impl Node {
                 }
             }
         }
+        for u in 0..self.user_count {
+            self.enter(u, self.home(u));
+        }
     }
 
     fn replay(&mut self, kind: u8, b: &[u8], at: u32) {
@@ -513,11 +601,16 @@ impl Node {
         match kind {
             b'U' => {
                 if let Some(u) = self.users.get_mut(x as usize) {
-                    u.level = y.min(AIDE);
+                    u.level = y.min(ADMIN);
                     u.key = key_at(b, 2);
                     u.name = [0; 12];
                     copy(&mut u.name, b.get(34..).unwrap_or(&[]));
+                    (u.flags, u.used, u.noted) = (0, self.quarter, self.quarter);
                     self.user_count = self.user_count.max(x.saturating_add(1));
+                }
+                // Somebody else may have had this place before
+                if let Some(m) = self.marks.get_mut(x as usize) {
+                    *m = [0; ROOMS];
                 }
             }
             b'L' => {
@@ -526,7 +619,34 @@ impl Node {
                     if u.level < MEMBER && y >= MEMBER && marks.iter().all(|m| *m == 0) {
                         *marks = [recent; ROOMS];
                     }
-                    u.level = y.min(AIDE);
+                    u.level = y.min(ADMIN);
+                    if y == BANNED {
+                        u.flags &= !(USER | STICKY);
+                    }
+                }
+            }
+            b'F' => {
+                if let Some(u) = self.users.get_mut(x as usize) {
+                    u.flags = y;
+                    if u.is(GONE) {
+                        (u.level, u.was) = (BANNED, BANNED);
+                    }
+                }
+            }
+            // Last used, how long the board has been running, whether a room is private
+            b'D' => {
+                if let Some(u) = self.users.get_mut(x as usize) {
+                    u.noted = u16::from_le_bytes([y, byte(b, 2)]);
+                    u.used = u.noted;
+                }
+            }
+            b'T' => {
+                self.quarter = u16::from_le_bytes([x, y]);
+                self.later(u32at(b, 2));
+            }
+            b'K' if x > MAIL => {
+                if let Some(c) = self.closed.get_mut(x as usize) {
+                    *c = y == 1;
                 }
             }
             b'R' => {
@@ -546,6 +666,7 @@ impl Node {
                 match self.messages.get_mut(id as usize % MESSAGES) {
                     Some(m) if kind == b'P' => {
                         *m = Message { id, at, room: byte(b, 4), from: byte(b, 5), to: byte(b, 6) };
+                        self.later(u32at(b, 7));
                     }
                     Some(m) if kind == b'X' && m.id == id => m.from = NOBODY,
                     _ => {}
@@ -585,15 +706,23 @@ impl Node {
     /// If this fails, start again from the old one.
     pub fn compact(&mut self, old: &mut impl Disk, new: &mut impl Disk, most: u32) -> bool {
         self.log_end = 0;
-        let mut ok = true;
+        // First the time, because new accounts count as used now
+        let mut ok = self.save(new, b'T', &[&self.quarter.to_le_bytes(), &self.date.to_le_bytes()]);
         for i in 0..self.user_count {
+            // Saving an account starts it from zero, so this comes first
             let Some(u) = self.users.get(i as usize).copied() else { break };
+            let marks = self.marks.get(i as usize).copied().unwrap_or([0; ROOMS]);
             ok &= self.save(new, b'U', &[&[i, u.level], &u.key, &u.name]);
-            if let Some(x) = self.users.get_mut(i as usize) {
-                x.level = u.level;
+            if u.flags != 0 {
+                ok &= self.save(new, b'F', &[&[i, u.flags]]);
             }
-            for r in 0..ROOMS as u8 {
-                let mark = self.marks.get(i as usize).and_then(|m| m.get(r as usize)).copied().unwrap_or(0);
+            if u.used != self.quarter {
+                ok &= self.save(new, b'D', &[&[i], &u.used.to_le_bytes()]);
+            }
+            if let Some(x) = self.users.get_mut(i as usize) {
+                *x = User { noted: u.used, ..u };
+            }
+            for (r, mark) in (0..).zip(marks) {
                 if mark > 0 {
                     ok &= self.save(new, b'M', &[&[i, r], &mark.to_le_bytes()]);
                 }
@@ -602,6 +731,9 @@ impl Node {
         for i in 2..ROOMS as u8 {
             let Some(name) = self.rooms.get(i as usize).copied() else { break };
             if byte(&name, 0) != 0 {
+                if self.is_closed(i) {
+                    ok &= self.save(new, b'K', &[&[i, 1]]);
+                }
                 ok &= self.save(new, b'R', &[&[i], &name]);
             }
         }
@@ -660,6 +792,7 @@ impl Node {
 
     /// Feed received bytes. Commands for the radio are added to `out`.
     pub fn receive(&mut self, data: &[u8], now: Now, disk: &mut impl Disk, out: &mut Buf<512>) {
+        let now = self.dated(now);
         for &b in data {
             match self.state {
                 0 => self.state = (b == b'>') as u8,
@@ -688,12 +821,14 @@ impl Node {
     /// Do whatever is due. Returns how many milliseconds nothing else will be.
     /// `quiet` means the last wait ended without data: a half frame is dropped.
     pub fn tick(&mut self, now: Now, quiet: bool, disk: &mut impl Disk, out: &mut Buf<512>) -> u32 {
+        let now = self.dated(now);
         if quiet {
             self.state = 0;
         }
-        let gained = now.ms.saturating_sub(self.air_at) / AIR_REFILL;
-        self.air = self.air.saturating_add(gained as u32).min(AIR_MAX);
-        self.air_at += gained * AIR_REFILL;
+        let (most, refill) = if self.hall { (HALL_AIR_MAX, HALL_AIR_REFILL) } else { (AIR_MAX, AIR_REFILL) };
+        let gained = now.ms.saturating_sub(self.air_at) / refill;
+        self.air = self.air.saturating_add(gained as u32).min(most);
+        self.air_at += gained * refill;
         let minute = (now.ms / 60_000) as u32;
         if minute != self.minute {
             self.minute = minute;
@@ -701,6 +836,15 @@ impl Node {
             if minute.is_multiple_of(60) {
                 self.welcomes = 0;
             }
+            // Time to try somebody again who wasn't there
+            for r in self.retry.iter_mut().filter(|r| (1..=minute).contains(*r)) {
+                *r = 0;
+                self.fresh = true;
+            }
+        }
+        if now.ms.saturating_sub(self.quarter_at) >= QUARTER {
+            self.quarter_at = now.ms;
+            self.tend(now, disk);
         }
         // Now and then make sure the radio is still there. Nothing goes on air.
         if now.ms > self.due + 300_000 {
@@ -733,6 +877,69 @@ impl Node {
         }
     }
 
+    /// It is at least this late now.
+    fn later(&mut self, date: u32) {
+        if date > self.date {
+            (self.date, self.date_at) = (date, None);
+        }
+    }
+
+    /// Some radios forget the time without power. What is in the log was written
+    /// before now, so it can't be earlier than that.
+    fn dated(&mut self, now: Now) -> Now {
+        let at = *self.date_at.get_or_insert(now.ms);
+        let known = self.date.saturating_add((now.ms.saturating_sub(at) / 1000) as u32);
+        Now { unix: now.unix.max(known), ..now }
+    }
+
+    /// Four times a day: accounts that nobody uses are warned, and then go.
+    /// Without guests there is nothing to do, and nothing is written.
+    fn tend(&mut self, now: Now, disk: &mut impl Disk) {
+        let guest = |u: &User| u.level > BANNED && !u.stays();
+        if !self.hall || !self.users.iter().take(self.user_count as usize).any(guest) {
+            return;
+        }
+        let quarter = self.quarter.wrapping_add(1);
+        // If the time can't be kept, nobody goes either
+        if !self.save(disk, b'T', &[&quarter.to_le_bytes(), &now.unix.to_le_bytes()]) {
+            return;
+        }
+        for i in 0..self.user_count {
+            let Some(u) = self.users.get(i as usize).copied().filter(guest) else { continue };
+            if u.used.wrapping_sub(u.noted) as i16 >= 4 {
+                self.save(disk, b'D', &[&[i], &u.used.to_le_bytes()]);
+            }
+            let unused = quarter.wrapping_sub(u.used);
+            if unused >= if u.level == WAITING { UNWANTED } else { UNUSED } {
+                self.forget(i, disk);
+            } else if u.level == WAITING || unused < WARNING {
+                if u.is(WARNED) {
+                    self.save(disk, b'F', &[&[i, u.flags & !WARNED]]);
+                }
+            } else if !u.is(WARNED) && self.waiting as usize + 4 <= QUEUE {
+                self.save(disk, b'F', &[&[i, u.flags | WARNED]]);
+                let mut r = Buf::<PART>::new();
+                r.put(b"Nobody used this account for a long time. In ");
+                r.num((UNUSED - unused).div_ceil(4) as u32);
+                r.put(b" days it goes. To keep it, write N.");
+                self.reply(&u.key, r.get(), About { user: i, ..ANSWER });
+            }
+        }
+    }
+
+    /// Delete an account, and the mail in it. What they posted stays, so their
+    /// place is only free once the last of that is gone.
+    fn forget(&mut self, u: u8, disk: &mut impl Disk) {
+        if !self.save(disk, b'F', &[&[u, GONE]]) {
+            return;
+        }
+        for i in 0..MESSAGES {
+            if let Some(m) = self.messages.get(i).copied().filter(|m| m.id > 0 && m.room == MAIL && m.to == u && m.from != NOBODY) {
+                self.erase(&m, disk);
+            }
+        }
+    }
+
     fn command(&mut self, what: u8, parts: &[&[u8]], now: Now, out: &mut Buf<512>) {
         let len: usize = parts.iter().map(|p| p.len()).sum();
         out.put(b"<");
@@ -752,7 +959,7 @@ impl Node {
             self.hold = now.ms + AFTER_LOGIN;
         }
         let ready = now.ms >= self.hold;
-        if ready && self.fresh && self.waiting == 0 {
+        if ready && self.fresh && self.waiting == 0 && self.hall {
             self.hand_out(disk);
         }
         // Lowest set bit: the most urgent thing to do
@@ -814,12 +1021,15 @@ impl Node {
         }
         self.tries += 1;
         let Some(&Out { report, user, room, from, .. }) = self.queue.get(self.head as usize) else { return };
-        if self.tries >= if report || self.flooded { 2 } else { 4 } {
+        let failed = self.failed.get(user as usize).copied().unwrap_or(0);
+        let most = if failed > 0 { 1 } else if report || self.flooded { 2 } else { 4 };
+        if self.tries >= most {
             // Skip the rest of this reply too, so nothing counts as read
             while self.next() {}
-            // They are gone. Nothing more until they come back
-            if let Some(h) = self.here.get_mut(user as usize) {
-                *h = 0;
+            self.away(user, if failed < RETRIES { RETRY } else { RETRY_LATER });
+            // Counted only for those who are tried again
+            if let Some(f) = self.failed.get_mut(user as usize).filter(|_| self.retry.get(user as usize).is_some_and(|r| *r > 0)) {
+                *f = failed.saturating_add(1);
             }
             if from != NOBODY {
                 self.save_mark(user, room, disk);
@@ -832,6 +1042,10 @@ impl Node {
     fn delivered(&mut self, disk: &mut impl Disk) {
         let Some(&Out { user, room, read, from, .. }) = self.queue.get(self.head as usize) else { return };
         self.next();
+        if let (Some(f), Some(r)) = (self.failed.get_mut(user as usize), self.retry.get_mut(user as usize)) {
+            self.fresh |= *f > 0;
+            (*f, *r) = (0, 0);
+        }
         if read == 0 {
             return;
         }
@@ -841,12 +1055,13 @@ impl Node {
         // While more of the same follows, one record at the end will do. Without
         // it, after a power cut, the last few would come twice
         let next = self.next_for(user).filter(|_| from != NOBODY);
-        let on = self.is_here(user) && self.helping.get(user as usize).is_some_and(|n| *n > 0);
-        if !on || next.is_none_or(|m| m.room != room) {
+        if next.is_none_or(|m| m.room != room) {
             self.save_mark(user, room, disk);
         }
-        if next.is_some() && self.is_here(user) && !on {
-            let left = (0..ROOMS as u8).map(|r| self.unread(user, r).count() as u32).sum();
+        let had = self.helping.get(user as usize).is_none_or(|n| *n == 0);
+        if from != NOBODY && had && self.is_here(user) && !self.urgent(user, room) && self.behind(user) {
+            let others = (0..ROOMS as u8).filter(|r| !self.urgent(user, *r));
+            let left = others.map(|r| self.unread(user, r).count() as u32).sum();
             let mut r = Buf::<PART>::new();
             r.put(b"+");
             r.num(left);
@@ -863,8 +1078,8 @@ impl Node {
         }
     }
 
-    // Where people log in, posts come to them, one by one and only while they
-    // are here
+    // Where people log in, posts come to them, one by one. To guests only while
+    // they are here. To users always, if it is mail or in a private room.
 
     fn is_here(&self, u: u8) -> bool {
         self.here.get(u as usize).is_some_and(|until| *until > self.minute)
@@ -872,38 +1087,68 @@ impl Node {
 
     /// A sign of life from a member.
     fn arrive(&mut self, u: u8) {
-        if !self.hall || self.users.get(u as usize).is_none_or(|u| u.level < MEMBER || u.clash) {
-            return;
+        let quarter = self.quarter;
+        match self.users.get_mut(u as usize) {
+            Some(x) if self.hall && x.level >= MEMBER && !x.clash => x.used = quarter,
+            _ => return,
         }
         if let (Some(h), Some(n)) = (self.here.get_mut(u as usize), self.helping.get_mut(u as usize)) {
             (*h, *n) = (self.minute + HERE + 1, HELPING);
         }
+        if let (Some(f), Some(r)) = (self.failed.get_mut(u as usize), self.retry.get_mut(u as usize)) {
+            (*f, *r) = (0, 0);
+        }
         self.fresh = true;
     }
 
-    /// The oldest message in any room that this member may see and hasn't.
+    /// They don't confirm. Nothing more until they come back, and to users for
+    /// so many minutes.
+    fn away(&mut self, u: u8, minutes: u32) {
+        let user = self.trusted(u);
+        if let (Some(h), Some(r)) = (self.here.get_mut(u as usize), self.retry.get_mut(u as usize)) {
+            (*h, *r) = (0, if user { self.minute + minutes } else { 0 });
+        }
+    }
+
+    /// Whether this goes to them without waiting for a sign of life.
+    fn urgent(&self, u: u8, room: u8) -> bool {
+        (room == MAIL || self.is_closed(room)) && self.trusted(u)
+    }
+
+    /// Whether anything waits that isn't urgent.
+    fn behind(&self, u: u8) -> bool {
+        self.next_in(u, |r| !self.urgent(u, r)).is_some()
+    }
+
+    /// The oldest message that this member may get now.
     fn next_for(&self, u: u8) -> Option<Message> {
+        let all = self.is_here(u) && self.helping.get(u as usize).is_some_and(|n| *n > 0);
+        self.next_in(u, |r| all || self.urgent(u, r))
+    }
+
+    /// The oldest message in any of these rooms that this member may see and hasn't.
+    fn next_in(&self, u: u8, wanted: impl Fn(u8) -> bool) -> Option<Message> {
         let marks = self.marks.get(u as usize)?;
         let mark = |r: u8| marks.get(r as usize).copied().unwrap_or(0);
         let first = self.last_id.saturating_sub(MESSAGES as u32) + 1;
         (first..self.last_id + 1).find_map(|id| {
             let m = self.messages.get(id as usize % MESSAGES)?;
             let theirs = m.from != u && m.from != NOBODY && (m.room != MAIL || m.to == u);
-            (m.id == id && theirs && id > mark(m.room)).then_some(*m)
+            (m.id == id && theirs && id > mark(m.room) && wanted(m.room) && self.may_see(u, m.room)).then_some(*m)
         })
     }
 
-    /// Queue one more message for somebody who is here, everybody in turn.
+    /// Queue one more message for somebody, everybody in turn.
     fn hand_out(&mut self, disk: &mut impl Disk) {
         // Answers come first, so some airtime is kept for them
-        if self.air < AIR_MAX / 6 {
+        if self.air < HALL_AIR_MAX / 6 {
             return;
         }
         for i in 0..self.user_count as usize {
             let u = (self.turn as usize + i).checked_rem(self.user_count as usize).unwrap_or(0) as u8;
             let Some(&User { key, room, level, clash, .. }) = self.users.get(u as usize) else { continue };
-            let more = self.helping.get(u as usize).is_some_and(|n| *n > 0);
-            if !more || !self.is_here(u) || level < MEMBER || clash {
+            let later = self.retry.get(u as usize).is_some_and(|r| *r > self.minute);
+            if later || level < MEMBER || clash {
                 continue;
             }
             let Some(m) = self.next_for(u) else { continue };
@@ -913,9 +1158,7 @@ impl Node {
             let words = body.get(11..).unwrap_or(&[]);
             if u32at(body, 0) != m.id || words.is_empty() {
                 // The disk doesn't work right now
-                if let Some(h) = self.here.get_mut(u as usize) {
-                    *h = 0;
-                }
+                self.away(u, 1);
                 continue;
             }
             let mut text = Buf::<260>::new();
@@ -933,8 +1176,9 @@ impl Node {
                 }
                 text.put(words);
             }
-            if let Some(n) = self.helping.get_mut(u as usize) {
-                *n -= 1;
+            let urgent = self.urgent(u, m.room);
+            if let Some(n) = self.helping.get_mut(u as usize).filter(|_| !urgent) {
+                *n = n.saturating_sub(1);
             }
             self.turn = u.wrapping_add(1);
             self.reply(&key, text.get(), About { user: u, room: m.room, read: m.id, report: false, from: m.from, at: u32at(body, 7) });
@@ -990,6 +1234,8 @@ impl Node {
                     if same && byte(f, 33) == 1 {
                         self.held_key = key_at(f, 1);
                         self.held_owner = byte(f, 34) & 1 == 1;
+                        // Elsewhere this bit is about telemetry
+                        self.held_user = self.hall && byte(f, 34) & 3 != 0;
                         self.held_matches = self.held_matches.saturating_add(1);
                     }
                 }
@@ -1005,6 +1251,9 @@ impl Node {
             }
             (START, 5) => {
                 self.hall = byte(f, 1) == ROOM_SERVER;
+                // Something may have come in just before the power went
+                self.fresh |= self.hall;
+                self.quarter_at = now.ms;
                 self.bw = u32at(f, 52);
                 self.sf = byte(f, 56);
             }
@@ -1053,18 +1302,137 @@ impl Node {
         }
     }
 
+    /// The account that this key, or its first six bytes, belongs to.
+    fn who(&self, key: &[u8]) -> Option<u8> {
+        let mut users = self.users.iter().take(self.user_count as usize);
+        users.position(|u| !u.is(GONE) && key.get(..6).is_some_and(|k| u.key.starts_with(k))).map(|i| i as u8)
+    }
+
     /// For radios where people log in: call this for everybody who does, before
-    /// passing on what they write. `owner` if they proved to be the owner.
+    /// passing on what they write. The role is what they proved to be.
     ///
-    /// Members then get what they missed. Newcomers are told what to do.
-    pub fn login(&mut self, key: &[u8; 32], owner: bool) {
-        self.known(key, Some(owner));
+    /// Members then get what they missed. Newcomers are told what to do, once.
+    pub fn login(&mut self, key: &[u8; 32], role: Role, disk: &mut impl Disk) {
+        self.known(key, Some(role == Role::Owner));
         self.arrivals = true;
-        let mut members = self.users.iter().take(self.user_count as usize);
-        match members.position(|u| u.key.get(..6) == key.get(..6)) {
-            Some(u) => self.arrive(u as u8),
+        match self.who(key) {
+            Some(u) => {
+                if role != Role::Guest && self.hall && self.users.get(u as usize).is_some_and(|x| x.key == *key) {
+                    self.adopt(u, disk);
+                }
+                // Nobody should tell guests what was meant for a private room
+                self.enter(u, self.home(u));
+                self.arrive(u);
+            }
+            None if self.greeted.contains(&hash(self.seed, &[key])) => {}
             None => self.welcome(key),
         }
+    }
+
+    /// The app of somebody who logged in still has the room open. Apps say so
+    /// every minute or two. Strangers get nothing for it.
+    pub fn stay(&mut self, key: &[u8; 32]) {
+        let Some(u) = self.who(key).filter(|u| self.users.get(*u as usize).is_some_and(|x| x.key == *key)) else { return };
+        let left = self.helping.get(u as usize).copied().unwrap_or(0);
+        self.arrive(u);
+        // Only those who have read everything get a new helping. What piled up
+        // before could take all the airtime, so they still have to ask for that.
+        if self.behind(u) {
+            if let Some(n) = self.helping.get_mut(u as usize) {
+                *n = left;
+            }
+        }
+    }
+
+    /// From now on this is the account of a user.
+    fn adopt(&mut self, u: u8, disk: &mut impl Disk) -> bool {
+        let Some(x) = self.users.get(u as usize).copied() else { return false };
+        let owner = x.level == SYSOP;
+        let level = if owner { x.was } else { x.level };
+        // Whoever was thrown out doesn't get back in with the password
+        if (x.is(USER) && level >= MEMBER) || (level == BANNED && !owner) {
+            return false;
+        }
+        let ok = level >= MEMBER || self.save(disk, b'L', &[&[u, MEMBER]]);
+        let ok = ok && self.save(disk, b'F', &[&[u, x.flags & !WARNED | USER]]);
+        if let Some(x) = self.users.get_mut(u as usize) {
+            x.own(owner);
+        }
+        if ok {
+            // A few recent posts, not everything there ever was
+            let recent = self.last_id.saturating_sub(RECENT);
+            for r in 0..ROOMS as u8 {
+                if !self.is_closed(r) {
+                    continue;
+                }
+                if let Some(m) = self.marks.get_mut(u as usize).and_then(|m| m.get_mut(r as usize)) {
+                    *m = recent.max(*m);
+                }
+                self.save_mark(u, r, disk);
+            }
+            self.enter(u, self.home(u));
+            self.fresh = true;
+        }
+        ok
+    }
+
+    /// Make a private room, or turn this one into one.
+    fn close(&mut self, room: Option<u8>, name: &[u8], disk: &mut impl Disk) -> bool {
+        let free = (MAIL + 1..ROOMS as u8).find(|i| self.room_name(*i).is_empty());
+        // First that it is private: a power failure must not leave it open
+        let done = match (room, free) {
+            (Some(i), _) if i > MAIL => self.save(disk, b'K', &[&[i, 1]]),
+            (None, Some(i)) => self.save(disk, b'K', &[&[i, 1]]) && self.save(disk, b'R', &[&[i], name]),
+            _ => false,
+        };
+        for u in 0..self.user_count {
+            let room = self.users.get(u as usize).map_or(LOBBY, |u| u.room);
+            if done && (room == LOBBY || !self.may_see(u, room)) {
+                self.enter(u, self.home(u));
+            }
+        }
+        done
+    }
+
+    fn is_closed(&self, room: u8) -> bool {
+        self.closed.get(room as usize).is_some_and(|c| *c)
+    }
+
+    fn trusted(&self, u: u8) -> bool {
+        self.users.get(u as usize).is_some_and(|u| u.trusted())
+    }
+
+    /// Where somebody starts, and what they write goes: for users the first of
+    /// the private rooms.
+    fn home(&self, u: u8) -> u8 {
+        let private = |r: &u8| self.is_closed(*r) && !self.room_name(*r).is_empty();
+        (0..ROOMS as u8).find(private).filter(|_| self.trusted(u)).unwrap_or(LOBBY)
+    }
+
+    /// Whether they get to know about this room at all.
+    fn may_see(&self, u: u8, room: u8) -> bool {
+        !self.is_closed(room) || self.trusted(u)
+    }
+
+    /// The account with this number: its key, and whether it is a user's. A guest
+    /// who isn't approved yet counts as nobody. There are `accounts` of them.
+    pub fn account(&self, i: u8) -> Option<(&[u8; 32], bool)> {
+        let u = self.users.get(..self.user_count as usize)?.get(i as usize)?;
+        (u.level >= MEMBER && !u.clash).then_some((&u.key, u.trusted()))
+    }
+
+    pub fn accounts(&self) -> u8 {
+        self.user_count
+    }
+
+    /// The same for a key, or its first six bytes.
+    pub fn account_of(&self, key: &[u8]) -> Option<(&[u8; 32], bool)> {
+        self.account(self.who(key)?).filter(|(k, _)| k.starts_with(key))
+    }
+
+    /// No message written before the board started has a later date than this.
+    pub fn last_date(&self) -> u32 {
+        self.date
     }
 
     /// The sysop's own words for newcomers, 100 bytes at most. A new board has
@@ -1078,6 +1446,13 @@ impl Node {
     fn welcome(&mut self, key: &[u8; 32]) {
         if self.welcomes < WELCOMES {
             self.welcomes += 1;
+            let id = hash(self.seed, &[key]);
+            if !self.greeted.contains(&id) {
+                if let Some(g) = self.greeted.get_mut(self.greeted_next as usize % 16) {
+                    *g = id;
+                }
+                self.greeted_next = self.greeted_next.wrapping_add(1);
+            }
             let mut r = Buf::<PART>::new();
             if self.greeting.n > 0 {
                 r.put(self.greeting.get());
@@ -1102,12 +1477,11 @@ impl Node {
             *s = id;
         }
         self.seen_next = self.seen_next.wrapping_add(1);
-        let who = self.users.iter().take(self.user_count as usize).position(|u| u.key.get(..6) == m.get(..6));
-        match who.and_then(|i| self.users.get(i).map(|u| (i, u))) {
+        match self.who(m).and_then(|i| self.users.get(i as usize).map(|u| (i, u))) {
             Some((_, u)) if u.clash || u.level == BANNED => {}
             Some((i, u)) => {
                 let key = u.key;
-                self.message(&key, Some(i as u8), m, now, disk);
+                self.message(&key, Some(i), m, now, disk);
             }
             None => {
                 self.held.clear();
@@ -1132,7 +1506,7 @@ impl Node {
             // Said once, because what they wrote is not kept
             Some(n) if *n == CALLS && who.is_some() => {
                 *n += 1;
-                self.reply(key, b"Too fast: that one was not kept. Try again in a minute.", ANSWER);
+                self.reply(key, b"Too fast: that one was not kept. Try again in a minute.", About { user: who.unwrap_or(NOBODY), ..ANSWER });
                 return;
             }
             _ => return,
@@ -1143,6 +1517,7 @@ impl Node {
         if owner && theirs > now.unix.saturating_add(120) {
             self.clock = theirs;
             self.todo |= TIME;
+            self.later(theirs);
         }
 
         if is(b"PING") {
@@ -1157,7 +1532,7 @@ impl Node {
         } else if let Some(u) = who {
             (room, read) = self.member(u, text, now, disk, &mut r);
         } else if verb.eq_ignore_ascii_case(b"REGISTER") {
-            self.register(key, arg, disk, &mut r);
+            self.register(key, arg, now, disk, &mut r);
         } else {
             self.welcome(key);
         }
@@ -1171,6 +1546,10 @@ impl Node {
     fn reply(&mut self, to: &[u8; 32], mut text: &[u8], about: About) {
         // Leave space for the longest reply, so one is never queued by halves
         if self.waiting as usize + 4 > QUEUE {
+            return;
+        }
+        // Strangers can't use up the airtime of those who belong here
+        if self.hall && about.user == NOBODY && self.air < HALL_AIR_MAX / 2 {
             return;
         }
         while !text.is_empty() {
@@ -1195,6 +1574,11 @@ impl Node {
     }
 
     fn find(&self, name: &[u8]) -> Option<u8> {
+        self.named(name).filter(|i| self.users.get(*i as usize).is_some_and(|u| !u.is(GONE)))
+    }
+
+    /// Also deleted accounts, whose posts are still there.
+    fn named(&self, name: &[u8]) -> Option<u8> {
         let mut want = [0; 12];
         copy(&mut want, name);
         if name.is_empty() || name.len() > 12 {
@@ -1207,15 +1591,18 @@ impl Node {
             .map(|i| i as u8)
     }
 
-    fn register(&mut self, key: &[u8; 32], name: &[u8], disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+    fn register(&mut self, key: &[u8; 32], name: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
         let fine = (3..=12).contains(&name.len())
             && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_');
         let waiting = self.users.iter().filter(|u| u.level == WAITING).count();
+        let (owner, user) = (self.held_owner, self.held_user);
+        // Somebody whose account was deleted gets their old place back
+        let old = (0..self.user_count).find(|i| self.users.get(*i as usize).is_some_and(|u| u.is(GONE) && u.key == *key));
         let no: &[u8] = if !fine {
             b"REGISTER <name>: 3-12 letters or digits"
-        } else if self.find(name).is_some() {
+        } else if self.named(name).is_some_and(|i| Some(i) != old) {
             b"That name is taken."
-        } else if !self.held_owner && waiting >= MOST_WAITING {
+        } else if !owner && !user && waiting >= MOST_WAITING {
             b"Too many people are waiting to join. Try again later."
         } else {
             b""
@@ -1224,28 +1611,56 @@ impl Node {
             r.put(no);
             return;
         }
+        let minute = (now.ms / 60_000) as u32 + 1;
+        let guest = self.hall && !owner && !user;
+        let oldest = self.joined.iter_mut().min();
+        if let Some(until) = oldest.as_ref().filter(|m| guest && ***m > 0).map(|m| **m + DAY).filter(|m| *m > minute) {
+            r.put(b"Enough new people for one day. Try again in ");
+            let wait = until - minute;
+            if wait >= 60 {
+                r.num(wait / 60);
+                r.put(b" h ");
+            }
+            r.num(wait % 60);
+            r.put(b" min.");
+            return;
+        }
         // Once the board is full, someone banned before ever being let in leaves
         // their place to others. Until then the ban is worth more.
         let full = self.user_count as usize >= USERS;
-        let used = (0..self.user_count).find(|i| full && self.never_in(*i));
+        let used = old.or((0..self.user_count).find(|i| self.unused(*i, full)));
         let place = used.unwrap_or(self.user_count);
         if place as usize >= USERS || !self.save(disk, b'U', &[&[place, WAITING], key, name]) {
             r.put(b"Sorry, no space for new members.");
-        } else if let Some(u) = self.users.get_mut(place as usize) {
+            return;
+        }
+        if let Some(u) = self.users.get_mut(place as usize) {
             (u.room, u.clash) = (LOBBY, false);
-            if self.held_owner {
-                u.own(true);
-                r.put(b"Welcome, sysop. H = help");
-            } else {
-                r.put(b"Welcome! An aide must approve you first.");
+            u.own(owner);
+        }
+        if user {
+            self.adopt(place, disk);
+        }
+        if owner {
+            r.put(b"Welcome, sysop. H = help");
+        } else if user {
+            r.put(b"Welcome! Just write. H = help");
+        } else {
+            r.put(b"Welcome! An admin must approve you first.");
+            if guest {
+                r.put(b" If you don't use it for 60 days, your account goes.");
+                if let Some(m) = self.joined.iter_mut().min() {
+                    *m = minute;
+                }
             }
         }
     }
 
-    /// Banned, and never read or wrote anything, so nothing refers to them.
-    fn never_in(&self, u: u8) -> bool {
-        self.users.get(u as usize).is_some_and(|x| x.level == BANNED)
-            && self.marks.get(u as usize).is_some_and(|m| m.iter().all(|n| *n == 0))
+    /// A place that nothing refers to: of a deleted account or, with `banned`, of
+    /// somebody who was thrown out before they ever read or wrote anything.
+    fn unused(&self, u: u8, banned: bool) -> bool {
+        let never_in = banned && self.marks.get(u as usize).is_some_and(|m| m.iter().all(|n| *n == 0));
+        self.users.get(u as usize).is_some_and(|x| x.is(GONE) || (never_in && x.level == BANNED))
             && !self.messages.iter().any(|m| m.id > 0 && (m.from == u || m.to == u))
     }
 
@@ -1260,7 +1675,7 @@ impl Node {
         (first..self.last_id + 1).filter_map(move |id| {
             let m = self.messages.get(id as usize % MESSAGES)?;
             let mine = room != MAIL || m.to == u || m.from == u;
-            (m.id == id && m.room == room && mine && m.from != NOBODY).then_some(m)
+            (m.id == id && m.room == room && mine && m.from != NOBODY && self.may_see(u, room)).then_some(m)
         })
     }
 
@@ -1303,10 +1718,10 @@ impl Node {
         let alone = arg.is_empty();
         let one = !alone && !arg.contains(&b' ');
         let id = number(arg);
-        let by_name = |i: &u8| !alone && self.room_name(*i).eq_ignore_ascii_case(arg);
+        let by_name = |i: &u8| !alone && self.may_see(u, *i) && self.room_name(*i).eq_ignore_ascii_case(arg);
         let named = (0..ROOMS as u8).find(by_name);
         if level < MEMBER {
-            r.put(b"Waiting for an aide to approve you.");
+            r.put(b"Waiting for an admin to approve you.");
         } else if is(b"M") && !alone {
             // Never a post, whatever follows: it was meant for one person
             self.mail(u, arg, now, disk, r);
@@ -1315,7 +1730,7 @@ impl Node {
         } else if is(b"N") && alone {
             if !self.hall {
                 return (room, self.read_new(u, room, now, disk, r));
-            } else if self.next_for(u).is_none() {
+            } else if self.next_in(u, |_| true).is_none() {
                 r.put(b"Nothing new.");
             }
             // Otherwise it comes by itself
@@ -1331,7 +1746,7 @@ impl Node {
             self.look_back(u, room, id.unwrap_or(u32::MAX), now, disk, r);
         } else if is(b"K") && alone {
             for i in 0..ROOMS as u8 {
-                if self.room_name(i).is_empty() {
+                if self.room_name(i).is_empty() || !self.may_see(u, i) {
                     continue;
                 }
                 r.num(i as u32 + 1);
@@ -1346,7 +1761,7 @@ impl Node {
             }
         } else if is(b"C") && (alone || id.is_some() || named.is_some()) {
             let i = id.map(|n| u8::try_from(n.wrapping_sub(1)).unwrap_or(NOBODY)).or(named);
-            match i.filter(|i| !self.room_name(*i).is_empty()) {
+            match i.filter(|i| !self.room_name(*i).is_empty() && self.may_see(u, *i)) {
                 Some(MAIL) => return (MAIL, self.read_mail(u, now, disk, r)),
                 Some(i) => {
                     self.enter(u, i);
@@ -1376,7 +1791,7 @@ impl Node {
         } else if let Some(id) = id.filter(|_| is(b"D")) {
             let m = self.messages.get(id as usize % MESSAGES).copied();
             let m = m.filter(|m| id > 0 && m.id == id && m.from != NOBODY);
-            match m.filter(|m| m.from == u || (m.room == MAIL && m.to == u) || (m.room != MAIL && level >= AIDE)) {
+            match m.filter(|m| m.from == u || (m.room == MAIL && m.to == u) || (m.room != MAIL && level >= ADMIN)) {
                 Some(m) if self.erase(&m, disk) => r.put(b"Deleted."),
                 _ => r.put(b"You can't delete that."),
             };
@@ -1384,7 +1799,7 @@ impl Node {
             r.put(self.name(u));
             r.put(b" in ");
             r.put(self.room_name(room));
-        } else if level >= AIDE && is(b"P") && alone {
+        } else if level >= ADMIN && is(b"P") && alone {
             r.put(b"Waiting:");
             for i in 0..self.user_count {
                 if self.users.get(i as usize).is_some_and(|u| u.level == WAITING) && r.n < PART - 13 {
@@ -1392,17 +1807,41 @@ impl Node {
                     r.put(self.name(i));
                 }
             }
-        } else if one && ((level >= AIDE && (is(b"V") || is(b"BAN"))) || (level >= SYSOP && is(b".A"))) {
+        } else if one && ((level >= ADMIN && (is(b"V") || is(b"BAN"))) || (level >= SYSOP && is(b".A"))) {
             match self.find(arg) {
                 Some(p) if self.users.get(p as usize).is_some_and(|p| p.level < level) => {
-                    let to = if is(b"V") { MEMBER } else if is(b".A") { AIDE } else { BANNED };
+                    let to = if is(b"V") { MEMBER } else if is(b".A") { ADMIN } else { BANNED };
                     self.save(disk, b'L', &[&[p, to]]);
+                    // Not left standing in a room that isn't theirs any more
+                    self.enter(p, self.home(p));
                     r.put(b"Done.");
                 }
                 _ => {
                     r.put(b"You can't do that.");
                 }
             }
+        } else if level >= SYSOP && self.hall && is(b"U") && (alone || id.is_some_and(|n| n > 9)) {
+            // "U 2" is something people write. No list starts that early
+            self.list(id.unwrap_or(1), r);
+        } else if level >= SYSOP && self.hall && is(b".S") && one {
+            match self.find(arg).and_then(|p| self.users.get(p as usize).map(|x| (p, *x))) {
+                Some((_, x)) if x.trusted() => {
+                    r.put(b"That account stays anyway.");
+                }
+                Some((p, x)) if x.level > BANNED && self.save(disk, b'F', &[&[p, (x.flags ^ STICKY) & !WARNED]]) => {
+                    r.put(self.name(p));
+                    r.put(if x.is(STICKY) { b" goes after 60 days without use." } else { b" stays for good. Again to undo." });
+                }
+                _ => {
+                    r.put(b"You can't do that.");
+                }
+            }
+        } else if level >= SYSOP && self.hall && is(b".U") && one {
+            let done = self.find(arg).is_some_and(|p| self.adopt(p, disk));
+            r.put(if done { b"Done." } else { b"You can't do that." });
+        } else if level >= SYSOP && self.hall && is(b".P") {
+            let done = (1..=15).contains(&arg.len()) && self.close(named, arg, disk);
+            r.put(if done { b"Done. Only users see it." } else { b".P <name>: private room, 1-15 letters" });
         } else if level >= SYSOP && is(b".AD") && alone {
             self.todo |= ADVERT;
             r.put(b"Announced to the network.");
@@ -1413,20 +1852,25 @@ impl Node {
         } else if level >= SYSOP && is(b".C") {
             let free = (2..ROOMS as u8).find(|i| self.room_name(*i).is_empty());
             match free.filter(|_| named.is_none() && (1..=15).contains(&arg.len())) {
-                Some(i) if self.save(disk, b'R', &[&[i], arg]) => r.put(b"Done."),
+                // The power may have failed while this one was becoming private
+                Some(i) if (!self.is_closed(i) || self.save(disk, b'K', &[&[i, 0]])) && self.save(disk, b'R', &[&[i], arg]) => r.put(b"Done."),
                 _ => r.put(b".C <name>: new, 1-15 letters"),
             };
-        } else if (alone && (is(b"H") || is(b"HELP") || is(b"?") || is(b"!") || is(b"E") || is(b"P") || is(b".AD") || is(b".UP")))
-            || (one && (is(b"V") || is(b"BAN") || is(b".A") || is(b"REGISTER")))
+        } else if (alone && (is(b"H") || is(b"HELP") || is(b"?") || is(b"!") || is(b"E") || is(b"P") || is(b"U") || is(b".AD") || is(b".UP")))
+            || (one && (is(b"V") || is(b"BAN") || is(b".A") || is(b".S") || is(b".U") || is(b"REGISTER")))
             || is(b".C")
+            || is(b".P")
         {
-            // Also for what only aides may do: that isn't meant as a post
+            // Also for what only admins may do: that isn't meant as a post
             r.put(b"Just write: all members can read it. M <name> <text> is private. M mail, N new, R [id] back, K rooms, C <n> enter, D [id] delete, W me, MESH, PING");
-            if level >= AIDE {
+            if level >= ADMIN {
                 r.put(b", P waiting, V|BAN <name>");
             }
             if level >= SYSOP {
-                r.put(b", .A <name> aide, .C <name> new room, .AD announce");
+                r.put(b", .A <name> admin, .C <name> new room, .AD announce");
+                if self.hall {
+                    r.put(b", .P <name> private room, U accounts, .U <name> user, .S <name> guest who stays");
+                }
                 if UPDATES && self.can_update {
                     r.put(b", .UP update");
                 }
@@ -1441,6 +1885,35 @@ impl Node {
             r.put(b"That could not be kept. Please try again later.");
         }
         (0, 0)
+    }
+
+    /// All accounts from this number on, as many as fit.
+    fn list(&self, first: u32, r: &mut Buf<REPLY>) {
+        let first = first.saturating_sub(1).min(USERS as u32) as usize;
+        let all = self.users.iter().enumerate().take(self.user_count as usize);
+        for (i, u) in all.skip(first).filter(|(_, u)| !u.is(GONE)) {
+            if r.n + 48 > REPLY {
+                r.put(b"More: U ");
+                r.num(i as u32 + 1);
+                return;
+            }
+            r.put(self.name(i as u8));
+            r.put(match u.level {
+                SYSOP => b" sysop",
+                BANNED => b" banned",
+                WAITING => b" waiting",
+                ADMIN => b" admin",
+                _ if u.is(USER) => b" user",
+                _ if u.is(STICKY) => b" guest, stays",
+                _ => b" guest",
+            });
+            r.put(b", ");
+            r.num(self.quarter.wrapping_sub(u.used) as u32 / 4);
+            r.put(b"d\n");
+        }
+        if r.n == 0 {
+            r.put(b"No accounts there.");
+        }
     }
 
     fn mail(&mut self, u: u8, arg: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) {

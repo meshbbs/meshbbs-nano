@@ -5,7 +5,7 @@
 #![no_std]
 
 use core::ptr::addr_of_mut;
-use board::{Buf, Node, Now};
+use board::{Buf, Node, Now, Role};
 
 /// If any code path could panic, linking fails on this name.
 #[panic_handler]
@@ -89,12 +89,64 @@ pub extern "C" fn bbs_wait() -> u32 {
 /// `bbs_tick` soon: members get what they missed. That takes a radio that says it
 /// is a room server (3, after the 5 it answers to 1). Posts are of MeshCore's
 /// signed kind (2) and start with 4 bytes of their author's key.
-/// `key` has 32 bytes, `owner` is 1 if they proved to be the owner.
+/// `key` has 32 bytes. `role` is 1 if they proved to be the owner, 2 if they know
+/// the password for users, and otherwise 0. The same goes for bits 0 and 1 of the
+/// flags in the list of contacts.
 #[no_mangle]
-pub extern "C" fn bbs_login(key: *const u8, owner: u32) {
+pub extern "C" fn bbs_login(key: *const u8, role: u32) {
     // SAFETY: the host passes a whole key.
     let key = unsafe { &*(key as *const [u8; 32]) };
-    node().login(key, owner != 0);
+    let role = match role {
+        1 => Role::Owner,
+        2 => Role::User,
+        _ => Role::Guest,
+    };
+    node().login(key, role, disk());
+}
+
+/// How many accounts there are, for `bbs_account`.
+#[no_mangle]
+pub extern "C" fn bbs_accounts() -> u32 {
+    node().accounts() as u32
+}
+
+/// So that nobody has to log in again after a restart: writes the key of this
+/// account, 32 bytes, and returns 1 for a guest and 2 for a user. Or 0, and
+/// nothing is written, if nobody may come in with it.
+#[no_mangle]
+pub extern "C" fn bbs_account(i: u32, key: *mut u8) -> u32 {
+    found(u8::try_from(i).ok().and_then(|i| node().account(i)), key)
+}
+
+/// The same for a key of which the first `len` bytes are known, 6 at least.
+#[no_mangle]
+pub extern "C" fn bbs_account_of(key: *mut u8, len: u32) -> u32 {
+    // SAFETY: the host has space for a whole key there.
+    let known = unsafe { *(key as *const [u8; 32]) };
+    found(known.get(..len as usize).and_then(|k| node().account_of(k)), key)
+}
+
+fn found(account: Option<(&[u8; 32], bool)>, to: *mut u8) -> u32 {
+    let Some((key, user)) = account else { return 0 };
+    // SAFETY: the host has space for a whole key there.
+    unsafe { *(to as *mut [u8; 32]) = *key };
+    1 + user as u32
+}
+
+/// The date of the latest thing in the log. Whatever claims to be older was
+/// written before the board started.
+#[no_mangle]
+pub extern "C" fn bbs_last_date() -> u32 {
+    node().last_date()
+}
+
+/// Call this when the app of somebody who logged in says that it is still there,
+/// and `bbs_tick` soon: new posts keep coming. `key` has 32 bytes.
+#[no_mangle]
+pub extern "C" fn bbs_stay(key: *const u8) {
+    // SAFETY: the host passes a whole key.
+    let key = unsafe { &*(key as *const [u8; 32]) };
+    node().stay(key);
 }
 
 /// The sysop's own words for newcomers, from `bbs_input`: 100 bytes at most, or

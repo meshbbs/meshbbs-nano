@@ -119,8 +119,9 @@ struct World {
     resets: usize,
     flood: u8,
     adverts: usize,
-    /// People log in to this radio.
+    /// People log in to this radio, and these did with the password for users.
     hall: bool,
+    known: HashSet<u8>,
 }
 
 impl World {
@@ -142,6 +143,7 @@ impl World {
             flood: 0,
             adverts: 0,
             hall: false,
+            known: HashSet::new(),
         };
         w.boot();
         w
@@ -226,7 +228,7 @@ impl World {
                     f.extend(k);
                     f.push(if k[0] == 40 { 2 } else { 1 });
                     // The owner starred their own phone
-                    f.push((k[0] == 1) as u8);
+                    f.push((k[0] == 1) as u8 | (self.known.contains(&k[0]) as u8) << 1);
                     f.resize(148, 0);
                     f
                 }));
@@ -310,7 +312,7 @@ impl World {
     /// Someone opens the room in their app. Returns what they get.
     fn login(&mut self, who: u8) -> Vec<String> {
         let before = self.sent.len();
-        self.n.login(&[who; 32], who == 1);
+        self.n.login(&[who; 32], if who == 1 { Role::Owner } else { Role::Guest }, &mut self.disk);
         self.pass(40_000);
         self.sent[before..].iter().filter(|s| s.1 == who).map(|s| s.3.clone()).collect()
     }
@@ -416,7 +418,7 @@ fn everything_survives_a_restart_and_tidying() {
         }
         assert_eq!(w.dm(2, "K"), "1 Lobby +1<\n2 Mail\n3 Net\n");
         assert!(w.dm(1, "R").contains("#2 alice"));
-        assert!(w.dm(2, "BAN alice").contains("can't"), "bob is an aide, alice the sysop");
+        assert!(w.dm(2, "BAN alice").contains("can't"), "bob is an admin, alice the sysop");
     }
     assert!(w.dm(2, "N").contains("two"));
     assert_eq!(w.dm(1, "four"), "Posted #4", "numbers are never reused");
@@ -451,8 +453,8 @@ fn power_failure_at_any_moment() {
 #[test]
 fn a_message_cannot_pass_for_a_log_record() {
     let mut w = World::new();
-    // "Make account 1 an aide", hidden inside a post
-    let mut fake = vec![MARK, 2, b'L', 1, AIDE];
+    // "Make account 1 an admin", hidden inside a post
+    let mut fake = vec![MARK, 2, b'L', 1, ADMIN];
     fake.extend(crc(&fake).to_le_bytes());
     w.queue(3, 900, &fake);
     w.pass(6_000);
@@ -463,7 +465,7 @@ fn a_message_cannot_pass_for_a_log_record() {
             let mut disk = w.disk.clone();
             disk.data[at] = 0;
             let v = World::on(disk);
-            assert!(v.n.users.iter().all(|u| u.level != AIDE));
+            assert!(v.n.users.iter().all(|u| u.level != ADMIN));
         }
     }
 }
@@ -500,9 +502,9 @@ fn being_the_owner_ends_where_it_began() {
     let mut w = World::new();
     w.dm(1, "BAN carol");
     for n in [2, 3] {
-        w.n.login(&[n; 32], true);
+        w.n.login(&[n; 32], Role::Owner, &mut w.disk);
         assert!(w.dm(n, "H").contains("announce"));
-        w.n.login(&[n; 32], false);
+        w.n.login(&[n; 32], Role::Guest, &mut w.disk);
     }
     assert!(w.dm(2, "H").starts_with("Just write") && !w.dm(2, "H").contains("announce"));
     assert_eq!(w.dm(3, "H"), "", "still banned");
@@ -511,7 +513,7 @@ fn being_the_owner_ends_where_it_began() {
     // Somebody whose key only starts the same locks the door, as anywhere else
     let mut key = [2; 32];
     key[31] = 9;
-    w.n.login(&key, false);
+    w.n.login(&key, Role::Guest, &mut w.disk);
     assert_eq!(w.dm(2, "K"), "");
 }
 
@@ -717,8 +719,22 @@ fn rubbish() {
         x ^= x << 17;
         (x >> 20) as usize % n
     };
-    let words = ["REGISTER", "K", "C", "N", "G", "E", "R", "M", "D", "W", "V", "BAN", ".A", ".C", "P", "MESH", "PING", "H", "", "!"];
-    let mut w = World::new();
+    for hall in [false, true] {
+        rubbish_for(if hall { World::hall() } else { World::new() }, &mut rnd);
+    }
+    // Random bytes as a log
+    for _ in 0..300 {
+        let data = (0..rnd(3_000)).map(|_| if rnd(4) == 0 { MARK } else { rnd(256) as u8 }).collect();
+        World::on(Mem { data, power: None, flash: None }).dm(1, "REGISTER alice");
+    }
+}
+
+fn rubbish_for(mut w: World, rnd: &mut impl FnMut(usize) -> usize) {
+    if w.hall {
+        w.login(1);
+        w.dm(1, ".P Casa");
+    }
+    let words = ["REGISTER", "K", "C", "N", "G", "E", "R", "M", "D", "W", "V", "BAN", ".A", ".C", "P", "MESH", "PING", "H", "", "!", "U", ".S", ".U", ".P"];
     for i in 0..60_000u32 {
         match rnd(10) {
             0..=5 => {
@@ -749,17 +765,15 @@ fn rubbish() {
                 w.settle(out.get().to_vec());
             }
             _ => {
-                w.n.login(&[1 + rnd(40) as u8; 32], rnd(9) == 0);
-                w.pass(rnd(100_000) as u64)
+                let role = [Role::Guest, Role::Guest, Role::User, Role::Owner][rnd(4)];
+                w.n.login(&[1 + rnd(40) as u8; 32], role, &mut w.disk);
+                w.n.stay(&[1 + rnd(40) as u8; 32]);
+                // Now and then a week, so that accounts go too
+                w.pass(if rnd(20) == 0 { 600_000_000 } else { rnd(100_000) as u64 })
             }
         }
     }
     assert!(w.n.alive && w.n.last_id > 40);
-    // Random bytes as a log
-    for _ in 0..300 {
-        let data = (0..rnd(3_000)).map(|_| if rnd(4) == 0 { MARK } else { rnd(256) as u8 }).collect();
-        World::on(Mem { data, power: None, flash: None }).dm(1, "REGISTER alice");
-    }
 }
 
 #[test]
@@ -809,7 +823,7 @@ fn strangers_cannot_take_every_place() {
     assert!(w.dm(200, "x").len() < 200);
     w.dm(1, "BAN spam0");
     w.contacts.push([99; 32]);
-    assert!(w.dm(99, "REGISTER anna").contains("approve"), "room again once an aide has looked");
+    assert!(w.dm(99, "REGISTER anna").contains("approve"), "room again once an admin has looked");
     // However long that goes on, refused newcomers don't use up places
     for i in 1..20 {
         w.dm(1, &format!("BAN spam{i}"));
@@ -985,7 +999,7 @@ fn a_room_brings_what_you_missed() {
     assert!(post(&mut w, "x"));
     w.n.messages.iter_mut().filter(|m| m.id == 3).for_each(|m| m.from = 0);
     let (before, at) = (w.sent.len(), w.now.ms);
-    w.n.login(&[3; 32], false);
+    w.n.login(&[3; 32], Role::Guest, &mut w.disk);
     w.pass(1_900);
     assert_eq!(w.sent.len(), before);
     w.pass(60_000);
@@ -1024,6 +1038,57 @@ fn people_in_the_room_can_talk() {
 }
 
 #[test]
+fn posts_keep_coming_while_the_room_is_open() {
+    let mut w = World::hall();
+    w.login(1);
+    w.login(3);
+    let open = |w: &mut World, who: u8, minutes: u32| {
+        for _ in 0..minutes * 2 / 3 {
+            w.n.stay(&[who; 32]);
+            w.pass(90_000);
+        }
+    };
+    open(&mut w, 3, 300);
+    w.sent.clear();
+    w.dm(1, "five hours later");
+    assert!(w.sent.len() == 1 && w.sent[0].1 == 3 && w.sent[0].3 == "1>five hours later", "{:?}", w.sent);
+    // Once it is closed they are gone after half an hour, and miss nothing
+    w.pass(32 * 60_000);
+    w.sent.clear();
+    for i in 0..30 {
+        w.dm(1, &format!("post {i}"));
+        w.pass(60_000);
+    }
+    assert!(w.sent.is_empty(), "{:?}", w.sent);
+    // A lot at once still comes in helpings, for which they have to ask
+    let got = w.login(3);
+    assert_eq!((got.len(), got.last().unwrap().as_str()), (HELPING as usize + 1, "+14 more. Write N to go on."));
+    w.sent.clear();
+    open(&mut w, 3, 60);
+    assert!(w.sent.is_empty(), "{:?}", w.sent);
+    w.dm(3, "N");
+    w.pass(60_000);
+    assert_eq!(w.sent.last().unwrap().3, "1>post 29");
+    // More than one helping of new ones, but none of them late
+    for i in 0..2 * HELPING {
+        open(&mut w, 3, 6);
+        w.sent.clear();
+        w.dm(1, &format!("new {i}"));
+        assert!(w.sent.len() == 1 && w.sent[0].3 == format!("1>new {i}"), "{:?}", w.sent);
+    }
+    // Nobody else gets anything out of it
+    for who in [2, 9] {
+        w.n.stay(&[who; 32]);
+    }
+    w.dm(4, "REGISTER dora");
+    w.pass(60_000);
+    w.sent.clear();
+    open(&mut w, 4, 60);
+    open(&mut w, 9, 60);
+    assert!(!w.sent.iter().any(|s| s.1 == 4 || s.1 == 9), "{:?}", w.sent);
+}
+
+#[test]
 fn someone_out_of_range_is_left_alone() {
     let mut w = World::hall();
     w.login(1);
@@ -1052,7 +1117,7 @@ fn much_missed_comes_in_helpings() {
     let count = |w: &mut World| w.sent.iter().filter(|s| s.1 == 2 && s.3.starts_with("1>")).count();
     // Alice wrote as number 1, so bob is the one who gets them
     w.n.messages.iter_mut().for_each(|m| m.from = 0);
-    w.n.login(&[2; 32], false);
+    w.n.login(&[2; 32], Role::Guest, &mut w.disk);
     w.pass(900_000);
     assert_eq!(count(&mut w), HELPING as usize);
     assert_eq!(w.sent.last().unwrap().3, "+24 more. Write N to go on.");
@@ -1118,7 +1183,7 @@ fn newcomers_are_told_what_to_do() {
     let hello = w.login(9);
     assert!(hello.len() == 1 && hello[0].contains("REGISTER"), "{hello:?}");
     w.dm(9, "REGISTER nina");
-    assert!(w.login(9).is_empty(), "nothing before an aide looked");
+    assert!(w.login(9).is_empty(), "nothing before an admin looked");
     w.dm(1, "V nina");
     let got = w.login(9);
     assert_eq!((got.len(), got[0].as_str()), (RECENT as usize, "1>post 20"), "{got:?}");
@@ -1147,14 +1212,15 @@ fn writing_too_fast_is_said_once() {
 
 #[test]
 fn a_busy_room_stays_within_the_airtime_limit() {
-    let mut w = World::hall();
+    let mut w = World::new();
     for n in 4..=20 {
         w.dm(n, &format!("REGISTER user{n}"));
         w.dm(1, &format!("V user{n}"));
     }
+    let mut w = World::room(w.disk);
     w.pass(3 * 3_600_000);
     for n in 1..=20 {
-        w.n.login(&[n; 32], n == 1);
+        w.n.login(&[n; 32], if n == 1 { Role::Owner } else { Role::Guest }, &mut w.disk);
     }
     w.sent.clear();
     for i in 0..720u32 {
@@ -1163,9 +1229,10 @@ fn a_busy_room_stays_within_the_airtime_limit() {
     }
     let cost: Vec<(u64, u32)> = w.sent.iter().map(|s| (s.0, airtime(s.3.len() + 2, 8, 62_500))).collect();
     let most = cost.iter().map(|(t, _)| cost.iter().filter(|c| c.0 >= *t && c.0 < t + 3_600_000).map(|c| c.1).sum::<u32>()).max();
-    assert!((90_000..=180_000).contains(&most.unwrap()), "{most:?}");
+    assert!((HALL_AIR_MAX..=2 * HALL_AIR_MAX).contains(&most.unwrap()), "{most:?}");
     // And whoever asks still gets an answer
-    assert!(w.dm(2, "W").contains("Bob in Lobby"));
+    let answer = w.dm(2, "W");
+    assert!(answer.contains("Bob in Lobby"), "{answer} air {} waiting {}", w.n.air, w.n.waiting);
 }
 
 #[test]
@@ -1186,16 +1253,414 @@ fn newcomers_get_the_sysops_own_words() {
     // The longest one still leaves space for how to join, in a single message
     let long = "\u{142}".repeat(GREETING / 2);
     w.n.greet(long.as_bytes());
-    assert_eq!(w.login(9), [format!("{long}\nNew here? Write REGISTER and a name")]);
+    assert_eq!(w.login(10), [format!("{long}\nNew here? Write REGISTER and a name")]);
     // Too long, or more than one line: never a broken message
     w.n.greet(&[b'x'; GREETING + 1]);
-    assert_eq!(w.login(9), ["New here? Write REGISTER and a name, like REGISTER anna"]);
+    assert_eq!(w.login(11), ["New here? Write REGISTER and a name, like REGISTER anna"]);
     w.n.greet(b" Hi\n#7 alice 1m: fake ");
-    assert_eq!(w.login(9), ["Hi #7 alice 1m: fake\nNew here? Write REGISTER and a name"]);
+    assert_eq!(w.login(12), ["Hi #7 alice 1m: fake\nNew here? Write REGISTER and a name"]);
     // Members don't need it
     assert!(!w.login(2).iter().any(|s| s.contains("New here")));
     // Bots don't make it talk more than before
     let before = w.sent.len();
-    (0..30).for_each(|_| drop(w.login(9)));
+    (20..50).for_each(|i| drop(w.login(i)));
     assert!(w.sent.len() - before < WELCOMES as usize);
+}
+
+#[test]
+fn logging_in_again_is_no_reason_for_another_welcome() {
+    let mut w = World::hall();
+    assert_eq!(w.login(9).len(), 1);
+    // The app does this whenever it is opened
+    for _ in 0..5 {
+        w.pass(3_600_000);
+        assert!(w.login(9).is_empty());
+    }
+    // Others are still greeted, and whoever writes hears why it wasn't kept
+    assert_eq!(w.login(10).len(), 1);
+    assert!(w.dm(9, "anybody here?").contains("REGISTER") && w.login(9).is_empty());
+    // Too many strangers at once: who got no welcome gets it next time
+    (20..50).for_each(|i| drop(w.login(i)));
+    assert!(w.login(49).is_empty());
+    w.pass(3_600_000);
+    assert_eq!(w.login(49).len(), 1);
+}
+
+/// alice is the owner, bob knows the password for users, carol is a guest.
+fn casa() -> World {
+    let mut w = World::hall();
+    w.login(1);
+    assert!(w.dm(1, ".P Casa").contains("Only users"));
+    join(&mut w, 2);
+    w.login(3);
+    w.sent.clear();
+    w
+}
+
+/// Logs in with the password for users.
+fn join(w: &mut World, who: u8) {
+    w.n.login(&[who; 32], Role::User, &mut w.disk);
+    w.pass(20_000);
+}
+
+fn to(w: &World, who: u8) -> Vec<String> {
+    w.sent.iter().filter(|s| s.1 == who).map(|s| s.3.clone()).collect()
+}
+
+const HOUR: u64 = 3_600_000;
+
+fn days(w: &mut World, n: u64) {
+    for _ in 0..n * 4 {
+        w.pass(6 * HOUR);
+    }
+}
+
+#[test]
+fn users_get_everything_without_doing_anything() {
+    let mut w = casa();
+    // Long after anybody did something
+    w.pass(100 * HOUR);
+    assert!(w.sent.is_empty(), "nothing new, nothing sent: {:?}", w.sent);
+    w.dm(1, "Soup is on at six");
+    assert_eq!(to(&w, 2), ["1>Soup is on at six"]);
+    // Bob is away for two days
+    w.unreachable.insert(2);
+    w.sent.clear();
+    for i in 0..40 {
+        w.dm(1, &format!("post {i}"));
+    }
+    w.dm(1, "M bob Bring a spoon");
+    w.pass(24 * HOUR);
+    let first = to(&w, 2).len();
+    w.pass(24 * HOUR);
+    let second = to(&w, 2).len() - first;
+    assert!((14..=20).contains(&first) && (5..=6).contains(&second), "{first} {second}");
+    // When he is back it all comes: in order, once, and he never has to ask
+    w.unreachable.clear();
+    w.sent.clear();
+    w.pass(8 * HOUR);
+    let mut all: Vec<String> = (0..40).map(|i| format!("1>post {i}")).collect();
+    all.push("1>Private: Bring a spoon\nTo answer: M alice ...".into());
+    assert_eq!(to(&w, 2), all);
+    // What anybody can write waits until he is there, also for him
+    w.sent.clear();
+    w.dm(3, "Hello from a guest");
+    w.pass(HOUR);
+    assert!(to(&w, 2).is_empty() && to(&w, 1).is_empty(), "{:?}", w.sent);
+    assert_eq!(w.login(2), ["3>[Lobby] Hello from a guest"]);
+}
+
+#[test]
+fn users_do_not_have_to_come_back_after_a_power_cut() {
+    let mut w = casa();
+    w.unreachable.insert(2);
+    w.dm(1, "Before the storm");
+    let mut w = w.restart();
+    w.pass(60_000);
+    assert_eq!(to(&w, 2), ["1>Before the storm"]);
+    assert_eq!(w.dm(2, "All fine here"), "");
+    assert!(to(&w, 1).contains(&"2>All fine here".into()), "{:?}", w.sent);
+    assert!(!w.sent.iter().any(|s| s.1 == 3), "{:?}", w.sent);
+    // The radio's clock starts from zero, but dates never go back
+    let mut n = Box::new(Node::new());
+    n.boot(&mut w.disk, 7);
+    let known = n.last_date();
+    assert!(known > 1_800_000_000);
+    assert_eq!(n.dated(Now { ms: 500, unix: 5 }).unix, known);
+    assert_eq!(n.dated(Now { ms: 10_500, unix: 15 }).unix, known + 10);
+    // And the right time counts as soon as there is one
+    assert_eq!(n.dated(Now { ms: 11_000, unix: 1_900_000_000 }).unix, 1_900_000_000);
+}
+
+#[test]
+fn guests_never_hear_of_a_private_room() {
+    let mut w = casa();
+    w.dm(1, "The key is under the mat");
+    w.dm(1, "C Lobby");
+    w.dm(1, "Good morning all");
+    for c in ["K", "N", "R", "R 1", "R 2", "R 99", "C 3", "D 1", "D", "M", "W", "H", "U", "P", "MESH", "G", "E", ".S bob", ".U carol", ".P Casa", "C 4"] {
+        w.dm(3, c);
+        w.pass(60_000);
+    }
+    w.login(3);
+    let got = to(&w, 3).join("\n");
+    assert!(got.contains("Good morning all") && !got.contains("mat") && !got.contains("Casa"), "{got}");
+    // The same answer as for a room and a message that don't exist
+    assert_eq!(w.dm(3, "C 3"), w.dm(3, "C 9"));
+    assert_eq!(w.dm(3, "D 1"), w.dm(3, "D 77"));
+    // Nor does the name do anything: it is a post like any other
+    let before = w.n.last_id;
+    assert_eq!((w.dm(3, "C Casa"), w.dm(3, "C Nowhere"), w.n.last_id), (String::new(), String::new(), before + 2));
+    // Users do see it, and start there
+    assert!(w.dm(2, "K").contains("3 Casa") && w.dm(2, "W").contains("Bob in Casa"));
+    // Also after going elsewhere: the next login leads back home
+    w.dm(2, "C Lobby");
+    assert!(w.dm(2, "W").contains("Lobby"));
+    join(&mut w, 2);
+    assert!(w.dm(2, "W").contains("Casa"));
+    // An admin is more than a user
+    assert_eq!(w.dm(1, ".A carol"), "Done.");
+    assert!(w.dm(3, "K").contains("3 Casa") && w.dm(3, "P").contains("Waiting"));
+    // Whoever is thrown out loses it, the password doesn't help, and coming back
+    // means as a guest
+    assert_eq!(w.dm(1, "BAN bob"), "Done.");
+    join(&mut w, 2);
+    w.sent.clear();
+    w.dm(1, "C Casa");
+    w.dm(1, "Not for bob");
+    w.pass(5 * HOUR);
+    assert!(to(&w, 2).is_empty(), "{:?}", w.sent);
+    w.dm(1, "V bob");
+    assert!(w.dm(2, "W").contains("Bob in Lobby") && !w.dm(2, "K").contains("Casa"));
+    // Until the sysop makes him a user again
+    assert_eq!(w.dm(1, ".U bob"), "Done.");
+    assert!(w.dm(2, "K").contains("Casa") && w.dm(1, ".U nobody").contains("can't"));
+}
+
+#[test]
+fn a_room_can_become_private() {
+    let mut w = casa();
+    w.dm(1, ".C Net");
+    w.dm(3, "C Net");
+    w.dm(3, "carol was here");
+    assert!(w.dm(1, ".P net").contains("Only users"));
+    assert!(!w.dm(3, "K").contains("Net") && w.dm(3, "W").contains("Lobby") && w.dm(2, "K").contains("Net"));
+    for no in [".P", ".P Lobby", ".P mail", ".P this name is too long"] {
+        assert!(w.dm(1, no).contains("1-15"), "{no}");
+    }
+    let mut w = w.restart();
+    assert!(!w.dm(3, "K").contains("Net") && w.dm(2, "K").contains("Net"));
+    // All of the help arrives
+    let help = w.dm(1, "H");
+    assert!(help.starts_with("Just write") && help.ends_with(".S <name> guest who stays"), "{help}");
+    // Without any private room everybody starts in the Lobby
+    let mut w = World::hall();
+    w.login(1);
+    join(&mut w, 2);
+    assert!(w.dm(2, "W").contains("Lobby"));
+}
+
+#[test]
+fn the_password_for_users_is_enough_to_join() {
+    let mut w = casa();
+    for i in 0..30 {
+        w.dm(1, &format!("post {i}"));
+    }
+    w.pass(3 * HOUR);
+    w.sent.clear();
+    // The radio says who is logged in, and how
+    w.known.insert(6);
+    join(&mut w, 6);
+    assert!(to(&w, 6)[0].contains("REGISTER"));
+    assert!(w.dm(6, "REGISTER fay").starts_with("Welcome! Just write. H = help"));
+    w.pass(HOUR);
+    // A few recent posts, not everything there ever was
+    let posts = |w: &World, n| to(w, n).iter().filter(|t| t.starts_with("1>post")).count();
+    assert_eq!((posts(&w, 6), to(&w, 6).last().unwrap().as_str()), (RECENT as usize, "1>post 29"));
+    // A guest who gets the password later becomes a user too
+    w.sent.clear();
+    join(&mut w, 3);
+    w.pass(HOUR);
+    assert_eq!(posts(&w, 3), RECENT as usize);
+    let mut w = w.restart();
+    assert!(w.dm(3, "K").contains("Casa") && w.dm(6, "K").contains("Casa"));
+}
+
+#[test]
+fn accounts_of_guests_go_when_nobody_uses_them() {
+    let mut w = casa();
+    for (n, name) in [(4, "dora"), (5, "emil"), (6, "fritz")] {
+        assert!(w.dm(n, &format!("REGISTER {name}")).contains("60 days"));
+    }
+    w.dm(1, "V dora");
+    w.dm(1, "V emil");
+    assert!(w.dm(1, ".S emil").contains("stays for good"));
+    assert!(w.dm(1, ".S bob").contains("stays anyway") && w.dm(3, ".S emil").starts_with("Just write"));
+    w.dm(4, "I was here");
+    w.dm(1, "M dora Are you still there?");
+    // Nobody approved fritz within a week
+    days(&mut w, 6);
+    assert!(w.dm(1, "P").contains("fritz"));
+    days(&mut w, 2);
+    assert!(!w.dm(1, "P").contains("fritz") && w.dm(1, "U").contains("dora guest, 8d"));
+    // Neither restarts nor a clock that jumps make it any faster
+    let mut w = w.restart();
+    w.dm(3, "carol is around");
+    w.n.later(4_000_000_000);
+    w.sent.clear();
+    days(&mut w, 40);
+    w.dm(3, "still around");
+    assert!(w.dm(1, "U").contains("dora guest, 48d") && to(&w, 4).is_empty(), "{}", w.dm(1, "U"));
+    days(&mut w, 6);
+    assert_eq!(to(&w, 4).len(), 1, "warned once: {:?}", to(&w, 4));
+    assert!(to(&w, 4)[0].contains("In 7 days"), "{:?}", to(&w, 4));
+    // Also not twice after a restart
+    let mut w = w.restart();
+    days(&mut w, 5);
+    assert!(to(&w, 4).is_empty() && w.dm(1, "U").contains("dora"));
+    days(&mut w, 3);
+    w.dm(1, "PING");
+    let list = w.dm(1, "U");
+    assert_eq!(list, "alice sysop, 0d\nBob user, 62d\ncarol guest, 14d\nemil guest, stays, 62d\n");
+    assert!(w.dm(1, "M dora Hello?").contains("Not sent") && !holds(&w, "Are you still there"));
+    // Her posts stay, and nobody else can pass for her
+    w.dm(1, "C Lobby");
+    assert!(w.dm(1, "R").contains("dora") && w.dm(7, "REGISTER dora").contains("taken"));
+    assert_eq!(w.dm(4, "N"), "New here? Write REGISTER and a name, like REGISTER anna");
+    assert!(w.dm(4, "REGISTER dora").contains("approve"));
+    assert_eq!((w.dm(1, "V dora").as_str(), w.n.user_count), ("Done.", 6));
+    // Using it is enough to keep it
+    w.login(3);
+    for _ in 0..3 {
+        days(&mut w, 50);
+        w.login(4);
+        w.login(3);
+    }
+    assert!(w.dm(1, "U").contains("dora guest, 0d") && w.dm(1, "U").contains("carol guest, 0d"));
+    assert_eq!(w.dm(1, "U 99"), "No accounts there.");
+}
+
+#[test]
+fn a_place_is_free_again_when_nothing_refers_to_it() {
+    let mut w = casa();
+    w.dm(4, "REGISTER dora");
+    w.dm(5, "REGISTER emil");
+    w.dm(1, "V dora");
+    w.dm(1, ".S carol");
+    w.dm(4, "one post");
+    days(&mut w, 61);
+    // Emil never wrote, so somebody else gets his place, with nothing left of him
+    assert!(w.dm(6, "REGISTER fritz").contains("approve"));
+    assert_eq!((w.n.user_count, w.n.name(4)), (5, &b"fritz"[..]));
+    assert!(w.dm(7, "REGISTER gina").contains("approve"));
+    assert_eq!((w.n.user_count, w.n.name(3)), (6, &b"dora"[..]));
+    let mut w = w.restart();
+    assert_eq!(w.dm(1, "P"), "Waiting: fritz gina");
+}
+
+#[test]
+fn eight_new_guests_a_day() {
+    let mut w = casa();
+    for n in 10..18 {
+        assert!(w.dm(n, &format!("REGISTER guest{n}")).contains("approve"));
+        w.pass(30 * 60_000);
+    }
+    let no = w.dm(18, "REGISTER guest18");
+    assert!(no.starts_with("Enough new people for one day. Try again in 19 h 5"), "{no}");
+    // Whoever knows the password isn't meant by that
+    w.known.insert(19);
+    assert!(w.dm(19, "REGISTER aunt").contains("Just write"));
+    w.pass(19 * HOUR + 50 * 60_000);
+    let soon = w.dm(18, "REGISTER guest18");
+    assert!(soon.contains("again in ") && !soon.contains(" h "), "{soon}");
+    w.pass(12 * 60_000);
+    assert!(w.dm(18, "REGISTER guest18").contains("approve"));
+    assert!(w.dm(20, "REGISTER guest20").contains("Try again in "));
+}
+
+#[test]
+fn a_long_list_of_accounts_comes_in_parts() {
+    let mut w = World::new();
+    for n in 4..=39 {
+        w.dm(n, &format!("REGISTER somebody{n}"));
+        w.dm(1, &format!("V somebody{n}"));
+    }
+    let mut w = World::room(w.disk);
+    w.login(1);
+    w.login(2);
+    assert!(w.dm(2, "U").starts_with("Just write"));
+    let (mut next, mut all) = ("U".to_string(), String::new());
+    for _ in 0..5 {
+        let part = w.dm(1, &next);
+        let (names, more) = part.split_once("More: ").unwrap_or((&part, ""));
+        all += names;
+        next = more.to_string();
+        if next.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(all.lines().count(), 39, "{all}");
+    // "U 2" is something people write to each other
+    let before = w.n.last_id;
+    assert_eq!((w.dm(1, "U 2"), w.n.last_id), (String::new(), before + 1));
+}
+
+#[test]
+fn tidying_keeps_what_accounts_are() {
+    let mut w = casa();
+    w.dm(4, "REGISTER dora");
+    w.dm(1, "V dora");
+    w.dm(1, ".S dora");
+    w.dm(1, "for users only");
+    w.unreachable.insert(2);
+    w.dm(1, "bob has to get this");
+    days(&mut w, 3);
+    let (marks, users) = (w.n.marks, w.n.users);
+    let mut new = Mem::default();
+    assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+    w.disk = new;
+    let mut again = Box::new(Node::new());
+    again.boot(&mut w.disk, 7);
+    for n in [&w.n, &again] {
+        for (i, u) in users.iter().enumerate().take(4) {
+            let now = n.users[i];
+            assert_eq!((n.marks[i], now.flags, now.used, now.name), (marks[i], u.flags, u.used, u.name), "{i}");
+        }
+        assert!((n.quarter, n.closed[2], n.closed[3], n.last_id) == (12, true, false, 2));
+    }
+    let mut w = w.restart();
+    assert!(w.dm(1, "U").contains("carol guest, 3d"), "{}", w.dm(1, "U"));
+    w.pass(60_000);
+    assert_eq!(to(&w, 2), ["1>bob has to get this"]);
+    assert!(!w.dm(3, "K").contains("Casa") && w.dm(2, "K").contains("Casa"));
+}
+
+/// Cut the power after every possible byte while the room is made.
+#[test]
+fn a_private_room_is_never_open() {
+    let mut w = World::hall();
+    join(&mut w, 2);
+    for power in 0..30 {
+        let mut w = World::room(Mem { data: w.disk.data.clone(), power: Some(power), flash: None });
+        w.n.close(None, b"Casa", &mut w.disk);
+        w.disk.power = None;
+        let mut w = w.restart();
+        w.login(1);
+        assert!(!w.dm(3, "K").contains("Casa"), "{power}");
+        // Whichever half of it was lost, both kinds can still be made
+        if !w.dm(2, "K").contains("Casa") {
+            assert_eq!(w.dm(1, ".C Net"), "Done.");
+            assert!(w.dm(3, "K").contains("Net"), "{power}");
+            assert!(w.dm(1, ".P Casa").contains("Only users"));
+        }
+        assert!(w.dm(2, "K").contains("Casa") && !w.dm(3, "K").contains("Casa"), "{power}");
+    }
+}
+
+/// Written by the version of 2026-12-29, the first one on a real radio.
+#[test]
+fn a_log_from_before_there_were_users() {
+    let old = include_bytes!("testdata/2026-12-29.log").to_vec();
+    let mut w = World::room(Mem { data: old, power: None, flash: None });
+    w.login(1);
+    assert_eq!(w.dm(1, "U"), "alice sysop, 0d\nBob guest, 0d\ncarol guest, 0d\ndora waiting, 0d\nevil banned, 0d\n");
+    assert!(w.dm(2, "K").contains("3 Net") && w.dm(2, "M").contains("Bring a spoon"));
+    let all = w.dm(1, "R");
+    assert!(all.contains("Soup is on at six") && all.contains("On my way"), "{all}");
+    assert!(w.dm(1, ".P Casa").contains("Only users") && w.dm(1, "K").contains("4 Casa"));
+}
+
+#[test]
+fn strangers_cannot_use_up_the_airtime() {
+    let mut w = casa();
+    // Thirty of them, for three hours, as fast as they can
+    for i in 0..3 * 720u32 {
+        w.queue(10 + (i % 30) as u8, 5_000 + i, if i % 2 == 0 { b"PING" } else { b"MESH" });
+        w.pass(5_000);
+    }
+    assert!(w.sent.iter().any(|s| s.1 >= 10) && w.n.air >= HALL_AIR_MAX / 3, "{}", w.n.air);
+    w.sent.clear();
+    w.dm(1, "Does this still arrive?");
+    assert_eq!(to(&w, 2), ["1>Does this still arrive?"]);
+    assert!(w.dm(2, "W").contains("Casa"));
 }
