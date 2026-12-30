@@ -22,6 +22,8 @@ struct Sim {
     erased: Vec<u32>,
     /// After this many reads, so many go wrong: they fail, or bring only this byte.
     wrong: Option<(usize, usize, Option<u8>)>,
+    /// A byte that is broken and stays as it is.
+    broken: Option<usize>,
 }
 
 impl Sim {
@@ -63,7 +65,9 @@ impl Chip for Sim {
             }
             // Most chips would only clear bits. Those by Puya, as in the XIAO and the
             // SenseCAP P1 Pro, store what they are told, also ones over zeros
-            self.data[at as usize + i] = *b;
+            if self.broken != Some(at as usize + i) {
+                self.data[at as usize + i] = *b;
+            }
         }
         true
     }
@@ -86,7 +90,7 @@ impl Mem {
     /// A chip that was used for something else before.
     fn chip(sectors: usize) -> Mem {
         let data = (0..sectors * 4096).map(|i| (i * 7 + i / 300) as u8).collect();
-        Mem { flash: Some(Flash::new(Sim { data, power: None, erased: vec![0; sectors], wrong: None })), ..Mem::default() }
+        Mem { flash: Some(Flash::new(Sim { data, power: None, erased: vec![0; sectors], wrong: None, broken: None })), ..Mem::default() }
     }
 }
 
@@ -987,7 +991,7 @@ fn a_broken_chip_is_noticed() {
     assert!(!w.dm(1, "lost").contains("Posted"));
     let mut f = w.disk.flash.take().unwrap();
     assert!(f.untidy(&w.n) && !f.tidy(&mut w.n));
-    assert!(!Flash::new(Sim { data: vec![0; 8192], power: None, erased: vec![0; 2], wrong: None }).open(), "too small");
+    assert!(!Flash::new(Sim { data: vec![0; 8192], power: None, erased: vec![0; 2], wrong: None, broken: None }).open(), "too small");
 }
 
 /// A read that goes wrong at the start must not look like a chip without a log: the
@@ -3136,9 +3140,25 @@ fn everybody(n: &Node) -> Vec<Known> {
     all.map(|(u, m)| (u.key[0], u.name, u.kept(), u.flags, u.of, if u.is(GONE) { [0; ROOMS] } else { *m })).collect()
 }
 
+/// What the board remembers to save time has to be what a search through everything finds.
+fn shortcuts(n: &Node) {
+    for u in 0..n.user_count {
+        let (me, marks) = (n.main(u), n.marks[u as usize]);
+        for only in [None, Some(MAIL), Some(LOBBY), Some(2)] {
+            let wanted = |r: u8| only.is_none_or(|o| o == r);
+            let slow = n.messages[..n.message_count as usize].iter().find(|m| {
+                let theirs = m.from != NOBODY && m.from != me && m.from != HEARD && (m.room != MAIL || m.to == me);
+                theirs && m.id > marks[m.room as usize] && wanted(m.room) && n.may_see(u, m.room)
+            });
+            assert_eq!(n.next_in(u, wanted).map(|m| m.id), slow.map(|m| m.id), "{u} {only:?}");
+        }
+    }
+}
+
 /// What has to be true whatever happened, also after a restart and after tidying up.
 fn sound(w: &mut World) {
     let n = &w.n;
+    shortcuts(n);
     for (i, u) in n.users.iter().enumerate().take(n.user_count as usize).filter(|(_, u)| u.of > 0) {
         let a = &n.users[u.of as usize - 1];
         assert!(a.of == 0 && !a.is(GONE) && !u.is(GONE) && u.name == [0; 12], "{i}");
@@ -3526,4 +3546,85 @@ fn a_recorded_unlink_works_once() {
         }
         sound(&mut w);
     }
+}
+
+/// Days of the log are remembered, because apps ask for them again and again.
+#[test]
+fn days_are_remembered_and_right() {
+    let mut w = casa();
+    let day = |n: u32| 20_000 * 86_400 + n * 86_400;
+    w.now.unix = day(8);
+    assert!(w.n.set_log(true, &mut w.disk));
+    let room = w.n.log_room().unwrap();
+    let mut x = 77u32;
+    let mut dice = move |n: u32| { x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (x >> 8) % n };
+    let (mut again, mut full) = (0, 0);
+    for i in 0..MESSAGES as u32 * 2 {
+        // Some clocks are years behind, or a little ahead
+        let date = match dice(40) { 0 => 5, 1 => day(3) - 1, 2 => day(30), 3 => day(9 + i / 400), _ => day(1 + i / 400) + dice(86_400) };
+        w.now.ms += 40_000;
+        assert!(w.n.heard(date, format!("Zoe: number {i}").as_bytes(), w.now, &mut w.disk));
+        match dice(200) {
+            0 => {
+                let some: Vec<_> = w.n.all().filter(|m| m.from == HEARD).copied().collect();
+                let m = some[dice(some.len() as u32) as usize];
+                assert!(w.n.erase(&m, &mut w.disk));
+            }
+            1 => {
+                let mut again = Box::new(Node::new());
+                again.boot(&mut w.disk, 7);
+                w.n = again;
+            }
+            _ => {}
+        }
+        if dice(10) > 0 {
+            continue;
+        }
+        // Mostly the last week, as an app does
+        let (first, which) = if dice(4) == 0 { (20_000 + dice(12), dice(0xFFFF) as u16 | 1) } else { (20_000 + i / 400, 0xFF) };
+        let had = w.n.days_from;
+        (w.n.air, w.n.asked) = (HALL_AIR_MAX, [0; USERS]);
+        let mut a = asks(&mut w, 1, &[&[7, room][..], &(first as u16).to_le_bytes(), &which.to_le_bytes()].concat(), 156);
+        if had > 0 && w.n.days_from == had { again += 1 } else { full += 1 }
+        assert_eq!(a.u8(), 7);
+        let done = a.take(2);
+        assert_eq!(u16::from_le_bytes([done[0], done[1]]), which);
+        for d in (0..16).filter(|d| which >> d & 1 == 1) {
+            let of: Vec<u32> = w.n.all().filter(|m| m.from == HEARD).copied().collect::<Vec<_>>().iter().filter_map(|m| {
+                let mut rec = [0; 260];
+                w.disk.read(m.at, &mut rec);
+                let date = u32at(&rec, 10);
+                (date / 86_400 == first + d).then(|| u32::from_le_bytes(crate::sync::fingerprint(date, &rec[14..3 + rec[1] as usize])))
+            }).collect();
+            assert_eq!((a.var() as usize, u32at(&a.take(4), 0)), (of.len(), of.iter().fold(0, |a, k| a ^ k)), "{i} {first} {d}");
+        }
+    }
+    assert!(again > 20 && full > 20, "{again} {full}");
+}
+
+/// Chips wear out, and don't say so. While tidying, whole pages are written at once.
+#[test]
+fn a_broken_byte_is_noticed() {
+    let mut disk = Mem::chip(16);
+    let mut n = Box::new(Node::new());
+    assert!(disk.flash.as_mut().unwrap().open());
+    n.boot(&mut disk, 7);
+    let now = Now { ms: 0, unix: 1_800_000_000 };
+    for i in 0..30 {
+        n.keep(0, LOBBY, NOBODY, format!("post {i}").as_bytes(), now, &mut disk).unwrap();
+    }
+    let ids = |n: &Node| n.all().map(|m| m.id).collect::<Vec<_>>();
+    let all = ids(&n);
+    // In the other half, in the middle of the second page
+    disk.flash.as_mut().unwrap().chip().broken = Some(9 * 4096 + 300);
+    assert!(!disk.flash.as_mut().unwrap().tidy(&mut n));
+    let mut again = Box::new(Node::new());
+    assert!(disk.flash.as_mut().unwrap().open());
+    again.boot(&mut disk, 7);
+    assert_eq!(ids(&again), all);
+    // The same for a single message
+    let end = again.log_size();
+    disk.flash.as_mut().unwrap().chip().broken = Some(4096 + end as usize + 20);
+    assert!(again.keep(0, LOBBY, NOBODY, b"another one, longer than that", now, &mut disk).is_none());
+    assert_eq!(ids(&again), all);
 }

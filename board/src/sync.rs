@@ -132,7 +132,7 @@ struct Kept {
 impl Kept {
     fn read(m: &Message, disk: &mut impl Disk) -> Option<Kept> {
         let mut k = Kept { rec: [0; 260] };
-        disk.read(m.at, &mut k.rec);
+        disk.read(m.at, k.rec.get_mut(..m.len as usize + 3).unwrap_or(&mut []));
         // It may have been deleted a moment ago, or can't be read
         (k.body().len() > 11 && u32at(k.body(), 0) == m.id).then_some(k)
     }
@@ -242,7 +242,7 @@ impl Node {
             let mut one = Buf::<48>::new();
             one.put(&[r, if r == MAIL { LETTERS } else if self.is_log(r) { LOG } else if self.is_closed(r) { PRIVATE } else { 0 }]);
             one.var(self.in_room(u, r).next().map_or(0, |m| m.id));
-            one.var(self.in_room(u, r).last().map_or(0, |m| m.id));
+            one.var(self.in_room(u, r).next_back().map_or(0, |m| m.id));
             one.var(self.marks.get(u as usize).and_then(|m| m.get(r as usize)).copied().unwrap_or(0));
             let name = self.room_name(r);
             one.put(&[name.len() as u8]);
@@ -494,12 +494,12 @@ impl Node {
 
 impl Node {
     /// Calls `f` with the date and the fingerprint of everything in this log.
-    fn logged(&self, room: u8, disk: &mut impl Disk, mut f: impl FnMut(u32, u32)) -> Option<()> {
+    fn logged(&self, room: u8, dates: core::ops::Range<u32>, disk: &mut impl Disk, mut f: impl FnMut(u32, u32)) -> Option<()> {
         if !self.is_log(room) {
             return None;
         }
         for m in self.all().filter(|m| m.room == room) {
-            if let Some(kept) = Kept::read(m, disk) {
+            if let Some(kept) = Kept::read(m, disk).filter(|k| dates.contains(&k.date())) {
                 f(kept.date(), u32::from_le_bytes(fingerprint(kept.date(), kept.text())));
             }
         }
@@ -507,20 +507,28 @@ impl Node {
     }
 
     /// For each day, how many messages there are and all their fingerprints XORed.
-    fn days(&self, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+    fn days(&mut self, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let room = q.u8()?;
         let first = u16::from_le_bytes([q.u8()?, q.u8()?]) as u32;
         let which = u16::from_le_bytes([q.u8()?, q.u8()?]);
-        let mut all = [(0u32, 0u32); 16];
-        self.logged(room, disk, |date, print| {
-            let day = (date / DAY).checked_sub(first).and_then(|d| all.get_mut(d as usize));
-            if let Some((count, check)) = day {
-                (*count, *check) = (*count + 1, *check ^ print);
-            }
-        })?;
+        // Apps ask this whenever somebody opens them, and to look it up takes long
+        let days = 16 - which.leading_zeros();
+        let known = self.days_from.checked_sub(1).filter(|_| self.is_log(room));
+        let ahead = known.and_then(|k| first.checked_sub(k)).filter(|a| a + days <= 16);
+        let skip = if let Some(a) = ahead { a as usize } else {
+            let mut all = [(0u32, 0u32); 16];
+            self.logged(room, first.saturating_mul(DAY)..first.saturating_add(16).saturating_mul(DAY), disk, |date, print| {
+                let day = (date / DAY).checked_sub(first).and_then(|d| all.get_mut(d as usize));
+                if let Some((count, check)) = day {
+                    (*count, *check) = (*count + 1, *check ^ print);
+                }
+            })?;
+            (self.days, self.days_from) = (all, first + 1);
+            0
+        };
         let mut done = 0u16;
         let mut rest = Buf::<ANSWER>::new();
-        for (i, (count, check)) in all.iter().enumerate().filter(|(i, _)| which & (1 << i) != 0) {
+        for (i, (count, check)) in self.days.iter().skip(skip).enumerate().filter(|(i, _)| which & (1 << i) != 0) {
             let mut one = Buf::<12>::new();
             one.var(*count);
             one.put(&check.to_le_bytes());
@@ -543,15 +551,13 @@ impl Node {
         let (room, from, to) = (q.u8()?, q.u32()?, q.u32()?);
         let mut sums = [0u32; DIFFERENCES];
         let mut count = 0;
-        self.logged(room, disk, |date, print| {
-            if (from..to).contains(&date) {
-                count += 1;
-                let square = times(print, print);
-                let mut power = print;
-                for s in sums.iter_mut() {
-                    *s ^= power;
-                    power = times(power, square);
-                }
+        self.logged(room, from..to, disk, |_, print| {
+            count += 1;
+            let square = Times::new(times(print, print));
+            let mut power = print;
+            for s in sums.iter_mut() {
+                *s ^= power;
+                power = square.by(power);
             }
         })?;
         out.put(&[SKETCH]);
@@ -568,10 +574,31 @@ impl Node {
 
 /// Multiplication in the field with 2^32 elements, modulo x^32 + x^7 + x^3 + x^2 + 1.
 pub fn times(a: u32, b: u32) -> u32 {
-    (0..32).rev().fold(0, |all: u32, i| {
-        let twice = (all << 1) ^ if all >> 31 == 1 { 0x8D } else { 0 };
-        twice ^ if b >> i & 1 == 1 { a } else { 0 }
-    })
+    Times::new(a).by(b)
+}
+
+/// The same for many numbers in a row: a number times everything that four bits can be.
+struct Times([u32; 16]);
+
+impl Times {
+    fn new(a: u32) -> Times {
+        let mut all = [0u32; 16];
+        for i in 1..16usize {
+            let half = all.get(i / 2).copied().unwrap_or(0);
+            let twice = (half << 1) ^ if half >> 31 == 1 { 0x8D } else { 0 };
+            if let Some(x) = all.get_mut(i) {
+                *x = twice ^ if i % 2 == 1 { a } else { 0 };
+            }
+        }
+        Times(all)
+    }
+    fn by(&self, b: u32) -> u32 {
+        (0..8).rev().fold(0, |all: u32, i| {
+            // The four bits that fall out at the top come back in, times 0x8D
+            let out = all >> 28;
+            (all << 4) ^ out ^ (out << 2) ^ (out << 3) ^ (out << 7) ^ self.0.get((b >> (4 * i) & 15) as usize).copied().unwrap_or(0)
+        })
+    }
 }
 
 const _: () = assert!(USERS <= 250 && ADMIN < 16);
@@ -610,16 +637,17 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
             *last = len.wrapping_mul(8);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut i] = h;
-        for k in K {
-            // The oldest of the last 16 goes, and a new one comes
-            let [w0, w1, .., w9, _, _, _, _, w14, _] = w;
+        for (n, k) in K.iter().enumerate() {
+            // The oldest of the last 16 goes, and a new one comes in its place
+            let at = |i: usize| w.get((n + i) % 16).copied().unwrap_or(0);
+            let (w0, w1, w9, w14) = (at(0), at(1), at(9), at(14));
             let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
             let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10);
-            w.rotate_left(1);
-            let [.., last] = &mut w;
-            *last = w0.wrapping_add(s0).wrapping_add(w9).wrapping_add(s1);
+            if let Some(x) = w.get_mut(n % 16) {
+                *x = w0.wrapping_add(s0).wrapping_add(w9).wrapping_add(s1);
+            }
 
-            let t1 = i.wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)).wrapping_add((e & f) ^ (!e & g)).wrapping_add(k).wrapping_add(w0);
+            let t1 = i.wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)).wrapping_add((e & f) ^ (!e & g)).wrapping_add(*k).wrapping_add(w0);
             let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)).wrapping_add((a & b) ^ (a & c) ^ (b & c));
             (i, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
         }

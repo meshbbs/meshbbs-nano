@@ -29,7 +29,7 @@ mod size {
     pub const MESSAGES: usize = 4096;
     pub const MAILS: usize = 2500;
     pub const MAILBOX: usize = 800;
-    pub const BYTES: usize = 89 * 1024;
+    pub const BYTES: usize = 91 * 1024;
 }
 #[cfg(feature = "large")]
 mod size {
@@ -262,8 +262,9 @@ impl<const N: usize> Default for Buf<N> {
 }
 
 fn copy(to: &mut [u8], from: &[u8]) {
-    for (t, f) in to.iter_mut().zip(from) {
-        *t = *f;
+    let n = to.len().min(from.len());
+    if let (Some(to), Some(from)) = (to.get_mut(..n), from.get(..n)) {
+        to.copy_from_slice(from);
     }
 }
 
@@ -332,9 +333,12 @@ fn hash(seed: u32, parts: &[&[u8]]) -> u32 {
 }
 
 fn crc(b: &[u8]) -> u16 {
-    b.iter().fold(0xFFFF, |c, x| {
-        (0..8).fold(c ^ ((*x as u16) << 8), |c, _| if c & 0x8000 != 0 { (c << 1) ^ 0x1021 } else { c << 1 })
-    })
+    // What four bits do to it. At the start all records go through this
+    const FOUR: [u16; 16] = [
+        0, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7, 0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF,
+    ];
+    let next = |c: u16, x: u8| (c << 4) ^ FOUR.get(((c >> 12) as u8 ^ x & 15) as usize).copied().unwrap_or(0);
+    b.iter().fold(0xFFFF, |c, x| next(next(c, x >> 4), *x))
 }
 
 /// Time on air for one direct message, in milliseconds. Semtech's formula
@@ -480,6 +484,10 @@ pub struct Node {
     /// nobody and stay until the space is needed.
     messages: [Message; MESSAGES],
     message_count: u16,
+    /// Nothing newer than this was ever in each room, or came for each account. So most of
+    /// the time it takes no search to see that nobody is waiting for anything.
+    newest: [u32; ROOMS],
+    mailed: [u32; USERS],
     last_id: u32,
     /// How large the log may be after tidying up, or 0 if that doesn't matter.
     space: u32,
@@ -541,6 +549,10 @@ pub struct Node {
     logs: [u8; ROOMS],
     log_hour: u32,
     log_count: u8,
+    /// How many messages of the log are from each of 16 days, and their fingerprints XORed:
+    /// the first of these days plus one, or 0 if that has to be looked up again.
+    days: [(u32, u32); 16],
+    days_from: u32,
     /// Quarters of a day so far, and when the last one began.
     quarter: u16,
     quarter_at: u64,
@@ -598,6 +610,8 @@ impl Node {
             marks: [[0; ROOMS]; USERS],
             messages: [MESSAGE; MESSAGES],
             message_count: 0,
+            newest: [0; ROOMS],
+            mailed: [0; USERS],
             space: 0,
             codes: [(0, 0, 0, 0); CODES],
             noise: [0; 32],
@@ -642,6 +656,8 @@ impl Node {
             logs: [0; ROOMS],
             log_hour: 0,
             log_count: 0,
+            days: [(0, 0); 16],
+            days_from: 0,
             quarter: 0,
             quarter_at: 0,
             joined: [0; JOINERS],
@@ -686,12 +702,11 @@ impl Node {
         let mut at = 0u32;
         let mut rec = [0u8; 260];
         loop {
-            let n = disk.read(at, &mut rec);
-            if n < 5 {
-                break;
-            }
+            // Only what belongs to it, because the next one may not be near on the disk
+            let head = disk.read(at, rec.get_mut(..3).unwrap_or(&mut []));
             let len = byte(&rec, 1) as usize + 3;
-            let body = rec.get(..n).and_then(|r| r.get(..len + 2));
+            let rest = rec.get_mut(3..len + 2).filter(|_| head == 3).map_or(0, |r| disk.read(at + 3, r));
+            let body = rec.get(..3 + rest).and_then(|r| r.get(..len + 2));
             let ok = body.and_then(|b| b.split_at_checked(len)).filter(|(b, c)| {
                 byte(b, 0) == MARK && crc(b).to_le_bytes() == **c
             });
@@ -704,6 +719,10 @@ impl Node {
                 }
                 // Deleted or damaged: look for the next good record
                 None => {
+                    let n = disk.read(at, &mut rec);
+                    if n < 5 {
+                        break;
+                    }
                     let next = rec.get(1..n).and_then(|r| r.iter().position(|c| *c == MARK));
                     at += next.map_or(n, |p| p + 1) as u32;
                 }
@@ -898,7 +917,14 @@ impl Node {
 
     /// All messages, the oldest first.
     fn all(&self) -> impl DoubleEndedIterator<Item = &Message> {
-        self.messages.iter().take(self.message_count as usize).filter(|m| m.from != NOBODY)
+        self.after(0)
+    }
+
+    /// Those with a higher number.
+    fn after(&self, id: u32) -> impl DoubleEndedIterator<Item = &Message> {
+        let all = self.messages.get(..self.message_count as usize).unwrap_or(&[]);
+        let from = if id == 0 { 0 } else { all.partition_point(|m| m.id <= id) };
+        all.get(from..).unwrap_or(&[]).iter().filter(|m| m.from != NOBODY)
     }
 
     /// The message with this number, if it is still there.
@@ -911,6 +937,9 @@ impl Node {
     fn drop_message(&mut self, id: u32) {
         let all = self.messages.get_mut(..self.message_count as usize).unwrap_or(&mut []);
         if let Some(m) = all.binary_search_by_key(&id, |m| m.id).ok().and_then(|at| all.get_mut(at)) {
+            if m.from == HEARD {
+                self.days_from = 0;
+            }
             m.from = NOBODY;
         }
     }
@@ -919,6 +948,10 @@ impl Node {
     fn place(&mut self, m: Message) {
         if m.id == 0 {
             return;
+        }
+        let newest = if m.room == MAIL { self.mailed.get_mut(m.to as usize) } else { self.newest.get_mut(m.room as usize) };
+        if let Some(n) = newest.filter(|_| m.from != HEARD) {
+            *n = m.id.max(*n);
         }
         // First of all, because `compact` goes through the list while it saves the same
         // messages again. Nothing may move then
@@ -944,6 +977,9 @@ impl Node {
     /// Private ones stay: there are never that many.
     fn make_room(&mut self) {
         let log = self.all().filter(|m| m.from == HEARD).count() > MESSAGES / LOG_SHARE;
+        if log {
+            self.days_from = 0;
+        }
         let mut posts = MESSAGES / 64;
         let mut count = 0;
         for i in 0..self.message_count as usize {
@@ -1078,7 +1114,7 @@ impl Node {
         for i in 0..self.message_count as usize {
             let Some(m) = self.messages.get(i).copied().filter(|m| m.from != NOBODY) else { continue };
             let mut rec = [0u8; 260];
-            old.read(m.at, &mut rec);
+            old.read(m.at, rec.get_mut(..m.len as usize + 3).unwrap_or(&mut []));
             let len = byte(&rec, 1) as usize;
             ok &= self.save(new, b'P', &[rec.get(3..).and_then(|b| b.get(..len)).unwrap_or(&[])]);
         }
@@ -1520,8 +1556,15 @@ impl Node {
         let marks = self.marks.get(u as usize)?;
         let mark = |r: u8| marks.get(r as usize).copied().unwrap_or(0);
         let me = self.main(u);
+        let newest = |r: u8| if r == MAIL { self.mailed.get(me as usize) } else { self.newest.get(r as usize) };
+        // One bit for each room that may have something
+        let some = |r: &u8| newest(*r).is_some_and(|n| *n > mark(*r)) && wanted(*r) && self.may_see(u, *r);
+        let (rooms, from) = (0..ROOMS as u8).filter(some).fold((0u32, u32::MAX), |(all, from), r| (all | 1 << r, from.min(mark(r))));
+        if rooms == 0 {
+            return None;
+        }
         let theirs = |m: &Message| m.from != me && m.from != HEARD && (m.room != MAIL || m.to == me);
-        self.all().find(|m| theirs(m) && m.id > mark(m.room) && wanted(m.room) && self.may_see(u, m.room)).copied()
+        self.after(from).find(|m| rooms >> (m.room & 31) & 1 == 1 && m.id > mark(m.room) && theirs(m)).copied()
     }
 
     /// Queue one more message for somebody, everybody in turn.
@@ -1868,7 +1911,13 @@ impl Node {
             self.save(disk, b'T', &[&self.quarter.to_le_bytes(), &now.unix.to_le_bytes()]);
         }
         let id = self.last_id + 1;
-        self.save(disk, b'P', &[&id.to_le_bytes(), &[room, HEARD, NOBODY], &date.to_le_bytes(), text.get()])
+        let kept = self.save(disk, b'P', &[&id.to_le_bytes(), &[room, HEARD, NOBODY], &date.to_le_bytes(), text.get()]);
+        let first = self.days_from.checked_sub(1).filter(|_| kept);
+        if let Some((count, check)) = first.and_then(|f| (date / 86_400).checked_sub(f)).and_then(|d| self.days.get_mut(d as usize)) {
+            *count += 1;
+            *check ^= u32::from_le_bytes(sync::fingerprint(date, text.get()));
+        }
+        kept
     }
 
     fn is_closed(&self, room: u8) -> bool {
@@ -2194,14 +2243,18 @@ impl Node {
     fn unread(&self, u: u8, room: u8) -> impl Iterator<Item = &Message> {
         let mark = self.marks.get(u as usize).and_then(|m| m.get(room as usize)).copied().unwrap_or(0);
         let me = self.main(u);
-        self.in_room(u, room).filter(move |m| m.id > mark && m.from != me && m.from != HEARD)
+        self.in_room_after(u, room, mark).filter(move |m| m.from != me && m.from != HEARD)
     }
 
     /// Messages this user may see in this room, oldest first.
-    fn in_room(&self, u: u8, room: u8) -> impl Iterator<Item = &Message> {
+    fn in_room(&self, u: u8, room: u8) -> impl DoubleEndedIterator<Item = &Message> {
+        self.in_room_after(u, room, 0)
+    }
+
+    fn in_room_after(&self, u: u8, room: u8, id: u32) -> impl DoubleEndedIterator<Item = &Message> {
         let me = self.main(u);
         let mine = move |m: &Message| room != MAIL || m.to == me || m.from == me;
-        self.all().filter(move |m| m.room == room && mine(m) && self.may_see(u, room))
+        self.after(if self.may_see(u, room) { id } else { u32::MAX }).filter(move |m| m.room == room && mine(m))
     }
 
     fn name(&self, u: u8) -> &[u8] {

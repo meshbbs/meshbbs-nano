@@ -42,6 +42,12 @@ pub struct Flash<C> {
     /// For each half, where the last byte that isn't blank ends.
     end: [u32; 2],
     page: Aligned<PAGE>,
+    /// What is there before and after writing, without losing what is in the cache.
+    there: Aligned<PAGE>,
+    /// While tidying: what will go to the other half as a whole page, and to where.
+    late: [u8; PAGE],
+    late_len: usize,
+    late_at: u32,
     /// Many records are read in a row, and asking the chip takes long.
     cache: Aligned<CACHE>,
     /// The position after the start of what is in the cache, or 0.
@@ -63,7 +69,7 @@ impl<C: Chip> Disk for Half<'_, '_, C> {
         self.0.try_borrow_mut().map_or(0, |mut f| f.read_half(self.1, at, buf))
     }
     fn write(&mut self, at: u32, data: &[u8]) -> bool {
-        self.0.try_borrow_mut().is_ok_and(|mut f| f.write_half(self.1, at, data))
+        self.0.try_borrow_mut().is_ok_and(|mut f| f.write_late(self.1, at, data))
     }
 }
 
@@ -94,6 +100,10 @@ impl<C: Chip> Flash<C> {
             number: 0,
             end: [0; 2],
             page: Aligned([0; PAGE]),
+            there: Aligned([0; PAGE]),
+            late: [0; PAGE],
+            late_len: 0,
+            late_at: 0,
             cache: Aligned([0; CACHE]),
             cached: 0,
             failed: false,
@@ -187,8 +197,9 @@ impl<C: Chip> Flash<C> {
         self.swept = false;
         self.failed = false;
         let (most, number) = (self.most(), self.number + 1);
+        self.late_len = 0;
         let this = RefCell::new(&mut *self);
-        let moved = node.compact(&mut Half(&this, old), &mut Half(&this, new), most);
+        let moved = node.compact(&mut Half(&this, old), &mut Half(&this, new), most) && self.write_rest(new);
         // What could not be read is missing there, also if that was before
         if !moved || self.failed || self.unread || !self.sign(new, number) {
             return false;
@@ -254,6 +265,30 @@ impl<C: Chip> Flash<C> {
         done
     }
 
+    /// For many records in a row, each one after the last. A page takes as long to write
+    /// as a word. Before anything counts, `write_rest` has to say that it all worked.
+    fn write_late(&mut self, half: u8, at: u32, data: &[u8]) -> bool {
+        for (b, at) in data.iter().zip(at..) {
+            if self.late_len == 0 {
+                self.late_at = at;
+            }
+            if let Some(x) = self.late.get_mut(self.late_len) {
+                *x = *b;
+            }
+            self.late_len += 1;
+            // At the end of a page of the chip
+            if (self.start(half) + self.late_at + self.late_len as u32).is_multiple_of(PAGE as u32) && !self.write_rest(half) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn write_rest(&mut self, half: u8) -> bool {
+        let (late, n) = (self.late, core::mem::take(&mut self.late_len));
+        self.write_half(half, self.late_at, late.get(..n).unwrap_or(&[]))
+    }
+
     /// The chip must be blank there, or the data all zeros.
     fn write_half(&mut self, half: u8, at: u32, data: &[u8]) -> bool {
         if at.saturating_add(data.len() as u32) > self.room() {
@@ -277,13 +312,13 @@ impl<C: Chip> Flash<C> {
             let space = PAGE - first as usize % PAGE;
             let (now, later) = rest.split_at_checked(space - lead).unwrap_or((rest, &[]));
             let whole = (lead + now.len()).next_multiple_of(4);
-            if !self.load(first) {
+            let Some(there) = self.there.0.get_mut(..whole).filter(|t| t.len() == whole) else { return false };
+            if !self.chip.read(first, there) {
                 return false;
             }
             // The words at both ends may hold parts of other records. On most chips
             // writing ones there changes nothing, but those by Puya, as in the XIAO
             // and the SenseCAP P1 Pro, store them. So write again what is there
-            let there = self.cache.0.get(first as usize % CACHE..).unwrap_or(&[]);
             copy(&mut self.page.0, there);
             for (p, b) in self.page.0.iter_mut().skip(lead).zip(now) {
                 *p &= b;
@@ -291,13 +326,14 @@ impl<C: Chip> Flash<C> {
             // If something else is there already, leave it alone
             let fits = self.page.0.iter().skip(lead).zip(now).all(|(p, b)| p == b);
             let Some(page) = self.page.0.get(..whole).filter(|_| fits) else { return false };
-            self.cached = 0;
-            if !self.chip.write(first, page) || !self.load(first) {
+            if self.cached == first / CACHE as u32 * CACHE as u32 + 1 {
+                self.cached = 0;
+            }
+            if !self.chip.write(first, page) || !self.chip.read(first, there) {
                 return false;
             }
             // Did it really happen, and is the rest as it was?
-            let there = self.cache.0.get(first as usize % CACHE..).unwrap_or(&[]);
-            if !self.page.0.get(..whole).is_some_and(|p| there.starts_with(p)) {
+            if there != page {
                 return false;
             }
             at += now.len() as u32;
