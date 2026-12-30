@@ -3745,3 +3745,11 @@ fn five_days_with_more_and_more_people() {
         println!("{}", r.join().unwrap());
     }
 }
+
+/// What takes the memory: cargo test --features medium how_large -- --ignored --nocapture
+#[test]
+#[ignore]
+fn how_large() {
+    println!("all {}: accounts {}, marks {}, messages {}, waiting to be sent {}, statistics {}", size_of::<Node>(), USERS * size_of::<User>(),
+        USERS * ROOMS * 4, MESSAGES * size_of::<Message>(), QUEUE * size_of::<Out>(), size_of::<Mesh>());
+}

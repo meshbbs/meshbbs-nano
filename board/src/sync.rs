@@ -9,6 +9,8 @@ pub const ANSWER: usize = 156;
 const VERSION: u8 = 1;
 /// How many questions a minute.
 const QUESTIONS: u8 = 20;
+/// They were told to ask later. In the same number as how many questions there were.
+const TOLD: u8 = 0x80;
 /// Written messages whose number the board remembers, in case one comes again.
 pub const WRITTEN: usize = 32;
 /// After a restart, the same text by the same person within this many seconds, and how
@@ -181,17 +183,17 @@ impl Node {
         // Strangers, those still waiting and the banned get none
         let Some(u) = all.enumerate().find(|(_, x)| x.key == *key && x.level >= MEMBER && !x.clash).map(|(i, _)| i as u8) else { return false };
         let Some(asked) = self.asked.get_mut(u as usize) else { return false };
-        *asked = asked.saturating_add(1);
-        let often = *asked;
-        if often > QUESTIONS {
+        if *asked & !TOLD >= QUESTIONS {
             return false;
         }
+        *asked += 1;
         let most = most.min(ANSWER);
         let whole = airtime(most, self.sf, self.bw);
         if self.air < whole {
             // Once is enough, until the next answer or minute
             let secs = ((whole - self.air) / 10).clamp(1, HALL_AIR_MAX) as u16;
-            let told = self.later_told.get_mut(u as usize).is_none_or(|t| core::mem::replace(t, true));
+            let told = *asked & TOLD > 0;
+            *asked |= TOLD;
             return !told && out.put(&[LATER]) && out.put(&secs.to_le_bytes());
         }
         let account = self.main(u);
@@ -215,8 +217,8 @@ impl Node {
             out.put(&[NO]);
         }
         self.air = self.air.saturating_sub(airtime(out.get().len(), self.sf, self.bw));
-        if let Some(t) = self.later_told.get_mut(u as usize) {
-            *t = false;
+        if let Some(asked) = self.asked.get_mut(u as usize) {
+            *asked &= !TOLD;
         }
         true
     }

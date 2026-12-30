@@ -471,7 +471,8 @@ struct Mesh {
     unique: u32,
     hops: [u32; 5],
     hubs: [u16; 256],
-    recent: [(u32, u32); 128],
+    /// More than that in five minutes would be counted twice.
+    recent: [(u32, u32); 64],
     next: u8,
 }
 
@@ -524,7 +525,6 @@ pub struct Node {
     calls: [u8; USERS + 1],
     /// The same for the questions of apps, and who was told to ask later.
     asked: [u8; USERS],
-    later_told: [bool; USERS],
     /// Messages written by apps: by whom, their own number for it, and ours.
     written: [(u8, u32, u32); sync::WRITTEN],
     written_next: u8,
@@ -640,7 +640,6 @@ impl Node {
             minute: 0,
             calls: [0; USERS + 1],
             asked: [0; USERS],
-            later_told: [false; USERS],
             written: [(0, 0, 0); sync::WRITTEN],
             written_next: 0,
             welcomes: 0,
@@ -676,7 +675,7 @@ impl Node {
             held_user: false,
             seen: [0; 32],
             seen_next: 0,
-            mesh: Mesh { since: 0, heard: 0, unique: 0, hops: [0; 5], hubs: [0; 256], recent: [(0, 0); 128], next: 0 },
+            mesh: Mesh { since: 0, heard: 0, unique: 0, hops: [0; 5], hubs: [0; 256], recent: [(0, 0); 64], next: 0 },
             can_update: false,
             updater: [0; 32],
             update: false,
@@ -1220,7 +1219,6 @@ impl Node {
             self.minute = minute;
             self.calls = [0; USERS + 1];
             self.asked = [0; USERS];
-            self.later_told = [false; USERS];
             if minute.is_multiple_of(60) {
                 self.welcomes = 0;
             }
@@ -2962,7 +2960,7 @@ impl Node {
         if m.recent.iter().any(|(p, t)| *p == print && *t != 0 && secs.wrapping_sub(*t) < 300) {
             return;
         }
-        if let Some(r) = m.recent.get_mut(m.next as usize % 128) {
+        if let Some(r) = m.recent.get_mut(m.next as usize % 64) {
             *r = (print, secs.max(1));
         }
         m.next = m.next.wrapping_add(1);
