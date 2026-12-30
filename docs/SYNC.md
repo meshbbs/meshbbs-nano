@@ -77,13 +77,20 @@ when it has the last one.
 | 3 | **Rest**: number `var`, from byte `u8` | length of the whole text `u8`, the text from there on |
 | 4 | **Write**: room `u8`, to `u8`, own number `u32`, text | result `u8`, number `var`, date `u32` |
 | 5 | **Read**: room `u8`, up to `var` | the same, as the board has it now. What was read doesn't come by itself any more |
-| 6 | **Who**: how many `u8`, accounts `u8` each | for each: account `u8`, first 4 bytes of the key, length `u8`, name |
+| 6 | **Who**: how many `u8`, accounts `u8` each | for each: account `u8`, first 4 bytes of the key, first one on its way `var`, length `u8`, name |
 
 **Rooms** in the answer to Hello: number `u8`, what kind `u8` (1 private, 2 only
 for reading, 4 mail), oldest and newest message `var`, read up to `var`, length `u8`,
 name. My level is 2 for members, 3 for admins, 4 for the sysop, plus 16 for users.
 Rooms that somebody may not see are left out. If they don't all fit, the app asks
 again with the next number.
+
+**"Delivered"** (Luca, 2026-12-30): "first one on its way" in Who is the first private
+message from me that this person's radio hasn't confirmed yet, or 0 if there is none.
+So all of mine before that number are delivered, and the others are still on the
+board. It means that a message arrived on their radio or in their app, not that
+somebody has read it. It says nothing about messages from other people. The app only
+asks about people for whom something of mine was still on the board.
 
 **Ranges** in Missing: how many `u8`, and for each the gap since the last one and
 the length, both `var`. More than ten are not needed: then the app leaves out the

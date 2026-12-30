@@ -412,6 +412,14 @@ impl Node {
         admin || member || seen()
     }
 
+    /// The first private message from `u` that this person's radio hasn't confirmed yet,
+    /// or 0. It says nothing about messages from anybody else.
+    fn on_its_way(&self, u: u8, other: u8) -> u32 {
+        let mark = self.marks.get(other as usize).and_then(|m| m.get(MAIL as usize)).copied().unwrap_or(0);
+        let waiting = self.messages.iter().filter(|m| m.id > mark && (m.room, m.from, m.to) == (MAIL, u, other) && u != other);
+        waiting.map(|m| m.id).min().unwrap_or(0)
+    }
+
     fn people(&self, u: u8, mut q: Reader, most: usize, out: &mut Buf<ANSWER>) -> Option<()> {
         out.put(&[WHO]);
         let count = q.u8()? as usize;
@@ -419,13 +427,16 @@ impl Node {
             let all = self.users.get(..self.user_count as usize);
             let Some(x) = all.and_then(|all| all.get(*i as usize)).filter(|_| self.may_know(u, *i)) else { continue };
             let name = self.name(*i);
-            if out.n + 6 + name.len() > most {
+            let mut one = Buf::<32>::new();
+            one.put(&[*i]);
+            one.put(x.key.get(..4)?);
+            one.var(self.on_its_way(u, *i));
+            one.put(&[name.len() as u8]);
+            one.put(name);
+            if out.n + one.n > most {
                 break;
             }
-            out.put(&[*i]);
-            out.put(x.key.get(..4)?);
-            out.put(&[name.len() as u8]);
-            out.put(name);
+            out.put(one.get());
         }
         Some(())
     }

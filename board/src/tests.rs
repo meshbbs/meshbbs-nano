@@ -2505,6 +2505,7 @@ fn only_admins_know_who_is_waiting() {
         let mut all = vec![];
         while !b.0.is_empty() {
             b.take(5);
+            b.var();
             let n = b.u8() as usize;
             all.push(String::from_utf8(b.take(n)).unwrap());
         }
@@ -2518,4 +2519,60 @@ fn only_admins_know_who_is_waiting() {
     let id = w.n.last_id;
     w.dm(1, &format!("D {id}"));
     assert_eq!(names(&mut w, 3), "alice Bob carol");
+}
+
+/// "On the board" becomes "Delivered" when the other radio has confirmed it.
+#[test]
+fn the_sender_learns_what_was_delivered() {
+    let mut w = casa();
+    // The first one from `who` to `to` that is still on its way
+    let first = |w: &mut World, who: u8, to: u8| {
+        let mut out = Buf::new();
+        w.n.air = HALL_AIR_MAX;
+        assert!(w.n.ask(&[who; 32], &crate::sync::Question { text: &[6, 1, to], sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out));
+        let mut b = Bytes(out.get().to_vec().into());
+        assert_eq!((b.u8(), b.u8()), (6, to));
+        b.take(4);
+        b.var()
+    };
+    let bob = w.n.who(&[2; 6]).unwrap();
+    assert_eq!(first(&mut w, 1, bob), 0, "nothing was sent");
+    w.unreachable.insert(2);
+    w.dm(1, "M bob one");
+    let one = w.n.last_id;
+    w.dm(1, "M bob two");
+    let two = w.n.last_id;
+    w.pass(600_000);
+    assert_eq!(first(&mut w, 1, bob), one);
+    // Carol hears nothing about other people's messages, only about her own
+    assert_eq!(first(&mut w, 3, bob), 0);
+    w.dm(3, "M bob three");
+    let three = w.n.last_id;
+    assert_eq!((first(&mut w, 1, bob), first(&mut w, 3, bob)), (one, three));
+    // It is the same after a restart, and after the first one was deleted
+    let mut w = World::on(w.disk);
+    (w.hall, w.unreachable) = (true, HashSet::from([2]));
+    w.boot();
+    // It tries to reach him first
+    w.pass(120_000);
+    assert_eq!(first(&mut w, 1, bob), one);
+    assert_eq!(w.dm(1, &format!("D {one}")), "Deleted.");
+    assert_eq!(first(&mut w, 1, bob), two);
+    // Bob switches his radio on
+    w.unreachable.clear();
+    w.pass(5 * 3_600_000);
+    assert_eq!((first(&mut w, 1, bob), first(&mut w, 3, bob)), (0, 0));
+    let mut w = w.restart();
+    assert_eq!((first(&mut w, 1, bob), first(&mut w, 3, bob)), (0, 0));
+    // Fetched by his app instead: that counts too, once it says so
+    w.unreachable.insert(2);
+    w.dm(1, "M bob four");
+    let four = w.n.last_id;
+    w.pass(60_000);
+    assert_eq!(first(&mut w, 1, bob), four);
+    let mut q = vec![5, MAIL];
+    q.extend(var(four));
+    let mut out = Buf::new();
+    assert!(w.n.ask(&[2; 32], &crate::sync::Question { text: &q, sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out));
+    assert_eq!(first(&mut w, 1, bob), 0);
 }
