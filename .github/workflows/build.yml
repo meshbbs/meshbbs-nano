@@ -84,6 +84,9 @@ jobs:
           python-version: "3.13"
       - run: pip install platformio==6.2.0
       - uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
+        env:
+          # Without it, GitHub turns the installer away when there were many
+          GITHUB_TOKEN: ${{ github.token }}
         if: matrix.chip == 'esp32'
         with:
           buildtargets: esp32s3

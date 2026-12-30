@@ -854,6 +854,9 @@ impl Node {
     /// All radios of this account are what it is, also if it is gone or banned.
     fn follow(&mut self, account: u8) {
         let Some(&a) = self.users.get(account as usize).filter(|_| LINKS) else { return };
+        if a.kept() == BANNED {
+            self.void_codes(account);
+        }
         for u in self.users.iter_mut().take(self.user_count as usize).filter(|u| u.of == account.saturating_add(1)) {
             u.flags = a.flags;
             if a.is(GONE) {
@@ -864,6 +867,19 @@ impl Node {
                 u.level = a.kept();
             }
         }
+    }
+
+    /// Whoever lost their rights may have asked for a code just before.
+    fn void_codes(&mut self, account: u8) {
+        for c in self.codes.iter_mut().filter(|c| c.0 == account.saturating_add(1)) {
+            *c = (0, 0, 0, 0);
+        }
+    }
+
+    /// The highest level of all radios of an account: the sysop may have given the
+    /// password on any of them.
+    fn rank(&self, account: u8) -> u8 {
+        self.radios(account).filter_map(|i| self.users.get(i as usize)).map(|x| x.level).max().unwrap_or(BANNED)
     }
 
     /// Whose radio this is.
@@ -2019,12 +2035,15 @@ impl Node {
         }
         // Every one, not only those that visibly change something: "C Lobby" decides
         // who can read what comes next. Strangers don't get to write anything
-        if let Some(u) = member.or_else(|| self.who(key).filter(|_| who.is_none())) {
-            if self.users.get(u as usize).is_some_and(|u| theirs > u.sent) {
-                self.save(disk, b'W', &[&[u], &theirs.to_le_bytes()]);
+        if member.is_some() || (who.is_none() && self.who(key).is_some()) {
+            // To the key, also if that has another place now, or no account any more
+            for u in 0..self.user_count {
+                if self.users.get(u as usize).is_some_and(|u| u.key == *key && theirs > u.sent) {
+                    self.save(disk, b'W', &[&[u], &theirs.to_le_bytes()]);
+                }
             }
         }
-        if let Some(u) = who {
+        if let Some(u) = self.who(key).filter(|_| who.is_some()) {
             self.arrive(u);
         }
         // It may have an account only now, or another place
@@ -2335,7 +2354,7 @@ impl Node {
             self.new_room(arg, disk, r);
         } else if one && ((level >= ADMIN && (is(b"V") || is(b"BAN"))) || (level >= SYSOP && is(b".A"))) {
             match self.find(arg) {
-                Some(p) if self.users.get(p as usize).is_some_and(|p| p.level < level) => {
+                Some(p) if self.rank(p) < level => {
                     self.promote(p, if is(b"V") { MEMBER } else if is(b".A") { ADMIN } else { BANNED }, disk);
                     r.put(b"Done.");
                 }
@@ -2472,7 +2491,7 @@ impl Node {
         } else if what.is_empty() && x.level >= MEMBER {
             r.put(b" is in already.");
             return;
-        } else if x.level >= by || (by < SYSOP && !(guest && x.level == WAITING)) {
+        } else if self.rank(p) >= by || (by < SYSOP && !(guest && x.level == WAITING)) {
             r.put(b" stays as before: only the sysop can change that.");
             return;
         } else if !guest && !self.is_level(arg) {
@@ -2512,7 +2531,7 @@ impl Node {
     }
 
     fn ban(&mut self, name: &[u8], ban: bool, by: u8, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
-        let Some((p, level)) = self.find(name).and_then(|p| self.users.get(p as usize).map(|x| (p, x.level))) else {
+        let Some((p, level)) = self.find(name).map(|p| (p, self.rank(p))) else {
             return Self::nobody(name, r);
         };
         r.put(self.name(p));
@@ -2674,6 +2693,7 @@ impl Node {
         for q in self.queue.iter_mut().filter(|q| q.user == which || q.user == other) {
             (q.user, q.read) = (NOBODY, 0);
         }
+        self.void_codes(account);
         self.fresh = true;
         r.put(if which == by { b"Done. This radio has no account here any more." } else { b"Done. That radio doesn't have your account any more." });
     }

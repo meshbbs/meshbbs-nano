@@ -3438,3 +3438,71 @@ fn a_lost_radio_confirms_nothing_for_the_next_one() {
     w.pass(60_000);
     assert!(to(&w, 8).iter().any(|t| t.contains("important")) && mail(&w) == id);
 }
+
+/// Whoever has a stolen radio may have asked for a code just before it was removed.
+#[test]
+fn a_code_ends_with_the_radio_that_asked_for_it() {
+    let no = "That code is wrong or too old";
+    for (thief, owner, what) in [(2, 8, "UNLINK 1"), (8, 2, "UNLINK 2")] {
+        let mut w = casa();
+        link(&mut w, 2, 8);
+        w.n.air = HALL_AIR_MAX;
+        let stolen = code(&w.dm(thief, "LINK"));
+        assert!(w.dm(owner, what).starts_with("Done."));
+        for radio in [thief, 9] {
+            w.login(radio);
+            assert!(w.dm(radio, &format!("LINK {stolen}")).starts_with(no), "{what} {radio}");
+        }
+        sound(&mut w);
+    }
+    // The same after a ban, also when that is over
+    let mut w = casa();
+    let bobs = code(&w.dm(2, "LINK"));
+    w.dm(1, "BAN bob");
+    w.dm(1, "UNBAN bob");
+    w.login(9);
+    assert!(w.dm(9, &format!("LINK {bobs}")).starts_with(no));
+}
+
+/// The sysop's password was given on the second radio only. An admin still can't do
+/// anything to that account.
+#[test]
+fn the_sysop_is_the_sysop_on_any_radio() {
+    let mut w = casa();
+    w.dm(1, "ADD carol admin");
+    link(&mut w, 2, 8);
+    w.n.login(&[8; 32], Role::Owner, &mut w.disk);
+    w.pass(5_000);
+    assert!(w.dm(8, "H").contains("NEWROOM") && !w.dm(2, "H").contains("NEWROOM"));
+    assert!(w.dm(3, "BAN bob").contains("you can't ban them"));
+    assert!(w.dm(3, "ADD bob guest").contains("only the sysop can change that"));
+    w.dm(3, "V bob");
+    // Nor can another sysop
+    assert!(w.dm(1, "ADD bob guest").contains("only the sysop can change that"));
+    assert!(w.dm(1, ".A bob").contains("You can't do that"));
+    assert!(w.dm(2, "W").contains("Bob in Casa") && w.dm(8, "H").contains("NEWROOM"));
+    sound(&mut w);
+}
+
+/// Somebody records what a radio sent, and sends it again after the board restarted. The
+/// radio part refuses whatever isn't newer than `last_sent` says.
+#[test]
+fn a_recorded_unlink_works_once() {
+    for (by, what) in [(8u8, "UNLINK 1"), (2, "UNLINK"), (8, "UNLINK"), (2, "UNLINK 2")] {
+        let mut w = casa();
+        link(&mut w, 2, 8);
+        let other = 10 - by;
+        // Every radio has a clock of its own
+        w.clock = 1_000;
+        w.dm(other, "PING");
+        let others = w.n.last_sent(&[other; 32]);
+        w.clock = 5_000;
+        assert!(w.dm(by, what).starts_with("Done."));
+        let sent = w.clock;
+        for _ in 0..2 {
+            assert_eq!((w.n.last_sent(&[by; 32]), w.n.last_sent(&[other; 32])), (sent, others), "{by} {what}");
+            w = w.restart();
+        }
+        sound(&mut w);
+    }
+}
