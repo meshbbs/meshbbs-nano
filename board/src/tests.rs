@@ -4715,16 +4715,15 @@ fn a_full_mailbox_takes_no_locked_message() {
         w.pass(6_000);
     }
     assert!(full >= 20 && w.n.mails_to(1) <= MAILBOX, "{full} {}", w.n.mails_to(1));
-    // One place left, and eight that the app could mean
+    // One place left, and eight that the app could mean. In the small version the limit for
+    // one sender comes first
+    let most = w.n.mails_to(1);
     let one = w.n.all().find(|m| is_locked(m.room) && m.room & ASKED_FOR > 0).copied().unwrap();
-    assert!(w.n.mails_to(1) < MAILBOX || w.n.erase(&one, &mut w.disk));
-    let left = MAILBOX - w.n.mails_to(1);
+    assert!(w.n.erase(&one, &mut w.disk) && w.n.mails_to(1) == most - 1);
     for i in 0..8 {
         assert!(w.n.overheard(&locked(2, 1, 1, i), 0, false, 0, w.now, &mut w.disk));
     }
-    heard(&mut w, 1, 1, 0, &[5_000]);
-    assert!(left < 8 && w.n.mails_to(1) == MAILBOX, "{left} {}", w.n.mails_to(1));
-    assert!(w.dm(1, "M bob hello").contains("Not sent"));
+    assert_eq!((heard(&mut w, 1, 1, 0, &[5_000]), w.n.mails_to(1)), (0, most));
 }
 
 /// Bytes from the air must not look like records of the log. Somebody could hide "I'm sysop"
