@@ -308,8 +308,13 @@ What an app does:
 6. The other radio needs mine as a contact, and the other way round: Radios has the keys. A
    message is locked for one radio, so send to the one that was used last.
 
-If a radio that stayed on has lost a message, it ignores the same packet until it has heard about
-160 others. Then a new try helps, with the same date and text.
+**A new try when it waits for long.** Radios and repeaters ignore a packet that is among the last
+160 they heard. The board can only send the same one again, so if there is another repeater in
+between, or a radio that stayed on has lost the message, it may never get through (in the
+simulation not within 12 hours, because nobody else was talking). So the app of the sender
+sends it once more by flood when it has been waiting for some hours, at most every 6 hours:
+same date, same text, and a higher number of the try, from 4 on. That is a new packet for
+everybody, and still the same message for the other app. The board keeps the new one instead.
 
 ### Leaving, and telling those in charge
 
