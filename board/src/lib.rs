@@ -1475,7 +1475,7 @@ impl Node {
         }
         // While more of the same follows, one record at the end will do. Without
         // it, after a power cut, the last few would come twice
-        let next = self.next_for(user).filter(|_| from != NOBODY);
+        let next = self.next_for(user, room == MAIL).filter(|_| from != NOBODY);
         if next.is_none_or(|m| m.room != room) {
             self.save_mark(user, room, disk);
         }
@@ -1545,10 +1545,10 @@ impl Node {
         self.next_in(u, |r| !self.urgent(u, r)).is_some()
     }
 
-    /// The oldest message that this member may get now.
-    fn next_for(&self, u: u8) -> Option<Message> {
+    /// The oldest message that this member may get now, of private ones or of the others.
+    fn next_for(&self, u: u8, mail: bool) -> Option<Message> {
         let all = self.is_here(u) && self.helping.get(u as usize).is_some_and(|n| *n > 0);
-        self.next_in(u, |r| all || self.urgent(u, r))
+        self.next_in(u, |r| (r == MAIL) == mail && (all || self.urgent(u, r)))
     }
 
     /// The oldest message in any of these rooms that this member may see and hasn't.
@@ -1573,14 +1573,19 @@ impl Node {
         if self.air < HALL_AIR_MAX / 6 {
             return;
         }
-        for i in 0..self.user_count as usize {
-            let u = (self.turn as usize + i).checked_rem(self.user_count as usize).unwrap_or(0) as u8;
+        // Private messages of everybody first: they don't wait behind a busy room
+        let count = self.user_count as usize;
+        for i in 0..2 * count {
+            let u = (self.turn as usize + i).checked_rem(count).unwrap_or(0) as u8;
             let Some(&User { key, room, level, clash, .. }) = self.users.get(u as usize) else { continue };
             let later = self.retry.get(u as usize).is_some_and(|r| *r > self.minute);
-            if later || level < MEMBER || clash {
+            // The quickest way to know that nothing came for them
+            let mark = self.marks.get(u as usize).and_then(|m| m.get(MAIL as usize)).copied().unwrap_or(0);
+            let none = i < count && self.mailed.get(self.main(u) as usize).is_none_or(|n| *n <= mark);
+            if later || level < MEMBER || clash || none {
                 continue;
             }
-            let Some(m) = self.next_for(u) else { continue };
+            let Some(m) = self.next_for(u, i < count) else { continue };
             let mut rec = [0u8; 260];
             disk.read(m.at, &mut rec);
             let body = rec.get(3..).and_then(|b| b.get(..byte(&rec, 1) as usize)).unwrap_or(&[]);

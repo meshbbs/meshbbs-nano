@@ -1132,7 +1132,7 @@ fn a_room_brings_what_you_missed() {
     w.pass(3 * 3_600_000);
     assert_eq!(w.sent.len(), 1, "nobody else is there");
     // Both in one go, each from its author, and with the date they were written
-    assert_eq!(w.login(2), ["1>Soup is on at six", "1>Private: Bring a spoon\nTo answer: M alice ..."]);
+    assert_eq!(w.login(2), ["1>Private: Bring a spoon\nTo answer: M alice ...", "1>Soup is on at six"]);
     assert!(w.when.abs_diff(wrote) < 20, "{} {wrote}", w.when);
     assert!(w.login(2).is_empty(), "only once");
     // Not before they know that they are in
@@ -1675,12 +1675,13 @@ fn users_get_everything_without_doing_anything() {
     w.pass(24 * HOUR);
     let second = to(&w, 2).len() - first;
     assert!((14..=20).contains(&first) && (5..=6).contains(&second), "{first} {second}");
-    // When he is back it all comes: in order, once, and he never has to ask
+    // When he is back it all comes, once, and he never has to ask: private ones first,
+    // which don't wait behind a busy room, and then in order
     w.unreachable.clear();
     w.sent.clear();
     w.pass(8 * HOUR);
-    let mut all: Vec<String> = (0..40).map(|i| format!("1>post {i}")).collect();
-    all.push("1>Private: Bring a spoon\nTo answer: M alice ...".into());
+    let mut all = vec!["1>Private: Bring a spoon\nTo answer: M alice ...".to_string()];
+    all.extend((0..40).map(|i| format!("1>post {i}")));
     assert_eq!(to(&w, 2), all);
     // What anybody can write waits until he is there, also for him
     w.sent.clear();
@@ -3627,4 +3628,108 @@ fn a_broken_byte_is_noticed() {
     disk.flash.as_mut().unwrap().chip().broken = Some(4096 + end as usize + 20);
     assert!(again.keep(0, LOBBY, NOBODY, b"another one, longer than that", now, &mut disk).is_none());
     assert_eq!(ids(&again), all);
+}
+
+/// A room can be busier than the airtime allows. Private messages overtake it, also those
+/// for somebody else.
+#[test]
+fn private_messages_overtake_a_busy_room() {
+    let mut w = casa();
+    for i in 10..30u8 {
+        let u = w.n.user_count;
+        assert!(w.n.save(&mut w.disk, b'U', &[&[u, MEMBER], &[i; 32], format!("user{i}").as_bytes()]));
+        assert!(w.n.save(&mut w.disk, b'F', &[&[u, USER]]));
+    }
+    for i in 0..60 {
+        w.n.keep(0, 2, NOBODY, format!("post {i}").as_bytes(), w.now, &mut w.disk).unwrap();
+    }
+    w.pass(HOUR);
+    let (bob, last) = (w.n.who(&[2; 6]).unwrap(), w.n.who(&[29; 6]).unwrap());
+    for to in [bob, last] {
+        w.n.keep(0, MAIL, to, b"Come home", w.now, &mut w.disk).unwrap();
+    }
+    w.sent.clear();
+    w.pass(10 * 60_000);
+    let mail: Vec<u8> = w.sent.iter().filter(|s| s.3.contains("Come home")).map(|s| s.1).collect();
+    assert!(mail.len() == 2 && mail.contains(&2) && mail.contains(&29), "{:?}", w.sent);
+    w.pass(24 * HOUR);
+    assert!(w.sent.iter().filter(|s| s.3.contains("post ")).count() > 500, "and the room goes on");
+}
+
+/// Five days with so many people, who all are users in one private room, and write between
+/// 7 and 23 o'clock. `off` percent of them have their radio off at any time, and what they
+/// miss counts from when they switch it on.
+fn five_days(people: u8, posts: u32, letters: u32, off: u32) -> String {
+    let mut w = casa();
+    for i in 0..people {
+        if i >= w.n.user_count {
+            // Contact 40 of the simulated radio is a repeater
+            let key = [i + if i >= 36 { 5 } else { 4 }; 32];
+            assert!(w.n.save(&mut w.disk, b'U', &[&[i, MEMBER], &key, format!("user{i}").as_bytes()]));
+        }
+        assert!(w.n.save(&mut w.disk, b'F', &[&[i, USER]]));
+    }
+    w.sent.clear();
+    let key = |w: &World, i: u8| w.n.users[i as usize].key[0];
+    let mut x = 9u32;
+    let mut dice = move |n: u32| { x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (x >> 8) % n };
+    let (start, day, all) = (w.now.ms, 24 * HOUR, people as u32 * (posts + letters));
+    let mut plan: Vec<(u64, bool)> = (0..5 * all).map(|i| ((i / all) as u64 * day + 7 * HOUR + dice(16 * 3600) as u64 * 1000, i % all < people as u32 * posts)).collect();
+    plan.sort();
+    // Who still waits for which message, and since when
+    let (mut waits, mut refused, mut back) = (HashMap::new(), 0, vec![]);
+    for (n, (at, post)) in plan.into_iter().enumerate() {
+        if dice(10) == 0 {
+            let now = (0..people).filter(|_| dice(100) < off).map(|i| key(&w, i)).collect();
+            let before = core::mem::replace(&mut w.unreachable, now);
+            back.extend(before.difference(&w.unreachable).map(|k| (*k, w.now.ms)));
+        }
+        w.pass((start + at).saturating_sub(w.now.ms));
+        let (by, text) = (dice(people as u32) as u8, format!("<{n}> {}", &"a usual message with some words in it, but not too long"[..20 + dice(30) as usize]));
+        let to = (by + 1 + dice(people as u32 - 1) as u8) % people;
+        if !post && w.n.mail_full(by, to).is_some() {
+            refused += 1;
+            continue;
+        }
+        w.n.keep(by, if post { 2 } else { MAIL }, if post { NOBODY } else { to }, text.as_bytes(), w.now, &mut w.disk).unwrap();
+        for i in (0..people).filter(|i| if post { *i != by } else { *i == to }) {
+            waits.insert((n, key(&w, i)), (w.now.ms, post));
+        }
+        w.pass(1000);
+    }
+    w.pass((start + 5 * day).saturating_sub(w.now.ms));
+    let (total, sent) = (waits.len(), w.sent.len() / 5);
+    if off > 0 {
+        back.extend(w.unreachable.drain().map(|k| (k, w.now.ms)));
+        w.pass(day);
+    }
+    let mut took = [vec![], vec![]];
+    // The last attempt is the one that arrived
+    for (t, who, _, text) in w.sent.iter().rev() {
+        let n = text.split_once('<').and_then(|t| t.1.split_once('>')).and_then(|t| t.0.parse().ok());
+        if let Some((since, post)) = n.and_then(|n| waits.remove(&(n, *who))) {
+            let on = back.iter().filter(|(k, on)| k == who && on <= t).map(|b| b.1).max().unwrap_or(0);
+            took[post as usize].push((t - on.max(since)) / 60_000);
+        }
+    }
+    let arrived = took[0].len() + took[1].len();
+    let [mail, room] = took.map(|mut t| {
+        t.sort();
+        t.get(t.len() * 95 / 100).map_or("-".into(), |m| if *m < 120 { format!("{m} min") } else { format!("{} h", m / 60) })
+    });
+    let people = if off > 0 { format!("{people}, {off}% switched off") } else { people.to_string() };
+    format!("| {people} | {posts} | {letters} | {sent} | {mail} | {room} | {}% | {refused} |", arrived * 100 / total)
+}
+
+/// Prints how many people one board can bring their messages to by itself:
+/// cargo test --release --features medium five_days -- --ignored --nocapture
+#[test]
+#[ignore]
+fn five_days_with_more_and_more_people() {
+    println!("| People | Posts each a day | Private each a day | Sent a day | Private: 95% within | Posts: 95% within | Arrived | Refused, board full |\n|---|--:|--:|--:|--:|--:|--:|--:|");
+    let all = [(5, 6, 2, 0), (5, 6, 2, 30), (10, 6, 2, 0), (15, 3, 2, 0), (20, 2, 2, 0), (20, 6, 2, 0), (40, 6, 2, 0), (100, 0, 3, 0), (240, 0, 1, 0), (240, 0, 3, 0)];
+    let runs = all.map(|(people, posts, letters, off)| std::thread::spawn(move || five_days(people, posts, letters, off)));
+    for r in runs {
+        println!("{}", r.join().unwrap());
+    }
 }
