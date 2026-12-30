@@ -2833,6 +2833,21 @@ fn differences(sketch: &[u32], all: &[u32]) -> Option<Vec<u32>> {
     (found.len() == l && l <= sketch.len()).then_some(found)
 }
 
+/// Made with the real Minisketch d44dca4: 32 bits, implementation 0, 8 numbers.
+#[test]
+fn a_sketch_is_what_minisketch_makes() {
+    let times = crate::sync::times;
+    let mut sums = [0; 8];
+    for x in [1, 2, 3, 0x8000_0000, 0xFFFF_FFFF, 0xDEAD_BEEF, 0x1234_5678] {
+        let mut power = x;
+        for s in &mut sums {
+            *s ^= power;
+            power = times(power, times(x, x));
+        }
+    }
+    assert_eq!(sums, [0xB366_1768, 0xE32E_2FE5, 0x0562_A0FB, 0x0F70_DAD8, 0xC0C2_D642, 0xE8D9_EA2D, 0xEB7C_A373, 0x99AD_D251]);
+}
+
 #[test]
 fn multiplication_in_the_field() {
     let times = crate::sync::times;

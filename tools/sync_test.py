@@ -117,6 +117,11 @@ class Tests(unittest.TestCase):
     def setUp(self):
         random.seed(5)
 
+    def test_the_same_sketch_as_minisketch(self):
+        # Made with the real one, d44dca4
+        numbers = [1, 2, 3, 0x80000000, 0xFFFFFFFF, 0xDEADBEEF, 0x12345678]
+        self.assertEqual(struct.pack("<8I", *sketch(numbers, 8)).hex(), "681766b3e52f2ee3fba06205d8da700f" "42d6c2c02dead9e873a37ceb51d2ad99")
+
     def test_sketches(self):
         self.assertEqual(times(0x80000000, 2), 0x8D)
         for n in (0, 1, 2, 7, 22, 23, 38):

@@ -182,7 +182,13 @@ all fit, the app asks for the others again. If the question came by flood, a ske
 
 The numbers of a sketch are what Minisketch writes with 32 bits (`bits = 32`,
 implementation 0): the sums of the 1st, 3rd, 5th... power of all fingerprints, in the
-field modulo x^32 + x^7 + x^3 + x^2 + 1, each with the lowest byte first.
+field modulo x^32 + x^7 + x^3 + x^2 + 1, each with the lowest byte first. Checked with the
+real library (d44dca4): it finds everything in the board's sketches. To check your own code,
+8 numbers for the fingerprints 1, 2, 3, `80000000`, `ffffffff`, `deadbeef` and `12345678`:
+
+```
+681766b3e52f2ee3fba06205d8da700f42d6c2c02dead9e873a37ceb51d2ad99
+```
 
 ### When does the board send a fingerprint instead of a text?
 
