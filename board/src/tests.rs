@@ -2657,7 +2657,9 @@ fn a_full_mailbox_is_never_silent() {
         assert!(w.n.ask(&[who; 32], &crate::sync::Question { text: &q, sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out));
         out.get()[1]
     };
-    fill(&mut w, alice, bob, MAILBOX - 1);
+    // From several people: one alone can't do that everywhere
+    fill(&mut w, 50, bob, MAILBOX / 2);
+    fill(&mut w, 51, bob, MAILBOX - MAILBOX / 2 - 1);
     assert_eq!(app(&mut w, 1, bob, 1), 0);
     w.n.marks[bob as usize][MAIL as usize] = w.n.last_id;
     let last = w.n.last_id;
@@ -2665,7 +2667,7 @@ fn a_full_mailbox_is_never_silent() {
     assert_eq!((app(&mut w, 1, bob, 2), w.n.last_id), (2, last));
     // Others still get theirs, and Bob hears why he gets nothing
     assert!(w.dm(1, "M carol hello").contains("Kept for carol"));
-    assert!(w.dm(2, "M").starts_with("Mailbox nearly full: 300 of 300"));
+    assert!(w.dm(2, "M").starts_with(&format!("Mailbox nearly full: {MAILBOX} of {MAILBOX}")));
     assert_eq!(w.dm(2, &format!("D {last}")), "Deleted.");
     assert!(w.dm(1, "M bob now it fits").contains("Kept for"));
 
@@ -2683,9 +2685,16 @@ fn a_full_mailbox_is_never_silent() {
     // The whole board
     let mut w = casa();
     for i in 0..MAILS {
-        fill(&mut w, alice, 100 + (i / MAILBOX) as u8, 1);
+        fill(&mut w, 50 + (i % 3) as u8, 100 + (i / MAILBOX) as u8, 1);
     }
     assert_eq!(w.dm(1, "M bob hello"), "Not sent: mailbox full.");
+    // Half of it, for one user
+    let mut w = casa();
+    for i in 0..MAILS / 2 {
+        fill(&mut w, bob, 100 + (i / MAILBOX) as u8, 1);
+    }
+    assert!(w.dm(2, "M alice hello").starts_with("Not sent: too many private messages from you"));
+    assert!(w.dm(1, "M bob hello").contains("Kept for"));
     // Or two fifths of the space, on radios that don't have much
     let mut w = casa();
     w.n.set_space(5_000);
@@ -2739,5 +2748,29 @@ fn old_posts_never_get_a_new_author() {
     assert!(again.n.save(&mut again.disk, b'U', &[&[carol, MEMBER], &[9; 32], &name]));
     for w in [&again.n, &World::on(again.disk.clone()).n] {
         assert_eq!(w.all().map(|m| m.id).collect::<Vec<_>>(), [last]);
+    }
+}
+
+/// Tidying copies the list while it writes to it, so nothing may move meanwhile.
+#[test]
+fn tidying_a_full_list_loses_nothing() {
+    let mut w = casa();
+    for i in 0..MESSAGES {
+        let (room, to) = if i < MESSAGES - 200 { (LOBBY, NOBODY) } else { (MAIL, 1) };
+        w.n.keep(0, room, to, format!("text {i}").as_bytes(), w.now, &mut w.disk).unwrap();
+    }
+    assert_eq!(w.n.message_count as usize, MESSAGES);
+    for most in [u32::MAX, 15_000] {
+        let mut disk = w.disk.clone();
+        let mut node = Box::new(Node::new());
+        node.boot(&mut disk, 7);
+        let mut new = Mem::default();
+        assert!(node.compact(&mut disk, &mut new, most));
+        let mut node = Box::new(Node::new());
+        node.boot(&mut new, 7);
+        let all: Vec<_> = node.all().map(|m| m.id as usize).collect();
+        // The newest ones, without a gap
+        assert!(all.iter().rev().zip((1..=MESSAGES).rev()).all(|(a, b)| *a == b));
+        assert!(all.len() == MESSAGES || (most == 15_000 && all.len() > 400), "{} {most}", all.len());
     }
 }

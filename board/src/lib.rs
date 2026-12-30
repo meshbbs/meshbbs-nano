@@ -11,13 +11,15 @@ pub mod sync;
 
 /// `large` is for Linux and for radios with extra RAM, `medium` for radios with
 /// 256 KB in all. `MESSAGES` is about how many stay readable: when there are more,
-/// the oldest posts go. `MAILS` of them can be private ones, which never do.
+/// the oldest posts go. `MAILS` of them can be private ones, which never do, and
+/// `MAILBOX` of those for the same person.
 #[cfg(not(any(feature = "large", feature = "medium")))]
 mod size {
     pub const USERS: usize = 128;
     pub const ROOMS: usize = 8;
     pub const MESSAGES: usize = 1024;
     pub const MAILS: usize = 400;
+    pub const MAILBOX: usize = 300;
     pub const BYTES: usize = 36 * 1024;
 }
 #[cfg(all(feature = "medium", not(feature = "large")))]
@@ -25,7 +27,8 @@ mod size {
     pub const USERS: usize = 250;
     pub const ROOMS: usize = 16;
     pub const MESSAGES: usize = 4096;
-    pub const MAILS: usize = 1000;
+    pub const MAILS: usize = 2500;
+    pub const MAILBOX: usize = 800;
     pub const BYTES: usize = 88 * 1024;
 }
 #[cfg(feature = "large")]
@@ -33,7 +36,8 @@ mod size {
     pub const USERS: usize = 250;
     pub const ROOMS: usize = 16;
     pub const MESSAGES: usize = 8192;
-    pub const MAILS: usize = 1000;
+    pub const MAILS: usize = 2500;
+    pub const MAILBOX: usize = 800;
     pub const BYTES: usize = 160 * 1024;
 }
 pub use size::*;
@@ -100,8 +104,7 @@ const JOINERS: usize = 8;
 const DAY: u32 = 24 * 60;
 /// New members start with a few recent posts, not with the first one ever.
 const RECENT: u32 = 10;
-/// Private messages in one mailbox, and how many of all of them can be from one guest.
-const MAILBOX: usize = 300;
+/// How many private messages can be from one guest. From anybody else, half of all.
 const GUEST_MAILS: usize = 50;
 /// Posts go after 90 days, in seconds, when the log is tidied up. But if there are more
 /// than 30 days between two messages, the clock may have been wrong. Then the ones
@@ -781,15 +784,18 @@ impl Node {
         if m.id == 0 {
             return;
         }
+        // First of all, because `compact` goes through the list while it saves the same
+        // messages again. Nothing may move then
+        let all = self.messages.get_mut(..self.message_count as usize).unwrap_or(&mut []);
+        if let Some(same) = all.binary_search_by_key(&m.id, |x| x.id).ok().and_then(|at| all.get_mut(at)) {
+            *same = m;
+            return;
+        }
         if self.message_count as usize >= MESSAGES {
             self.make_room();
         }
         let count = self.message_count as usize;
         let at = self.messages.get(..count).map_or(0, |all| all.partition_point(|x| x.id < m.id));
-        if let Some(same) = self.messages.get_mut(at).filter(|x| x.id == m.id) {
-            *same = m;
-            return;
-        }
         let mut next = m;
         for x in self.messages.get_mut(at..=count).unwrap_or(&mut []) {
             core::mem::swap(x, &mut next);
@@ -938,7 +944,9 @@ impl Node {
     fn mail_full(&self, from: u8, to: u8) -> Option<&'static [u8]> {
         let mail = || self.all().filter(|m| m.room == MAIL);
         let bytes: u32 = mail().map(|m| m.len as u32 + 5).sum();
-        if self.hall() && !self.trusted(from) && mail().filter(|m| m.from == from).count() >= GUEST_MAILS {
+        // Nobody can fill the whole board alone
+        let most = if self.hall() && !self.trusted(from) { GUEST_MAILS } else { MAILS / 2 };
+        if mail().filter(|m| m.from == from).count() >= most {
             Some(b"Not sent: too many private messages from you are still here. To delete the last one: D")
         } else if self.mails_to(to) >= MAILBOX || mail().count() >= MAILS || (self.space > 0 && bytes > self.space / 5 * 2) {
             Some(b"Not sent: mailbox full.")

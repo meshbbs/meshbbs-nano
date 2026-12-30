@@ -34,9 +34,9 @@ What it costs, at SF8 / 62.5 kHz, in direct reach (calculated, not measured):
 
 ## Decided by Luca on 2026-12-30
 
-1. **Private messages** never expire. There is space for 300 for each account and
-   1,000 on the whole board. When it is full, the sender hears "mailbox full", and
-   nothing is dropped silently.
+1. **Private messages** never expire. There is space for 800 for each account and
+   2,500 on the whole board (first 300 and 1,000, raised the same day). When it is
+   full, the sender hears "mailbox full", and nothing is dropped silently.
 2. **Rooms** keep their messages for 90 days, and a log of #Public for 7, each
    within its own share of the chip.
 3. **A lost radio:** the sysop moves its account to a new one, or its owner does
@@ -203,12 +203,14 @@ Private messages, rooms and logs each get a share of what fits on the chip after
 tidying: about 40%, 40% and 20%.
 
 - **Private messages** are never dropped to make room. The sender hears "mailbox full"
-  at 300 for the other person, at 1,000 on the whole board, or when their share is
-  used up. One guest can have 50 at most, so that nobody can fill all mailboxes.
-  Whoever has 270 or more is told so when they read their mail.
+  at 800 for the other person, at 2,500 on the whole board, or when their share is
+  used up. At most 50 can be from one guest, and half of all
+  from anybody else, so that nobody can fill all mailboxes alone.
+  Whoever has 770 or more is told so when they read their mail.
 - **Posts** go when they are older than 90 days, or the oldest ones when their share is
   used up. That happens when the chip is tidied, so they may stay longer. The list in
-  memory holds about 4,000 messages. If there are more, the oldest posts go first.
+  memory holds about 4,000 messages, so at least 1,500 posts. If there are more, the
+  oldest posts go first.
 - **If the clock may have been wrong,** nothing goes because of its age: when there are
   more than 30 days between two messages, those before that stay.
 
