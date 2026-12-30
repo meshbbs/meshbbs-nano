@@ -242,6 +242,26 @@ A busy #Public can't push out what was said on a private one: that counts as a r
 On a channel, whoever has the key can write any name in front. That is so in all of
 MeshCore. In rooms and private messages the board knows who it was.
 
+What an admin deletes from a channel stays deleted, although every app in reach still has it:
+the board remembers the last 16 of them, writes them down no more, and answers a Hand in with
+"not allowed". Then the app doesn't try again.
+
+### Leaving, and telling those in charge
+
+| | Question | Answer |
+|---|---|---|
+| 12 | **Leave**: the name of my account, text | result `u8`, as for Write |
+
+This deletes the account with all its radios, its mail, and everything it posted in rooms (Luca,
+2026-12-30). If the name isn't right, nothing happens (3). The board overwrites the texts, a
+few at a time, also across a restart, and the name and key the next time it tidies the chip.
+What stays: private messages that others got, which are theirs, and what was said on channels,
+because the board can't know who that was. It goes after 7 or 90 days. Afterwards the board
+doesn't know this radio any more, so no answer at all can also mean that it worked.
+
+**Reports:** a private message (Write, room 1) to account 255 goes to each admin and the sysop,
+so an app doesn't have to know who they are.
+
 ### When does the board send a fingerprint instead of a text?
 
 - In a log of a channel: when the app asks for it.

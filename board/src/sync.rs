@@ -28,6 +28,7 @@ const DAYS: u8 = 7;
 const SKETCH: u8 = 8;
 const KEY: u8 = 9;
 const HAND_IN: u8 = 10;
+const LEAVE: u8 = 12;
 /// Answers that aren't what was asked for.
 const LATER: u8 = 0;
 const NO: u8 = 255;
@@ -214,6 +215,7 @@ impl Node {
             Some(SKETCH) => self.sketch(q, most, disk, out),
             Some(KEY) => self.key(u, q, out),
             Some(HAND_IN) => self.hand_in(u, q, now, disk, out),
+            Some(LEAVE) => self.farewell(u, q, sent, disk, out),
             _ => None,
         };
         if done.is_none() {
@@ -400,13 +402,15 @@ impl Node {
             return (FORBIDDEN, 0);
         }
         let reader = self.users.get(..self.user_count as usize).and_then(|all| all.get(to as usize));
-        if room == MAIL && !reader.is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE) && x.of == 0) {
+        // To nobody in particular: to those in charge
+        let report = room == MAIL && to == NOBODY;
+        if room == MAIL && !report && !reader.is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE) && x.of == 0) {
             return (NOWHERE, 0);
         }
         if core::str::from_utf8(text).is_err() {
             return (FORBIDDEN, 0);
         }
-        if room == MAIL && self.mail_full(u, to).is_some() {
+        if room == MAIL && !report && self.mail_full(u, to).is_some() {
             return (FULL, 0);
         }
         let Some(calls) = self.calls.get_mut(u as usize) else { return (FORBIDDEN, 0) };
@@ -419,7 +423,8 @@ impl Node {
         if !self.save(disk, b'W', &[&[u], &typed.to_le_bytes(), &sent.to_le_bytes()]) {
             return (BROKEN, 0);
         }
-        let Some(id) = self.keep(u, room, to, text, now, disk) else { return (BROKEN, 0) };
+        let id = if report { self.tell_admins(self.main(u), text, now, disk) } else { self.keep(u, room, to, text, now, disk) };
+        let Some(id) = id else { return (if report { NOWHERE } else { BROKEN }, 0) };
         if let Some(w) = self.written.get_mut(self.written_next as usize % WRITTEN) {
             *w = (u, own, id);
         }
@@ -603,7 +608,7 @@ impl Node {
             NOWHERE
         } else if there {
             KEPT
-        } else if !self.trusted(u) {
+        } else if !self.trusted(u) || self.was_deleted(date, text.get()) {
             FORBIDDEN
         } else if !near.contains(&date) || text.get().trim_ascii().is_empty() {
             OLD
@@ -613,6 +618,25 @@ impl Node {
             FAST
         };
         out.put(&[result]);
+        Some(())
+    }
+}
+
+impl Node {
+    /// Whoever leaves takes their posts with them. The name has to be right, so that it
+    /// can't happen by accident.
+    fn farewell(&mut self, u: u8, q: Reader, sent: u32, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (account, name) = (self.main(u), clean(q.0));
+        let result = if !self.name(account).eq_ignore_ascii_case(name.get().trim_ascii()) {
+            FORBIDDEN
+        } else if self.users.get(u as usize).is_none_or(|x| sent <= x.wrote.max(x.sent)) {
+            OLD
+        } else if self.leave(account, disk) {
+            KEPT
+        } else {
+            BROKEN
+        };
+        out.put(&[LEAVE, result]);
         Some(())
     }
 }

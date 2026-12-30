@@ -16,7 +16,7 @@ Python package "meshcore", but not for the class App, which works with any way t
 """
 import argparse, asyncio, hashlib, json, os, random, re, struct, sys, time
 
-HELLO, MISSING, REST, WRITE, READ, WHO, DAYS, SKETCH, KEY, HAND_IN = range(1, 11)
+HELLO, MISSING, REST, WRITE, READ, WHO, DAYS, SKETCH, KEY, HAND_IN, HAVE, LEAVE = range(1, 13)
 LATER, NO = 0, 255
 NEWEST, TEXTS, PRINTS, PICK = 1, 2, 4, 8
 PRIVATE, LOG, LETTERS = 1, 2, 4
@@ -468,6 +468,8 @@ class App:
             results.append(RESULTS[result] if result < len(RESULTS) else f"error {result}")
             if result == 0:
                 self.extra[room].discard(p)
+            elif RESULTS[result] in ("not allowed", "too old"):
+                self.mine[room].discard(p)   # an admin deleted it, so don't ask again
         return results
 
     async def who(self, accounts):
@@ -487,6 +489,16 @@ class App:
             if last >= 0 and asked[-1] == last:
                 todo = [t for t in todo if t not in asked]
         return first
+
+    async def leave(self, name):
+        """Deletes the account with all its posts and mail. The board doesn't know this radio
+        afterwards, so no answer at all can also mean that it worked."""
+        a = await self.question(LEAVE, name.encode())
+        return RESULTS[a.u8()]
+
+    async def report(self, number, why):
+        """To whoever is in charge of this board."""
+        return await self.write(1, f"Report of #{number}: {why}", 255)
 
     async def write(self, room, text, to=0):
         own = random.getrandbits(32)

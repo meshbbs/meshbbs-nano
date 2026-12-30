@@ -129,6 +129,8 @@ const LOG_ON: u8 = 2;
 const LOG_OFF: u8 = 3;
 /// Added to these for a channel that only users see.
 const LOG_PRIVATE: u8 = 4;
+/// So many messages deleted from channels to remember.
+const DELETED: usize = 16;
 /// So many channels besides #Public.
 const CHANNELS: usize = 4;
 /// The key of the channel that every MeshCore radio has from the start.
@@ -182,6 +184,12 @@ const WARNED: u8 = 4;
 /// Deleted. Only here because posts need an author. Also banned, for older
 /// versions that don't know this.
 const GONE: u8 = 8;
+/// With `GONE`: they wanted to leave, so what they posted goes too, a few at a time, and in
+/// the end their name and key.
+const LEAVES: u8 = 16;
+/// So many messages are deleted in one step, and how long until the next one, in ms.
+const STEP: usize = 4;
+const STEP_WAIT: u32 = 200;
 
 /// How somebody logged in.
 #[derive(Clone, Copy, PartialEq)]
@@ -559,6 +567,11 @@ pub struct Node {
     log_count: [u8; ROOMS],
     /// The channels besides #Public: which room each one has, or 0, and its key.
     channels: [(u8, [u8; 16]); CHANNELS],
+    /// Fingerprints of what was deleted from channels lately, with the date, so that no app
+    /// hands it in again.
+    deleted: [(u32, u32); DELETED],
+    /// Nobody is leaving. After a start that isn't sure.
+    settled: bool,
     /// How many messages of the log are from each of 16 days, and their fingerprints XORed:
     /// the first of these days plus one, or 0 if that has to be looked up again.
     days: [(u32, u32); 16],
@@ -667,6 +680,8 @@ impl Node {
             log_hour: 0,
             log_count: [0; ROOMS],
             channels: [(0, [0; 16]); CHANNELS],
+            deleted: [(0, 0); DELETED],
+            settled: false,
             days: [(0, 0); 16],
             days_from: 0,
             days_room: 0,
@@ -868,6 +883,13 @@ impl Node {
                 }
             }
             // A post, a deleted one, or just the last number
+            // Deleted from a channel: its date and fingerprint. The oldest one makes room
+            b'Z' => {
+                let (date, print) = (u32at(b, 0), u32at(b, 4));
+                if let Some(d) = self.deleted.iter_mut().min_by_key(|d| d.0).filter(|d| d.0 <= date) {
+                    *d = (date, print);
+                }
+            }
             b'P' | b'X' | b'N' => {
                 let id = u32at(b, 0);
                 self.last_id = self.last_id.max(id);
@@ -1061,6 +1083,12 @@ impl Node {
             // Saving an account starts it from zero, so this comes first
             let Some(u) = self.users.get(i as usize).copied() else { break };
             let marks = self.marks.get(i as usize).copied().unwrap_or([0; ROOMS]);
+            // Whoever left leaves only their number, once nothing here is from them. Of a radio
+            // that was removed the key stays, or a recording of it would work again
+            if u.is(LEAVES) && self.unused(i, false) {
+                ok &= self.save(new, b'U', &[&[i, BANNED], &[0; 32]]) && self.save(new, b'F', &[&[i, GONE]]);
+                continue;
+            }
             if LINKS && u.of > 0 {
                 ok &= self.save(new, b'A', &[&[i, u.of - 1], &u.key, &[0; 8]]);
             } else {
@@ -1143,6 +1171,10 @@ impl Node {
             } else {
                 left -= size;
             }
+        }
+        for i in 0..DELETED {
+            let Some((date, print)) = self.deleted.get(i).copied().filter(|d| d.0 > 0) else { continue };
+            ok &= self.save(new, b'Z', &[&date.to_le_bytes(), &print.to_le_bytes()]);
         }
         for i in 0..self.message_count as usize {
             let Some(m) = self.messages.get(i).copied().filter(|m| m.from != NOBODY) else { continue };
@@ -1285,8 +1317,13 @@ impl Node {
             }
             self.busy = 0;
         }
+        if !self.settled {
+            self.clear_out(disk, STEP);
+        }
         self.pump(now, disk, out);
-        if self.state != 0 {
+        if !self.settled {
+            STEP_WAIT
+        } else if self.state != 0 {
             1_000
         } else if self.busy != 0 || self.in_air {
             (self.due.saturating_sub(now.ms) as u32).clamp(1, 60_000)
@@ -1366,14 +1403,44 @@ impl Node {
         }
     }
 
+    /// Delete an account with everything in it: the mail, and all posts in rooms. What
+    /// others got from them as private messages is theirs.
+    fn leave(&mut self, account: u8, disk: &mut impl Disk) -> bool {
+        self.settle(account, disk);
+        self.settled = false;
+        self.save(disk, b'F', &[&[account, GONE | LEAVES]])
+    }
+
+    /// The next few messages of whoever is leaving. There can be thousands, and the radio
+    /// has other things to do. Goes on after a restart.
+    fn clear_out(&mut self, disk: &mut impl Disk, most: usize) {
+        for _ in 0..most {
+            let leaves = |u: u8| self.users.get(u as usize).is_some_and(|x| x.is(LEAVES));
+            let Some(m) = self.all().find(|m| leaves(if m.room == MAIL { m.to } else { m.from })).copied() else {
+                self.settled = true;
+                return;
+            };
+            if !self.erase(&m, disk) {
+                return;
+            }
+        }
+    }
+
     /// Tell those in charge that somebody wants to join: as mail, so it reaches
     /// them also if they are away right now.
     fn request(&mut self, u: u8, now: Now, disk: &mut impl Disk) {
+        self.tell_admins(u, REQUEST, now, disk);
+    }
+
+    /// A private message to each of those in charge. Returns the number of the last one.
+    fn tell_admins(&mut self, from: u8, text: &[u8], now: Now, disk: &mut impl Disk) -> Option<u32> {
+        let mut last = None;
         for i in 0..self.user_count {
-            if self.users.get(i as usize).is_some_and(|x| x.level >= ADMIN && !x.clash && !x.is(GONE) && x.of == 0) {
-                self.keep(u, MAIL, i, REQUEST, now, disk);
+            if i != from && self.users.get(i as usize).is_some_and(|x| x.level >= ADMIN && !x.clash && !x.is(GONE) && x.of == 0) {
+                last = self.keep(from, MAIL, i, text, now, disk).or(last);
             }
         }
+        last
     }
 
     /// Somebody decided, or nobody did for a week. Nobody else has to hear about it
@@ -1951,6 +2018,11 @@ impl Node {
         }
     }
 
+    /// This was on a channel, and somebody deleted it.
+    fn was_deleted(&self, date: u32, text: &[u8]) -> bool {
+        self.deleted.contains(&(date, u32::from_le_bytes(sync::fingerprint(date, text)))) && date > 0
+    }
+
     fn log_room(&self) -> Option<u8> {
         (MAIL + 1..ROOMS as u8).find(|i| self.is_log(*i) && self.room_name(*i) == LOG_NAME)
     }
@@ -1981,6 +2053,9 @@ impl Node {
         }
         let often = self.log_count.get(room as usize).is_none_or(|n| *n >= LOG_HOUR);
         if text.get().trim_ascii().is_empty() || often || self.logs.get(room as usize) != Some(&LOG_ON) {
+            return false;
+        }
+        if self.was_deleted(date, text.get()) {
             return false;
         }
         // After a restart, the radio doesn't know any more what it heard already
@@ -2259,6 +2334,15 @@ impl Node {
             && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_');
         let waiting = self.users.iter().filter(|u| u.level == WAITING).count();
         let (owner, user) = (self.held_owner, self.held_user);
+        // Whoever comes back while the last posts are still going doesn't find them again
+        while !self.settled {
+            let before = self.log_end;
+            self.clear_out(disk, MESSAGES);
+            if self.log_end == before {
+                r.put(b"That could not be kept. Please try again later.");
+                return;
+            }
+        }
         // Somebody whose account was deleted gets their old place back
         let old = (0..self.user_count).find(|i| self.users.get(*i as usize).is_some_and(|u| u.is(GONE) && u.key == *key));
         let no: &[u8] = if !fine {
@@ -3030,6 +3114,13 @@ impl Node {
     /// Overwrites the text in the log, so deleted means gone, unless a file system
     /// below keeps old bytes.
     fn erase(&mut self, m: &Message, disk: &mut impl Disk) -> bool {
+        if m.from == HEARD {
+            let mut rec = [0u8; 260];
+            disk.read(m.at, &mut rec);
+            let body = rec.get(3..).and_then(|b| b.get(..m.len as usize)).unwrap_or(&[]);
+            let print = sync::fingerprint(u32at(body, 7), body.get(11..).unwrap_or(&[]));
+            self.save(disk, b'Z', &[&u32at(body, 7).to_le_bytes(), &print]);
+        }
         self.save(disk, b'X', &[&m.id.to_le_bytes()]) && wipe(disk, m.at) && disk.forget()
     }
 

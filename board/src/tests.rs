@@ -4072,3 +4072,144 @@ fn a_channel_goes_with_its_last_message() {
     assert_eq!((w.n.room_name(boat), w.n.is_closed(boat), w.n.is_log(boat)), (&b"Garden"[..], false, false));
     sound(&mut w);
 }
+
+/// "Delete my account": also what they posted, which Apple and the law want. Luca, 2026-12-30.
+#[test]
+fn whoever_leaves_takes_everything_along() {
+    let mut w = casa();
+    for i in 0..30 {
+        w.dm(2, &format!("Post {i} by Bob"));
+        w.pass(60_000);
+    }
+    w.dm(1, "Post by Alice");
+    w.dm(2, "M alice From Bob, for you");
+    w.dm(1, "M bob From Alice, for you");
+    w.pass(HOUR);
+    let leave = |w: &mut World, name: &str| {
+        w.now.unix += 5;
+        w.clock = w.clock.max(w.now.unix);
+        let mut a = asks(w, 2, &[&[12][..], name.as_bytes(), &[0; 3]].concat(), 156);
+        (a.u8(), a.u8())
+    };
+    // Not by accident
+    assert_eq!((leave(&mut w, "alice"), leave(&mut w, ""), leave(&mut w, "bo")), ((12, 3), (12, 3), (12, 3)));
+    assert_eq!(w.n.all().filter(|m| m.from == 1).count(), 31);
+    assert_eq!(leave(&mut w, "Bob"), (12, 0));
+    // From now on they don't belong here any more, and get nothing
+    let mut out = Buf::new();
+    assert!(!w.n.ask(&[2; 32], &crate::sync::Question { text: &[1, 0], sent: w.now.unix + 9, most: 156 }, w.now, &mut w.disk, &mut out));
+    // In small steps, and a restart in between changes nothing
+    w.pass(1_000);
+    let left = w.n.all().filter(|m| m.from == 1).count();
+    assert!((2..30).contains(&left), "{left}");
+    w = World::room(w.disk);
+    w.pass(10_000);
+    let rest: Vec<_> = w.n.all().map(|m| (m.room, m.from, m.to)).collect();
+    assert_eq!(rest.iter().filter(|m| m.1 == 1).collect::<Vec<_>>(), [&(MAIL, 1, 0)], "what others got is theirs");
+    assert!(!rest.iter().any(|m| m.0 == MAIL && m.2 == 1) && rest.iter().any(|m| m.1 == 0));
+    let on_disk = |w: &mut World, what: &str| {
+        let mut all = vec![0; w.n.log_end as usize];
+        w.disk.read(0, &mut all);
+        all.windows(what.len()).any(|x| x == what.as_bytes())
+    };
+    assert!(!on_disk(&mut w, "by Bob") && !on_disk(&mut w, "From Alice, for you") && on_disk(&mut w, "From Bob, for you"));
+    // Alice still sees who it was from. When she deletes it, nothing is left but the number
+    let tidy = |w: World| {
+        let (mut w, mut new) = (w, Mem::default());
+        assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+        World::room(new)
+    };
+    w = tidy(w);
+    assert_eq!(w.n.name(1), b"Bob");
+    let m = *w.n.all().find(|m| m.from == 1).unwrap();
+    assert!(w.n.erase(&m, &mut w.disk));
+    w = tidy(w);
+    assert!(!on_disk(&mut w, "Bob") && !on_disk(&mut w, &"\x02".repeat(32)) && w.n.user_count == 3 && w.n.unused(1, false));
+    // And whoever comes next gets that place, with nothing in it
+    w.dm(4, "REGISTER dora");
+    assert_eq!((w.n.named(b"dora"), w.n.mails_to(1)), (Some(1), 0));
+    sound(&mut w);
+}
+
+/// Somebody who changes their mind at once doesn't get old posts back, nor loses new ones.
+#[test]
+fn leaving_and_coming_back() {
+    let mut w = casa();
+    for i in 0..30 {
+        w.dm(2, &format!("Post {i} by Bob"));
+        w.pass(60_000);
+    }
+    let sent = w.now.unix.max(w.clock) + 1;
+    let ask = |w: &mut World, sent: u32| {
+        let mut out = Buf::new();
+        (w.n.air, w.n.asked) = (HALL_AIR_MAX, [0; USERS]);
+        w.n.ask(&[2; 32], &crate::sync::Question { text: b"\x0cbob", sent, most: 156 }, w.now, &mut w.disk, &mut out).then(|| out.get().to_vec())
+    };
+    assert_eq!(ask(&mut w, sent), Some(vec![12, 0]));
+    // Before the first step
+    {
+        let (mut n, mut disk, mut r) = (Box::new(Node::new()), w.disk.clone(), Answer::new());
+        n.boot(&mut disk, 7);
+        assert_eq!(n.all().filter(|m| m.from == 1).count(), 30);
+        n.register(&[2; 32], b"bob", w.now, &mut disk, &mut r);
+        assert!(n.named(b"bob") == Some(1) && !n.all().any(|m| m.from == 1 && m.room != MAIL));
+    }
+    w.known.insert(2);
+    w.n.login(&[2; 32], Role::User, &mut w.disk);
+    w.queue(2, sent + 1, b"REGISTER bob");
+    w.pass(20_000);
+    assert!(w.n.named(b"bob").is_some() && !w.n.all().any(|m| m.from == 1), "{:?}", w.sent.last());
+    w.clock = sent + 1;
+    w.dm(2, "I am back");
+    w.pass(HOUR);
+    assert_eq!(w.n.all().filter(|m| m.from == 1).count(), 1);
+    // A recording of the goodbye does nothing
+    assert_eq!(ask(&mut w, sent), Some(vec![12, 6]));
+    assert_eq!(w.n.all().filter(|m| m.from == 1).count(), 1);
+}
+
+/// What an admin deleted from a channel stays deleted, although every app still has it.
+#[test]
+fn deleted_from_a_channel_is_deleted() {
+    let mut w = casa();
+    assert!(w.n.set_channel(b"boat", Some(&[7; 16]), true, &mut w.disk));
+    let (boat, now) = (w.n.channel(1).unwrap().0, w.now);
+    for text in ["Bob: nasty words", "Bob: hello"] {
+        assert!(w.n.heard(boat, now.unix, text.as_bytes(), now, &mut w.disk));
+    }
+    let id = w.n.all().find(|m| m.room == boat).unwrap().id;
+    assert!(!w.dm(2, &format!("D {id}")).contains("Deleted"), "only admins");
+    assert!(w.dm(1, &format!("D {id}")).contains("Deleted"));
+    for step in 0..3 {
+        let q = [&[10, boat][..], &now.unix.to_le_bytes(), b"Bob: nasty words"].concat();
+        let mut a = asks(&mut w, 2, &q, 156);
+        assert_eq!((a.u8(), a.u8()), (10, 3), "{step}");
+        assert!(!w.n.heard(boat, now.unix, b"Bob: nasty words", now, &mut w.disk));
+        assert_eq!(texts(&mut w, boat), ["Bob: hello"]);
+        // Also after a restart, and after tidying
+        if step == 1 {
+            let mut new = Mem::default();
+            assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+            w.disk = new;
+        }
+        w = World::room(w.disk);
+    }
+}
+
+/// An app doesn't have to know who is in charge to tell them something.
+#[test]
+fn a_report_reaches_those_in_charge() {
+    let mut w = casa();
+    w.dm(1, "ADD carol admin");
+    let report = |w: &mut World, who: u8, own: u32| {
+        w.now.unix += 5;
+        let mut a = asks(w, who, &[&[4, MAIL, NOBODY][..], &own.to_le_bytes(), b"Report of #12: spam"].concat(), 156);
+        (a.u8(), a.u8())
+    };
+    assert_eq!(report(&mut w, 2, 77), (4, 0));
+    assert_eq!(report(&mut w, 2, 77), (4, 0), "the same again is the same");
+    let got: Vec<_> = w.n.all().filter(|m| m.room == MAIL && m.from == 1).map(|m| m.to).collect();
+    assert_eq!(got, [0, 2]);
+    w.pass(HOUR);
+    assert!(w.sent.iter().any(|s| s.1 == 1 && s.3.contains("Report of #12")) && w.sent.iter().any(|s| s.1 == 3 && s.3.contains("Report of #12")));
+}

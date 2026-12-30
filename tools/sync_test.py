@@ -233,6 +233,21 @@ class Tests(unittest.TestCase):
             found = differences(sketch(random.sample(range(1, 1 << 32), random.randrange(6, 30)), 5))
             self.assertTrue(found is None or len(found) == 5)
 
+    def test_leaving_and_reporting(self):
+        board = Board(self.lib, [(0, 1, 255, Board.NOW, b"by Bob"), (0, 2, 255, Board.NOW, b"by Carol"), (1, 1, 0, Board.NOW, b"Bob to Alice")])
+        alice, bob, carol = [board.app(i) for i in range(3)]
+        # Nobody is an admin on this board
+        self.assertEqual(asyncio.run(carol.report(1, "spam"))[0], "no such room or person")
+        self.assertEqual(asyncio.run(bob.leave("Carol")), "not allowed")
+        self.assertEqual(asyncio.run(bob.leave("Bob")), "kept")
+        board.pass_time(10)
+        bob.tries = 2
+        with self.assertRaises(Refused):
+            asyncio.run(bob.get())
+        for app, texts in ((alice, ["Bob to Alice", "by Carol"]), (carol, ["by Carol"])):
+            asyncio.run(app.get())
+            self.assertEqual(sorted(m[4] for m in app.messages.values()), texts)
+
     def test_who_and_delivered(self):
         board = Board(self.lib, [(1, 0, 1, Board.NOW, b"one"), (1, 0, 1, Board.NOW, b"two"), (1, 2, 1, Board.NOW, b"by Carol")])
         alice, bob = board.app(0), board.app(1)
