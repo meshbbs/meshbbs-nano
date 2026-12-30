@@ -50,6 +50,27 @@ const WELCOMES: u8 = 12;
 const GREETING: usize = 100;
 const JOIN: &[u8] = b"New here? Write REGISTER and a name";
 const WRITE: &[u8] = b"Just write, everyone here can read it.";
+/// What "H cmd" says, and from which level on. The last one that fits counts.
+const EXPLAINED: [(&[u8], u8, &[u8]); 18] = [
+    (b"M", MEMBER, b"M Anna hello: private, only Anna can read it. M: read yours. Everything else you write is public"),
+    (b"R", MEMBER, b"R: the last messages again. R 40: those up to number 40, to read further back"),
+    (b"D", MEMBER, b"D: shows your last message. D 12: deletes number 12, if it's yours"),
+    (b"D", ADMIN, b"D: shows your last message. D 12: deletes number 12, whoever wrote it"),
+    (b"K", MEMBER, b"K: lists the rooms. +2 means 2 new messages"),
+    (b"C", MEMBER, b"C 3: go to room 3. From then on, what you write goes there"),
+    (b"N", MEMBER, b"N: is there anything new? Then it comes"),
+    (b"W", MEMBER, b"W: your name, and the room you're in"),
+    (b"PING", MEMBER, b"PING: checks that the board hears you"),
+    (b"MESH", MEMBER, b"MESH: what this radio hears, repeaters and hops"),
+    (b"H", MEMBER, b"H: lists the cmds. H M: explains M"),
+    (b"ADD", ADMIN, b"ADD Anna: lets Anna in, as a guest"),
+    (b"ADD", SYSOP, b"ADD Anna: lets Anna in, as a guest. ADD Anna user: as a user, also later. The same with guest, permguest (the account stays) and admin"),
+    (b"BAN", ADMIN, b"BAN Anna: the board stops answering Anna. UNBAN Anna: undoes it"),
+    (b"UNBAN", ADMIN, b"UNBAN Anna: the board answers Anna again"),
+    (b"USERS", ADMIN, b"USERS: who is waiting to join, and who is banned"),
+    (b"USERS", SYSOP, b"USERS: who is waiting to join, then everybody else, and how many days ago they were here"),
+    (b"NEWROOM", SYSOP, b"NEWROOM garden: a room for everybody. NEWROOM casa private: only users see it"),
+];
 /// What a request to join says in the mail of those who can add people.
 const REQUEST: &[u8] = b"wants to read and write here";
 const _: () = assert!(GREETING + 1 + JOIN.len() <= PART);
@@ -1829,8 +1850,14 @@ impl Node {
         let id = number(arg);
         let by_name = |i: &u8| !alone && self.may_see(u, *i) && self.room_name(*i).eq_ignore_ascii_case(arg);
         let named = (0..ROOMS as u8).find(by_name);
+        let about = |c: &&(&[u8], u8, &[u8])| c.0.eq_ignore_ascii_case(arg);
         if level < MEMBER {
             r.put(b"An admin has to add you first.");
+        } else if self.hall() && (is(b"H") || is(b"HELP") || is(b"?")) && EXPLAINED.iter().any(|c| about(&c)) {
+            match EXPLAINED.iter().rfind(|c| about(c) && c.1 <= level) {
+                Some(c) => _ = r.put(c.2),
+                None => self.help(u, level, r),
+            }
         } else if is(b"M") && !alone {
             // Never a post, whatever follows: it was meant for one person
             self.mail(u, arg, now, disk, r);
@@ -2000,18 +2027,19 @@ impl Node {
 
     /// Where messages come by themselves there isn't much to know.
     fn help(&self, u: u8, level: u8, r: &mut Buf<REPLY>) {
-        r.put(b"Msgs sent here are public by default. Private msgs: M Anna hello");
+        r.put(b"Available cmds: M, R, D, ");
         let theirs = |i: &u8| *i != MAIL && !self.room_name(*i).is_empty() && self.may_see(u, *i);
         if (0..ROOMS as u8).filter(theirs).count() > 1 {
-            r.put(b"\nOther rooms: K lists them, C 3 goes to number 3");
+            r.put(b"K, C, ");
         }
+        r.put(b"PING, MESH");
         if level >= ADMIN {
-            r.put(if level >= SYSOP {
-                b"\nADD <name>, or ADD <name> permguest, user or admin. BAN, UNBAN <name>. USERS. NEWROOM <name>, or NEWROOM <name> private"
-            } else {
-                &b"\nADD, BAN, UNBAN <name>. USERS"[..]
-            });
+            r.put(b", ADD, BAN, UNBAN, USERS");
         }
+        if level >= SYSOP {
+            r.put(b", NEWROOM");
+        }
+        r.put(b". Type H cmd to learn more, like H M");
     }
 
     /// Another level for somebody, who then isn't left standing in a room that

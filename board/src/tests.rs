@@ -1553,14 +1553,30 @@ fn rooms_are_made_with_one_word() {
 fn the_help_fits_the_person() {
     let mut w = World::hall();
     w.login(1);
-    let all = "Msgs sent here are public by default. Private msgs: M Anna hello";
-    let sysop = "\nADD <name>, or ADD <name> permguest, user or admin. BAN, UNBAN <name>. USERS. NEWROOM <name>, or NEWROOM <name> private";
-    assert_eq!((w.dm(3, "H"), w.dm(1, "help")), (all.into(), format!("{all}{sysop}")));
+    let help = |rooms, more| format!("Available cmds: M, R, D, {rooms}PING, MESH{more}. Type H cmd to learn more, like H M");
+    let sysop = ", ADD, BAN, UNBAN, USERS, NEWROOM";
+    assert_eq!((w.dm(3, "H"), w.dm(1, "help")), (help("", ""), help("", sysop)));
     w.dm(1, "NEWROOM Casa private");
     w.dm(1, "ADD bob admin");
-    let rooms = "\nOther rooms: K lists them, C 3 goes to number 3";
-    assert_eq!((w.dm(3, "?"), w.dm(1, "H")), (all.into(), format!("{all}{rooms}{sysop}")));
-    assert_eq!(w.dm(2, "H"), format!("{all}{rooms}\nADD, BAN, UNBAN <name>. USERS"));
+    assert_eq!((w.dm(3, "?"), w.dm(1, "H")), (help("", ""), help("K, C, ", sysop)));
+    assert_eq!(w.dm(2, "H"), help("K, C, ", ", ADD, BAN, UNBAN, USERS"));
+    // Every one that is listed can be explained, and fits in one message
+    for who in [1, 2, 3] {
+        let list = w.dm(who, "H");
+        assert!(list.len() <= PART, "{list}");
+        for cmd in list["Available cmds: ".len()..].split('.').next().unwrap().split(", ") {
+            w.n.air = HALL_AIR_MAX;   // nobody asks for all of them in a row
+            let text = w.dm(who, &format!("H {cmd}"));
+            assert!(text.starts_with(cmd) && text.len() <= PART, "{cmd}: {text}");
+            assert_eq!(w.dm(who, &format!("help {}", cmd.to_lowercase())), text);
+        }
+    }
+    assert!(w.dm(1, "H ADD").contains("permguest") && !w.dm(2, "H ADD").contains("permguest"));
+    assert!(w.dm(2, "H D").contains("whoever") && w.dm(3, "H D").contains("yours"));
+    // What somebody can't do isn't explained, but isn't a post either
+    let last = w.n.last_id;
+    assert_eq!((w.dm(3, "H ADD"), w.n.last_id), (help("", ""), last));
+    assert_eq!((w.dm(3, "H hello"), w.n.last_id), (String::new(), last + 1));
     assert_eq!(w.dm(2, "USERS"), "Nobody to show.");
 }
 
@@ -1748,7 +1764,7 @@ fn a_room_can_become_private() {
     assert!(!w.dm(3, "K").contains("Net") && w.dm(2, "K").contains("Net"));
     // All of the help arrives
     let help = w.dm(1, "H");
-    assert!(help.starts_with("Msgs sent here") && help.ends_with("NEWROOM <name> private"), "{help}");
+    assert!(help.starts_with("Available cmds") && help.contains("K, C") && help.contains("NEWROOM"), "{help}");
     // Without any private room everybody starts in the Lobby
     let mut w = World::hall();
     w.login(1);
@@ -1791,7 +1807,7 @@ fn accounts_of_guests_go_when_nobody_uses_them() {
     w.dm(1, "V dora");
     w.dm(1, "V emil");
     assert!(w.dm(1, ".S emil").contains("stays for good"));
-    assert!(w.dm(1, ".S bob").contains("stays anyway") && w.dm(3, ".S emil").starts_with("Msgs sent here"));
+    assert!(w.dm(1, ".S bob").contains("stays anyway") && w.dm(3, ".S emil").starts_with("Available cmds"));
     w.dm(4, "I was here");
     w.dm(1, "M dora Are you still there?");
     // Nobody approved fritz within a week
@@ -1884,7 +1900,7 @@ fn a_long_list_of_accounts_comes_in_parts() {
     let mut w = World::room(w.disk);
     w.login(1);
     w.login(2);
-    assert!(w.dm(2, "U").starts_with("Msgs sent here"));
+    assert!(w.dm(2, "U").starts_with("Available cmds"));
     let (mut next, mut all) = ("U".to_string(), String::new());
     for _ in 0..5 {
         let part = w.dm(1, &next);
