@@ -114,6 +114,7 @@ pub struct Question<'a> {
 
 /// A message that an app wants to have written.
 struct Draft<'a> {
+    radio: u8,
     from: u8,
     room: u8,
     to: u8,
@@ -193,7 +194,8 @@ impl Node {
             let told = self.later_told.get_mut(u as usize).is_none_or(|t| core::mem::replace(t, true));
             return !told && out.put(&[LATER]) && out.put(&secs.to_le_bytes());
         }
-        if let Some(x) = self.users.get_mut(u as usize) {
+        let account = self.main(u);
+        if let Some(x) = self.users.get_mut(account as usize) {
             x.used = self.quarter;
         }
         let mut q = Reader(question);
@@ -221,11 +223,11 @@ impl Node {
         let first = q.u8()?;
         let me = self.users.get(u as usize)?;
         // Changes when anybody's name does, so that an app only then asks who is who
-        let members = self.users.iter().take(self.user_count as usize).filter(|x| x.level >= MEMBER && !x.is(crate::GONE));
+        let members = self.users.iter().take(self.user_count as usize).filter(|x| x.level >= MEMBER && !x.is(crate::GONE) && x.of == 0);
         let names = members.fold(0u16, |all, x| {
             all.rotate_left(1) ^ crc(&x.name) ^ crc(x.key.get(..4).unwrap_or(&[]))
         });
-        out.put(&[HELLO, VERSION, me.level | (self.trusted(u) as u8) << 4, u]);
+        out.put(&[HELLO, VERSION, me.level | (self.trusted(u) as u8) << 4, self.main(u)]);
         out.put(&now.unix.to_le_bytes());
         out.put(&names.to_le_bytes());
         let next = out.n;
@@ -271,12 +273,13 @@ impl Node {
         out.put(&[0]);
         let to = if to == 0 { u32::MAX } else { to };
         let mark = self.marks.get(u as usize).and_then(|m| m.get(room as usize)).copied().unwrap_or(0);
+        let me = self.main(u);
         let (mut id_before, mut date_before) = (0u32, 0u32);
         let mut n = 0;
         let mut all = self.all().filter(|m| m.room == room);
         while let Some(m) = if how & NEWEST != 0 { all.next_back() } else { all.next() } {
             let id = m.id;
-            if id > to || had.has(id) || (room == MAIL && m.to != u && m.from != u) {
+            if id > to || had.has(id) || (room == MAIL && m.to != me && m.from != me) {
                 continue;
             }
             let Some(kept) = Kept::read(m, disk) else { continue };
@@ -294,7 +297,7 @@ impl Node {
             }
             one.signed(kept.date().wrapping_sub(date_before) as i32);
             // This radio said that it has these. If the app does too, that's enough
-            let heard = how & (TEXTS | PICK) == 0 && id <= mark && m.from != u && m.from != HEARD;
+            let heard = how & (TEXTS | PICK) == 0 && id <= mark && m.from != me && m.from != HEARD;
             let print = how & PRINTS != 0 || heard;
             let text = kept.text();
             let space = most.saturating_sub(out.n + one.n + 1);
@@ -323,7 +326,8 @@ impl Node {
     /// The message with this number, if it is any of their business.
     fn visible(&self, u: u8, id: u32) -> Option<&Message> {
         let m = self.numbered(id)?;
-        (self.may_see(u, m.room) && (m.room != MAIL || m.to == u || m.from == u)).then_some(m)
+        let me = self.main(u);
+        (self.may_see(u, m.room) && (m.room != MAIL || m.to == me || m.from == me)).then_some(m)
     }
 
     fn rest(&self, u: u8, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
@@ -341,7 +345,7 @@ impl Node {
         // look like a message from somebody else
         let text = clean(text);
         let text = Some(text.get()).filter(|t| !t.trim_ascii().is_empty())?;
-        let draft = Draft { from: u, room, to, own, sent, text };
+        let draft = Draft { radio: u, from: self.main(u), room, to, own, sent, text };
         let (result, id) = match self.repeated(&draft, now, disk) {
             Some(id) => (KEPT, id),
             // Nor can something recorded be written again once it was deleted
@@ -357,7 +361,7 @@ impl Node {
 
     /// The number it got the first time, if the answer to that was lost.
     fn repeated(&self, d: &Draft, now: Now, disk: &mut impl Disk) -> Option<u32> {
-        if let Some((_, _, id)) = self.written.iter().find(|w| w.2 > 0 && (w.0, w.1) == (d.from, d.own)) {
+        if let Some((_, _, id)) = self.written.iter().find(|w| w.2 > 0 && (w.0, w.1) == (d.radio, d.own)) {
             return Some(*id);
         }
         // After a restart the board doesn't remember that number any more. Then it is the
@@ -379,7 +383,7 @@ impl Node {
     }
 
     fn write(&mut self, d: &Draft, now: Now, disk: &mut impl Disk) -> (u8, u32) {
-        let Draft { from: u, room, to, own, sent, text } = *d;
+        let Draft { radio: u, room, to, own, sent, text, .. } = *d;
         if self.room_name(room).is_empty() || !self.may_see(u, room) {
             return (NOWHERE, 0);
         }
@@ -387,7 +391,7 @@ impl Node {
             return (FORBIDDEN, 0);
         }
         let reader = self.users.get(..self.user_count as usize).and_then(|all| all.get(to as usize));
-        if room == MAIL && !reader.is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE)) {
+        if room == MAIL && !reader.is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE) && x.of == 0) {
             return (NOWHERE, 0);
         }
         if core::str::from_utf8(text).is_err() {
@@ -420,12 +424,21 @@ impl Node {
         if self.room_name(room).is_empty() || !self.may_see(u, room) {
             return None;
         }
-        let mark = self.marks.get_mut(u as usize)?.get_mut(room as usize)?;
-        let new = to > *mark;
-        *mark = to.max(*mark);
-        let now = *mark;
-        if new {
-            self.save_mark(u, room, disk);
+        let account = self.main(u);
+        let mut now = 0;
+        for i in 0..self.user_count {
+            if self.main(i) != account {
+                continue;
+            }
+            let mark = self.marks.get_mut(i as usize)?.get_mut(room as usize)?;
+            let new = to > *mark;
+            *mark = to.max(*mark);
+            if i == u {
+                now = *mark;
+            }
+            if new {
+                self.save_mark(i, room, disk);
+            }
         }
         out.put(&[READ, room]);
         out.var(now);
@@ -444,8 +457,10 @@ impl Node {
     /// The first private message from `u` that this person's radio hasn't confirmed yet,
     /// or 0. It says nothing about messages from anybody else.
     fn on_its_way(&self, u: u8, other: u8) -> u32 {
-        let mark = self.marks.get(other as usize).and_then(|m| m.get(MAIL as usize)).copied().unwrap_or(0);
-        let waiting = self.all().filter(|m| m.id > mark && (m.room, m.from, m.to) == (MAIL, u, other) && u != other);
+        // One of their radios is enough
+        let marks = self.radios(other).filter_map(|i| self.marks.get(i as usize)?.get(MAIL as usize));
+        let (me, mark) = (self.main(u), marks.max().copied().unwrap_or(0));
+        let waiting = self.all().filter(|m| m.id > mark && (m.room, m.from, m.to) == (MAIL, me, other) && me != other);
         waiting.map(|m| m.id).next().unwrap_or(0)
     }
 
@@ -454,7 +469,7 @@ impl Node {
         let count = q.u8()? as usize;
         for i in q.0.get(..count)? {
             let all = self.users.get(..self.user_count as usize);
-            let Some(x) = all.and_then(|all| all.get(*i as usize)).filter(|_| self.may_know(u, *i)) else { continue };
+            let Some(x) = all.and_then(|all| all.get(*i as usize)).filter(|x| x.of == 0 && self.may_know(u, *i)) else { continue };
             let name = self.name(*i);
             let mut one = Buf::<32>::new();
             one.put(&[*i]);

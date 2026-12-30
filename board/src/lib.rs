@@ -29,7 +29,7 @@ mod size {
     pub const MESSAGES: usize = 4096;
     pub const MAILS: usize = 2500;
     pub const MAILBOX: usize = 800;
-    pub const BYTES: usize = 88 * 1024;
+    pub const BYTES: usize = 89 * 1024;
 }
 #[cfg(feature = "large")]
 mod size {
@@ -59,7 +59,7 @@ const GREETING: usize = 100;
 const JOIN: &[u8] = b"New here? Write REGISTER and a name";
 const WRITE: &[u8] = b"Just write, everyone here can read it.";
 /// What "H cmd" says, and from which level on. The last one that fits counts.
-const EXPLAINED: [(&[u8], u8, &[u8]); 18] = [
+const EXPLAINED: [(&[u8], u8, &[u8]); 21] = [
     (b"M", MEMBER, b"M Anna hello: private, only Anna can read it. M: read yours. Everything else you write is public"),
     (b"R", MEMBER, b"R: the last messages again. R 40: those up to number 40, to read further back"),
     (b"D", MEMBER, b"D: shows your last message. D 12: deletes number 12, if it's yours"),
@@ -71,6 +71,9 @@ const EXPLAINED: [(&[u8], u8, &[u8]); 18] = [
     (b"PING", MEMBER, b"PING: checks that the board hears you"),
     (b"MESH", MEMBER, b"MESH: what this radio hears, repeaters and hops"),
     (b"H", MEMBER, b"H: lists the cmds. H M: explains M"),
+    (b"LINK", MEMBER, b"LINK: a code to use your account on another radio too, and a list of your radios"),
+    (b"LINK", SYSOP, b"LINK: a code to use your account on another radio too, and a list of your radios. LINK Anna: a code for Anna's account, after a radio was lost"),
+    (b"UNLINK", MEMBER, b"UNLINK: this radio leaves your account. UNLINK 2: radio 2 on the list that LINK shows leaves it"),
     (b"ADD", ADMIN, b"ADD Anna: lets Anna in, as a guest"),
     (b"ADD", SYSOP, b"ADD Anna: lets Anna in, as a guest. ADD Anna user: as a user, also later. The same with guest, permguest (the account stays) and admin"),
     (b"BAN", ADMIN, b"BAN Anna: the board stops answering Anna. UNBAN Anna: undoes it"),
@@ -119,11 +122,22 @@ const LOG_HOUR: u8 = 100;
 const LOG_NAME: &[u8] = b"#Public";
 const LOG_ON: u8 = 2;
 const LOG_OFF: u8 = 3;
+/// Radios with the same account, for users and for guests. How long a code for one more
+/// is good, in minutes, how many can be out at the same time, and how many wrong ones
+/// somebody may try.
+const RADIOS: usize = 8;
+const GUEST_RADIOS: usize = 2;
+const CODE_TIME: u32 = 10;
+const CODES: usize = 4;
+const CODE_TRIES: u8 = 3;
 /// New radio keys cost nothing, so strangers can't take every place.
 const MOST_WAITING: usize = 20;
 
 /// Left out of the program where updates don't come over the air anyway.
 const UPDATES: bool = cfg!(any(test, feature = "updates"));
+
+/// Where nobody logs in, an account is one radio.
+const LINKS: bool = cfg!(not(feature = "contact"));
 
 /// Starts every log record. Never occurs in text, so no message can pass for one.
 const MARK: u8 = 0xFF;
@@ -342,6 +356,8 @@ fn wipe(disk: &mut impl Disk, at: u32) -> bool {
 
 // State
 
+/// An account and its radio. For each further radio there is one more, which only stands
+/// for that radio: see `of`.
 #[derive(Clone, Copy)]
 struct User {
     key: [u8; 32],
@@ -354,6 +370,9 @@ struct User {
     /// tell the two apart, so neither gets in.
     clash: bool,
     flags: u8,
+    /// Plus one: whose radio this is. 0 if it is an account itself. Level and flags are
+    /// always the same as there.
+    of: u8,
     /// The quarter in which they last did something, and what the log says.
     used: u16,
     noted: u16,
@@ -371,6 +390,10 @@ impl User {
     /// A user, or more than that.
     fn trusted(&self) -> bool {
         self.is(USER) || self.level >= ADMIN
+    }
+    /// What the log says. Being the sysop takes the password.
+    fn kept(&self) -> u8 {
+        if self.level == SYSOP { self.was } else { self.level }
     }
     /// Never deleted for not being used.
     fn stays(&self) -> bool {
@@ -457,6 +480,10 @@ pub struct Node {
     last_id: u32,
     /// How large the log may be after tidying up, or 0 if that doesn't matter.
     space: u32,
+    /// Codes for another radio: the account plus one, the code, the minute it ends, and
+    /// how many wrong ones came. And where new ones come from.
+    codes: [(u8, u32, u32, u8); CODES],
+    noise: [u8; 32],
     log_end: u32,
     seed: u32,
 
@@ -556,7 +583,7 @@ pub struct Node {
 impl Node {
     /// All zeros, so it takes no space in the program file. `boot` does the rest.
     pub const fn new() -> Node {
-        const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, used: 0, noted: 0, sent: 0, wrote: 0 };
+        const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, of: 0, used: 0, noted: 0, sent: 0, wrote: 0 };
         const MESSAGE: Message = Message { id: 0, at: 0, room: 0, from: 0, to: 0, len: 0 };
         const OUT: Out = Out {
             to: [0; 32], text: Buf::new(), user: 0, room: 0, read: 0, more: false, report: false, from: 0, at: 0,
@@ -569,6 +596,8 @@ impl Node {
             messages: [MESSAGE; MESSAGES],
             message_count: 0,
             space: 0,
+            codes: [(0, 0, 0, 0); CODES],
+            noise: [0; 32],
             last_id: 0,
             log_end: 0,
             seed: 0,
@@ -686,13 +715,8 @@ impl Node {
         let (x, y) = (byte(b, 0), byte(b, 1));
         match kind {
             b'U' => {
-                // A place only gets somebody new when nothing refers to it. But after a
-                // restart, a few posts may be back that had to make room before
                 if self.users.get(x as usize).is_some_and(|u| u.key != key_at(b, 2)) {
-                    let all = self.messages.iter_mut().take(self.message_count as usize);
-                    for m in all.filter(|m| m.from == x || (m.room == MAIL && m.to == x)) {
-                        m.from = NOBODY;
-                    }
+                    self.disown(x);
                 }
                 if let Some(u) = self.users.get_mut(x as usize) {
                     u.level = y.min(ADMIN);
@@ -701,12 +725,48 @@ impl Node {
                     u.key = key_at(b, 2);
                     u.name = [0; 12];
                     copy(&mut u.name, b.get(34..).unwrap_or(&[]));
-                    (u.flags, u.used, u.noted, u.sent, u.wrote) = (0, self.quarter, self.quarter, sent, wrote);
+                    (u.flags, u.used, u.noted, u.sent, u.wrote, u.of) = (0, self.quarter, self.quarter, sent, wrote, 0);
                     self.user_count = self.user_count.max(x.saturating_add(1));
                 }
                 // Somebody else may have had this place before
                 if let Some(m) = self.marks.get_mut(x as usize) {
                     *m = [0; ROOMS];
+                }
+                self.follow(x);
+            }
+            // One more radio for account `y`: its key, and up to where private messages and
+            // posts don't have to come to it
+            b'A' if LINKS && self.users.get(y as usize).is_some_and(|a| a.of == 0 && !a.is(GONE)) => {
+                let key = key_at(b, 2);
+                self.disown(x);
+                if let Some(u) = self.users.get_mut(x as usize).filter(|_| x != y && x < HEARD) {
+                    let (sent, wrote) = if u.key == key { (u.sent, u.wrote) } else { (0, 0) };
+                    (u.key, u.name, u.level, u.was, u.of) = (key, [0; 12], BANNED, BANNED, y + 1);
+                    (u.used, u.noted, u.sent, u.wrote) = (self.quarter, self.quarter, sent, wrote);
+                    self.user_count = self.user_count.max(x + 1);
+                    if let Some(m) = self.marks.get_mut(x as usize) {
+                        *m = [u32at(b, 38); ROOMS];
+                        if let Some(mail) = m.get_mut(MAIL as usize) {
+                            *mail = u32at(b, 34);
+                        }
+                    }
+                    self.follow(y);
+                }
+            }
+            // Radio `y` takes the place of the first one of its account, which leaves
+            b'C' if LINKS && self.users.get(y as usize).is_some_and(|u| u.of == x + 1) => {
+                if let Some((new, old)) = self.users.get(y as usize).copied().zip(self.users.get(x as usize).copied()) {
+                    let (level, was) = if new.level == SYSOP { (SYSOP, old.kept()) } else { (old.kept(), old.kept()) };
+                    if let Some(u) = self.users.get_mut(x as usize) {
+                        *u = User { name: old.name, level, was, of: 0, used: old.used, noted: old.noted, ..new };
+                    }
+                    if let Some(u) = self.users.get_mut(y as usize) {
+                        *u = User { name: [0; 12], level: BANNED, was: BANNED, flags: GONE, of: 0, ..old };
+                    }
+                    let marks = self.marks.get(y as usize).copied().unwrap_or([0; ROOMS]);
+                    if let Some(m) = self.marks.get_mut(x as usize) {
+                        *m = marks;
+                    }
                 }
             }
             b'L' => {
@@ -720,14 +780,16 @@ impl Node {
                         u.flags &= !(USER | STICKY);
                     }
                 }
+                self.follow(x);
             }
             b'F' => {
                 if let Some(u) = self.users.get_mut(x as usize) {
                     u.flags = y;
                     if u.is(GONE) {
-                        (u.level, u.was) = (BANNED, BANNED);
+                        (u.level, u.was, u.of) = (BANNED, BANNED, 0);
                     }
                 }
+                self.follow(x);
             }
             // Last used, how long the board has been running, whether a room is private
             b'D' => {
@@ -779,6 +841,40 @@ impl Node {
             }
             _ => {}
         }
+    }
+
+    /// A place only gets somebody new when nothing refers to it. But after a restart, a
+    /// few posts may be back that had to make room before.
+    fn disown(&mut self, u: u8) {
+        for m in self.messages.iter_mut().take(self.message_count as usize).filter(|m| m.from == u || (m.room == MAIL && m.to == u)) {
+            m.from = NOBODY;
+        }
+    }
+
+    /// All radios of this account are what it is, also if it is gone or banned.
+    fn follow(&mut self, account: u8) {
+        let Some(&a) = self.users.get(account as usize).filter(|_| LINKS) else { return };
+        for u in self.users.iter_mut().take(self.user_count as usize).filter(|u| u.of == account.saturating_add(1)) {
+            u.flags = a.flags;
+            if a.is(GONE) {
+                (u.level, u.was, u.of) = (BANNED, BANNED, 0);
+            } else if u.level == SYSOP && a.kept() != BANNED {
+                u.was = a.kept();
+            } else {
+                u.level = a.kept();
+            }
+        }
+    }
+
+    /// Whose radio this is.
+    fn main(&self, u: u8) -> u8 {
+        self.users.get(u as usize).filter(|_| LINKS).map_or(u, |x| x.of.checked_sub(1).unwrap_or(u))
+    }
+
+    /// All radios of an account, itself first.
+    fn radios(&self, account: u8) -> impl Iterator<Item = u8> + '_ {
+        let all = self.users.iter().take(self.user_count as usize).zip(0u8..);
+        core::iter::once(account).chain(all.filter(move |(u, _)| u.of == account.saturating_add(1)).map(|(_, i)| i))
     }
 
     /// All messages, the oldest first.
@@ -890,11 +986,15 @@ impl Node {
             // Saving an account starts it from zero, so this comes first
             let Some(u) = self.users.get(i as usize).copied() else { break };
             let marks = self.marks.get(i as usize).copied().unwrap_or([0; ROOMS]);
-            ok &= self.save(new, b'U', &[&[i, u.level], &u.key, &u.name]);
-            if u.flags != 0 {
+            if LINKS && u.of > 0 {
+                ok &= self.save(new, b'A', &[&[i, u.of - 1], &u.key, &[0; 8]]);
+            } else {
+                ok &= self.save(new, b'U', &[&[i, u.level], &u.key, &u.name]);
+            }
+            if u.flags != 0 && u.of == 0 {
                 ok &= self.save(new, b'F', &[&[i, u.flags]]);
             }
-            if u.used != self.quarter {
+            if u.used != self.quarter && u.of == 0 {
                 ok &= self.save(new, b'D', &[&[i], &u.used.to_le_bytes()]);
             }
             if u.sent > 0 || u.wrote > 0 {
@@ -979,6 +1079,7 @@ impl Node {
     /// Why there is no space for a private message, if so. Nothing is dropped to make
     /// some, so whoever writes has to know.
     fn mail_full(&self, from: u8, to: u8) -> Option<&'static [u8]> {
+        let from = self.main(from);
         let mail = || self.all().filter(|m| m.room == MAIL);
         let bytes: u32 = mail().map(|m| m.len as u32 + 5).sum();
         // Nobody can fill the whole board alone
@@ -1130,7 +1231,7 @@ impl Node {
     /// Four times a day: accounts that nobody uses are warned, and then go.
     /// Without guests there is nothing to do, and nothing is written.
     fn tend(&mut self, now: Now, disk: &mut impl Disk) {
-        let guest = |u: &User| u.level > BANNED && !u.stays();
+        let guest = |u: &User| u.level > BANNED && !u.stays() && u.of == 0;
         if !self.hall() || !self.users.iter().take(self.user_count as usize).any(guest) {
             return;
         }
@@ -1180,7 +1281,7 @@ impl Node {
     /// them also if they are away right now.
     fn request(&mut self, u: u8, now: Now, disk: &mut impl Disk) {
         for i in 0..self.user_count {
-            if self.users.get(i as usize).is_some_and(|x| x.level >= ADMIN && !x.clash && !x.is(GONE)) {
+            if self.users.get(i as usize).is_some_and(|x| x.level >= ADMIN && !x.clash && !x.is(GONE) && x.of == 0) {
                 self.keep(u, MAIL, i, REQUEST, now, disk);
             }
         }
@@ -1355,6 +1456,10 @@ impl Node {
             Some(x) if hall && x.level >= MEMBER && !x.clash => x.used = quarter,
             _ => return,
         }
+        let account = self.main(u);
+        if let Some(x) = self.users.get_mut(account as usize) {
+            x.used = quarter;
+        }
         if let (Some(h), Some(n)) = (self.here.get_mut(u as usize), self.helping.get_mut(u as usize)) {
             (*h, *n) = (self.minute + HERE + 1, HELPING);
         }
@@ -1393,7 +1498,8 @@ impl Node {
     fn next_in(&self, u: u8, wanted: impl Fn(u8) -> bool) -> Option<Message> {
         let marks = self.marks.get(u as usize)?;
         let mark = |r: u8| marks.get(r as usize).copied().unwrap_or(0);
-        let theirs = |m: &Message| m.from != u && m.from != HEARD && (m.room != MAIL || m.to == u);
+        let me = self.main(u);
+        let theirs = |m: &Message| m.from != me && m.from != HEARD && (m.room != MAIL || m.to == me);
         self.all().find(|m| theirs(m) && m.id > mark(m.room) && wanted(m.room) && self.may_see(u, m.room)).copied()
     }
 
@@ -1588,7 +1694,7 @@ impl Node {
         match self.who(key) {
             Some(u) => {
                 if role != Role::Guest && self.hall() && self.users.get(u as usize).is_some_and(|x| x.key == *key) {
-                    self.adopt(u, disk);
+                    self.adopt(self.main(u), disk);
                 }
                 // Nobody should tell guests what was meant for a private room
                 self.enter(u, self.home(u));
@@ -1629,7 +1735,8 @@ impl Node {
     }
 
     /// From now on this is the account of a user.
-    fn adopt(&mut self, u: u8, disk: &mut impl Disk) -> bool {
+    fn adopt(&mut self, account: u8, disk: &mut impl Disk) -> bool {
+        let u = account;
         let Some(x) = self.users.get(u as usize).copied() else { return false };
         let owner = x.level == SYSOP;
         let level = if owner { x.was } else { x.level };
@@ -1650,12 +1757,17 @@ impl Node {
                 if !self.is_closed(r) {
                     continue;
                 }
-                if let Some(m) = self.marks.get_mut(u as usize).and_then(|m| m.get_mut(r as usize)) {
-                    *m = recent.max(*m);
+                for u in 0..self.user_count {
+                    if self.main(u) != account {
+                        continue;
+                    }
+                    if let Some(m) = self.marks.get_mut(u as usize).and_then(|m| m.get_mut(r as usize)) {
+                        *m = recent.max(*m);
+                    }
+                    self.save_mark(u, r, disk);
                 }
-                self.save_mark(u, r, disk);
             }
-            self.enter(u, self.home(u));
+            self.go_home(account);
             self.fresh = true;
         }
         ok
@@ -1750,6 +1862,15 @@ impl Node {
     fn home(&self, u: u8) -> u8 {
         let private = |r: &u8| self.is_closed(*r) && !self.room_name(*r).is_empty();
         (0..ROOMS as u8).find(private).filter(|_| self.trusted(u)).unwrap_or(LOBBY)
+    }
+
+    /// All radios of an account start again where it starts now.
+    fn go_home(&mut self, account: u8) {
+        for u in 0..self.user_count {
+            if self.main(u) == account {
+                self.enter(u, self.home(u));
+            }
+        }
     }
 
     /// Whether they get to know about this room at all.
@@ -1891,6 +2012,8 @@ impl Node {
             (room, read) = self.member(u, text, now, disk, &mut r);
         } else if verb.eq_ignore_ascii_case(b"REGISTER") {
             self.register(key, arg, now, disk, &mut r);
+        } else if self.hall() && verb.eq_ignore_ascii_case(b"LINK") {
+            self.link(key, arg, disk, &mut r);
         } else {
             self.welcome(key);
         }
@@ -1904,7 +2027,9 @@ impl Node {
         if let Some(u) = who {
             self.arrive(u);
         }
-        self.reply(key, r.get(), About { user: who.unwrap_or(NOBODY), room, read, report, ..ANSWER });
+        // It may have an account only now, or another place
+        let user = self.who(key).or(who).unwrap_or(NOBODY);
+        self.reply(key, r.get(), About { user, room, read, report, ..ANSWER });
     }
 
     /// Queue a reply, split into messages. Nothing is ever cut off.
@@ -1994,11 +2119,7 @@ impl Node {
             r.put(b" min.");
             return;
         }
-        // Once the board is full, someone banned before ever being let in leaves
-        // their place to others. Until then the ban is worth more.
-        let full = self.user_count as usize >= USERS;
-        let used = old.or((0..self.user_count).find(|i| self.unused(*i, full)));
-        let place = used.unwrap_or(self.user_count);
+        let place = old.unwrap_or_else(|| self.free_place());
         if place as usize >= USERS || !self.save(disk, b'U', &[&[place, WAITING], key, name]) {
             r.put(b"Sorry, no space for new members.");
             return;
@@ -2029,27 +2150,37 @@ impl Node {
         }
     }
 
+    /// Where a new account or radio can go. `USERS` or more if there is no space.
+    fn free_place(&self) -> u8 {
+        // Once the board is full, someone banned before ever being let in leaves
+        // their place to others. Until then the ban is worth more.
+        let full = self.user_count as usize >= USERS;
+        (0..self.user_count).find(|i| self.unused(*i, full)).unwrap_or(self.user_count)
+    }
+
     /// A place that nothing refers to: of a deleted account or, with `banned`, of
     /// somebody who was thrown out before they ever read or wrote anything.
     fn unused(&self, u: u8, banned: bool) -> bool {
         let never_in = banned && self.marks.get(u as usize).is_some_and(|m| m.iter().all(|n| *n == 0));
-        self.users.get(u as usize).is_some_and(|x| x.is(GONE) || (never_in && x.level == BANNED))
+        self.users.get(u as usize).is_some_and(|x| x.is(GONE) || (never_in && x.level == BANNED && x.of == 0))
             && !self.messages.iter().any(|m| m.id > 0 && (m.from == u || m.to == u))
     }
 
     fn unread(&self, u: u8, room: u8) -> impl Iterator<Item = &Message> {
         let mark = self.marks.get(u as usize).and_then(|m| m.get(room as usize)).copied().unwrap_or(0);
-        self.in_room(u, room).filter(move |m| m.id > mark && m.from != u && m.from != HEARD)
+        let me = self.main(u);
+        self.in_room(u, room).filter(move |m| m.id > mark && m.from != me && m.from != HEARD)
     }
 
     /// Messages this user may see in this room, oldest first.
     fn in_room(&self, u: u8, room: u8) -> impl Iterator<Item = &Message> {
-        let mine = move |m: &Message| room != MAIL || m.to == u || m.from == u;
+        let me = self.main(u);
+        let mine = move |m: &Message| room != MAIL || m.to == me || m.from == me;
         self.all().filter(move |m| m.room == room && mine(m) && self.may_see(u, room))
     }
 
     fn name(&self, u: u8) -> &[u8] {
-        until_zero(self.users.get(u as usize).map_or(&[], |u| &u.name))
+        until_zero(self.users.get(self.main(u) as usize).map_or(&[], |u| &u.name))
     }
 
     fn room_name(&self, i: u8) -> &[u8] {
@@ -2084,6 +2215,7 @@ impl Node {
     /// Returns the room and the message to mark as read once this reply arrives.
     fn member(&mut self, u: u8, text: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> (u8, u32) {
         let Some(&User { level, room, .. }) = self.users.get(u as usize) else { return (0, 0) };
+        let me = self.main(u);
         let (verb, arg) = word(text.strip_prefix(b"!").unwrap_or(text));
         let is = |w: &[u8]| verb.eq_ignore_ascii_case(w);
         let alone = arg.is_empty();
@@ -2157,7 +2289,7 @@ impl Node {
             }
         } else if is(b"D") && alone {
             // Only says which: deleting takes the number
-            let last = self.messages.iter().filter(|m| m.id > 0 && m.from == u).max_by_key(|m| m.id).copied();
+            let last = self.messages.iter().filter(|m| m.id > 0 && m.from == me).max_by_key(|m| m.id).copied();
             match last {
                 Some(m) => {
                     r.put(b"Your last one. To delete it: D ");
@@ -2171,7 +2303,7 @@ impl Node {
             }
         } else if let Some(id) = id.filter(|_| is(b"D")) {
             let m = self.numbered(id).copied();
-            match m.filter(|m| m.from == u || (m.room == MAIL && m.to == u) || (m.room != MAIL && level >= ADMIN)) {
+            match m.filter(|m| m.from == me || (m.room == MAIL && m.to == me) || (m.room != MAIL && level >= ADMIN)) {
                 Some(m) if self.erase(&m, disk) => r.put(b"Deleted."),
                 _ => r.put(b"You can't delete that."),
             };
@@ -2193,6 +2325,12 @@ impl Node {
             self.ban(arg, is(b"BAN"), level, disk, r);
         } else if self.hall() && level >= ADMIN && is(b"USERS") && (alone || id.is_some()) {
             self.list(id.unwrap_or(1), level, r);
+        } else if self.hall() && is(b"LINK") && (alone || (level >= SYSOP && one && self.find(arg).is_some())) {
+            self.give_code(self.find(arg).unwrap_or(me), u, r);
+        } else if self.hall() && is(b"LINK") && number(word(arg).1).is_some_and(|n| n >= 100_000) {
+            r.put(b"This radio has an account already. The code is for the other one.");
+        } else if self.hall() && is(b"UNLINK") && (alone || id.is_some_and(|n| n as usize <= RADIOS)) {
+            self.unlink(u, id, disk, r);
         } else if self.hall() && level >= SYSOP && is(b"NEWROOM") {
             self.new_room(arg, disk, r);
         } else if one && ((level >= ADMIN && (is(b"V") || is(b"BAN"))) || (level >= SYSOP && is(b".A"))) {
@@ -2295,7 +2433,7 @@ impl Node {
         if !self.save(disk, b'L', &[&[p, to]]) {
             return false;
         }
-        self.enter(p, self.home(p));
+        self.go_home(p);
         true
     }
 
@@ -2388,6 +2526,158 @@ impl Node {
         });
     }
 
+    // One account, several radios
+
+    /// Whatever is random: the more, the harder it is to guess a code.
+    pub fn mix(&mut self, noise: &[u8]) {
+        let mut all = Buf::<96>::new();
+        all.put(&self.noise);
+        all.put(noise.get(..noise.len().min(64)).unwrap_or(&[]));
+        self.noise = sync::sha256(all.get());
+    }
+
+    /// A code with which one more radio gets this account, and which ones it has.
+    fn give_code(&mut self, account: u8, by: u8, r: &mut Buf<REPLY>) {
+        let most = if self.trusted(account) { RADIOS } else { GUEST_RADIOS };
+        let count = self.radios(account).count();
+        if self.users.get(account as usize).is_none_or(|x| x.level < MEMBER) {
+            r.put(b"This account isn't in use.");
+            return;
+        }
+        if count < most {
+            // Nobody can tell the next one from this one, or the other way round
+            let mut all = Buf::<40>::new();
+            all.put(&self.noise);
+            all.put(&self.seed.to_le_bytes());
+            let code = u32at(&sync::sha256(all.get()), 0) % 900_000 + 100_000;
+            self.mix(b"next");
+            let (minute, id) = (self.minute, account + 1);
+            let same = self.codes.iter().position(|c| c.0 == id);
+            let oldest = (0..CODES).min_by_key(|i| self.codes.get(*i).map_or(0, |c| c.2)).unwrap_or(0);
+            if let Some(c) = self.codes.get_mut(same.unwrap_or(oldest)) {
+                *c = (id, code, minute + CODE_TIME, 0);
+            }
+            r.put(b"On the other radio, log in here and write within 10 minutes: LINK ");
+            r.put(self.name(account));
+            r.put(b" ");
+            r.num(code);
+        } else {
+            r.put(b"No more radios: ");
+            r.num(most as u32);
+            r.put(b" at most.");
+        }
+        if count > 1 || self.main(by) != account {
+            r.put(b"\nRadios now:");
+            for (n, u) in (1..).zip(self.radios(account)) {
+                r.put(if n > 1 { b", " } else { b" " });
+                r.num(n);
+                r.put(b" ");
+                for b in self.users.get(u as usize).and_then(|x| x.key.get(..4)).unwrap_or(&[]) {
+                    r.hex(*b);
+                }
+                if u == by {
+                    r.put(b" (this one)");
+                }
+            }
+            if count > 1 && self.main(by) == account {
+                r.put(b"\nIf you lost radio ");
+                let example = if by == account { 2 } else { 1 };
+                r.num(example);
+                r.put(b": UNLINK ");
+                r.num(example);
+            }
+        }
+    }
+
+    /// "anna 482177" from a radio without an account.
+    fn link(&mut self, key: &[u8; 32], arg: &[u8], disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+        let (name, code) = word(arg);
+        let account = self.find(name).filter(|a| self.users.get(*a as usize).is_some_and(|x| x.level >= MEMBER));
+        let minute = self.minute;
+        let slot = account.and_then(|a| self.codes.iter_mut().find(|c| c.0 == a + 1 && c.2 > minute));
+        let right = slot.is_some_and(|c| {
+            let right = number(code) == Some(c.1);
+            c.3 += 1;
+            // It works once, and nobody can try all of them
+            if right || c.3 >= CODE_TRIES {
+                *c = (0, 0, 0, 0);
+            }
+            right
+        });
+        let Some(account) = account.filter(|_| right) else {
+            r.put(b"That code is wrong or too old. For a new one, write LINK on the radio that has the account.");
+            return;
+        };
+        let most = if self.trusted(account) { RADIOS } else { GUEST_RADIOS };
+        // What none of the others got yet comes here too, and a few recent posts
+        let mark = |u: u8| self.marks.get(u as usize).and_then(|m| m.get(MAIL as usize)).copied().unwrap_or(0);
+        let mail = self.radios(account).map(mark).max().unwrap_or(0);
+        let posts = self.last_id.saturating_sub(RECENT);
+        let old = (0..self.user_count).find(|i| self.unused(*i, false) && self.users.get(*i as usize).is_some_and(|u| u.key == *key));
+        let place = old.unwrap_or_else(|| self.free_place());
+        let there = self.radios(account).count();
+        let record: [&[u8]; 4] = [&[place, account], key, &mail.to_le_bytes(), &posts.to_le_bytes()];
+        if there >= most || place as usize >= USERS || !self.save(disk, b'A', &record) {
+            r.put(b"Sorry, no space for another radio.");
+            return;
+        }
+        let owner = self.held_owner;
+        if let Some(u) = self.users.get_mut(place as usize) {
+            u.clash = false;
+            u.own(owner);
+        }
+        self.enter(place, self.home(place));
+        r.put(b"Welcome! This radio belongs to ");
+        r.put(self.name(account));
+        r.put(b" now. ");
+        r.put(WRITE);
+        // Whoever lost a radio, or told somebody the code, has to hear about it. There has
+        // to be space left for the answer
+        for u in 0..self.user_count {
+            if u != place && self.main(u) == account && self.waiting as usize + 8 <= QUEUE {
+                let to = self.users.get(u as usize).map_or([0; 32], |x| x.key);
+                self.reply(&to, b"One more radio has your account now. If that isn't yours, write LINK: it says how to remove it.", About { user: u, ..ANSWER });
+            }
+        }
+    }
+
+    /// This radio leaves its account, or the one with this number on the list.
+    fn unlink(&mut self, by: u8, number: Option<u32>, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+        let account = self.main(by);
+        let which = match number {
+            Some(n) => (n as usize).checked_sub(1).and_then(|n| self.radios(account).nth(n)),
+            None => Some(by),
+        };
+        let other = self.radios(account).nth(1);
+        let (Some(which), Some(other)) = (which, other) else {
+            r.put(if other.is_some() { b"There is no radio with that number. LINK lists them." } else { b"Your account has only this radio." });
+            return;
+        };
+        // The first one is the account itself. Then the next one gets its place
+        let done = if which == account { self.save(disk, b'C', &[&[account, other]]) } else { self.save(disk, b'F', &[&[which, GONE]]) };
+        if !done {
+            r.put(b"That could not be kept. Please try again later.");
+            return;
+        }
+        if which == account {
+            for list in [&mut self.here, &mut self.retry] {
+                let of = list.get(other as usize).copied().unwrap_or(0);
+                if let Some(x) = list.get_mut(account as usize) {
+                    *x = of;
+                }
+            }
+            if let Some(f) = self.failed.get_mut(account as usize) {
+                *f = 0;
+            }
+        }
+        // What is on its way to one of them says nothing about the other
+        for q in self.queue.iter_mut().filter(|q| q.user == which || q.user == other) {
+            (q.user, q.read) = (NOBODY, 0);
+        }
+        self.fresh = true;
+        r.put(if which == by { b"Done. This radio has no account here any more." } else { b"Done. That radio doesn't have your account any more." });
+    }
+
     /// "garden", or "family private".
     fn new_room(&mut self, arg: &[u8], disk: &mut impl Disk, r: &mut Buf<REPLY>) {
         let last = arg.iter().rposition(|c| *c == b' ').and_then(|at| arg.split_at_checked(at));
@@ -2419,7 +2709,7 @@ impl Node {
     /// Who is waiting, and then everybody else, from this number on and as many as
     /// fit. Admins see those they can do something about.
     fn list(&self, first: u32, by: u8, r: &mut Buf<REPLY>) {
-        let all = || self.users.iter().enumerate().take(self.user_count as usize).filter(|(_, u)| !u.is(GONE));
+        let all = || self.users.iter().enumerate().take(self.user_count as usize).filter(|(_, u)| !u.is(GONE) && u.of == 0);
         let waiting = all().filter(|(_, u)| u.level == WAITING);
         let others = all().filter(|(_, u)| u.level != WAITING && (by >= SYSOP || u.level == BANNED));
         for (n, (i, u)) in (1..).zip(waiting.chain(others)).skip(first.saturating_sub(1) as usize) {
@@ -2468,7 +2758,7 @@ impl Node {
 
     /// New mail, or if there is none, the latest again.
     fn read_mail(&self, u: u8, now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> u32 {
-        let count = self.mails_to(u);
+        let count = self.mails_to(self.main(u));
         if count >= MAILBOX - 30 {
             r.put(b"Mailbox nearly full: ");
             r.num(count as u32);
@@ -2527,7 +2817,7 @@ impl Node {
 
     /// Returns the number of the new message.
     fn keep(&mut self, u: u8, room: u8, to: u8, text: &[u8], now: Now, disk: &mut impl Disk) -> Option<u32> {
-        let id = self.last_id + 1;
+        let (u, id) = (self.main(u), self.last_id + 1);
         let kept = !text.is_empty() && self.save(disk, b'P', &[&id.to_le_bytes(), &[room, u, to], &now.unix.to_le_bytes(), text]);
         self.fresh |= kept && self.hall();
         kept.then_some(id)

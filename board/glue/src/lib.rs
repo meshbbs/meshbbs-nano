@@ -151,7 +151,15 @@ pub extern "C" fn bbs_heard(len: u32, ms: u64, unix: u32) -> u32 {
     node().heard(u32::from_le_bytes(*date), text, Now { ms, unix }, disk()) as u32
 }
 
-/// How many accounts there are, for `bbs_account`.
+/// Random bytes in `bbs_input`, 64 at most, for the codes that link another radio to an
+/// account. Call this after every start.
+#[no_mangle]
+pub extern "C" fn bbs_mix(len: u32) {
+    node().mix(the!(IN).get(..len as usize).unwrap_or(&[]));
+}
+
+/// How many accounts there are, for `bbs_account`. Each further radio of somebody counts
+/// as one.
 #[no_mangle]
 pub extern "C" fn bbs_accounts() -> u32 {
     node().accounts() as u32

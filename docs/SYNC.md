@@ -204,11 +204,25 @@ recording, or its clock was set back).
 
 ### Several radios, one account
 
-- `LINK` on a radio with an account answers with a code of six digits, good for
-  ten minutes and one use. Three wrong tries end it.
-- `LINK anna 482177` on the other radio adds it to that account, eight at most.
-- `UNLINK` ends it for the radio that says so. The sysop can link and unlink too.
-- What was read counts for the account. What was delivered counts for each radio.
+An app sends these as normal messages, so they also work without one. They aren't in
+the list of commands, but `H LINK` explains them.
+
+- `LINK` on a radio with an account answers with a code of six digits, good for ten
+  minutes and one use. Three wrong tries end it. If there are several radios, the
+  answer also lists them, with the first 4 bytes of their keys.
+- `LINK anna 482177` on the other radio adds it to that account. Users can have eight
+  radios, and guests two. The others hear that there is one more.
+- `UNLINK` ends it for the radio that says so, and `UNLINK 2` for number 2 on the list.
+  If that was the first one, the next one takes its place: name, messages and rights
+  stay the same, and only the key that people see changes.
+- **The only radio is lost:** `LINK anna` by the sysop gives a code for that account.
+  Then `UNLINK 1` on the new radio ends it for the lost one.
+- Whatever somebody writes comes from the account, and doesn't go to their own other
+  radios by itself. An app gets it with Missing.
+- What was read counts for the account. What was delivered counts for each radio, and
+  for the sender one of them is enough.
+- Level and rights are the same on all of them, also if somebody is banned. Only the
+  sysop's rights need the password on each radio.
 
 ### What the board stores
 

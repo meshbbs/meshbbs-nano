@@ -340,6 +340,8 @@ impl World {
     fn room(disk: Mem) -> World {
         let mut w = World::on(disk);
         w.hall = true;
+        // As the radio does it: a board starts with nothing in its memory
+        *w.n = Node::new();
         w.boot();
         w
     }
@@ -2741,6 +2743,7 @@ fn old_posts_never_get_a_new_author() {
     w.dm(1, "C 1");
     w.dm(1, "Alice wrote this");
     let (last, name) = (w.n.last_id, [b'z'; 12]);
+    let before = w.disk.clone();
     let mut again = w.restart();
     assert_eq!(again.n.all().count(), 3);
     // The same person again changes nothing
@@ -2750,6 +2753,11 @@ fn old_posts_never_get_a_new_author() {
     for w in [&again.n, &World::on(again.disk.clone()).n] {
         assert_eq!(w.all().map(|m| m.id).collect::<Vec<_>>(), [last]);
     }
+    // Nor does somebody's second radio
+    let mut again = World::room(before);
+    assert_eq!(again.n.all().count(), 3);
+    assert!(again.n.save(&mut again.disk, b'A', &[&[carol, 0], &[9; 32], &[0; 8]]));
+    assert_eq!(again.n.all().map(|m| m.id).collect::<Vec<_>>(), [last]);
 }
 
 /// Tidying copies the list while it writes to it, so nothing may move meanwhile.
@@ -3076,4 +3084,357 @@ fn a_log_goes_after_a_week() {
     }
     let days: Vec<_> = (13..=18).chain([20]).map(|d| format!("Zoe: day {d}")).collect();
     assert_eq!(left, days);
+}
+
+// Several radios with one account
+
+/// The code in the answer to LINK.
+fn code(answer: &str) -> String {
+    let at = answer.find("LINK ").expect("a code") + 5;
+    answer[at..].split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+}
+
+/// Radio `new` gets the account of radio `old`.
+fn link(w: &mut World, old: u8, new: u8) {
+    // Whether there is enough airtime for all of this is another question
+    w.n.air = HALL_AIR_MAX;
+    let answer = w.dm(old, "LINK");
+    w.login(new);
+    w.n.air = HALL_AIR_MAX;
+    let done = w.dm(new, &format!("LINK {}", code(&answer)));
+    assert!(done.contains("belongs to"), "{answer} / {done}");
+    w.pass(60_000);
+}
+
+/// Key, name, level, flags, whose radio, and up to where they have everything.
+type Known = (u8, [u8; 12], u8, u8, u8, [u32; ROOMS]);
+
+/// Who everybody is, as the log knows it.
+fn everybody(n: &Node) -> Vec<Known> {
+    let all = n.users.iter().zip(n.marks.iter()).take(n.user_count as usize);
+    all.map(|(u, m)| (u.key[0], u.name, u.kept(), u.flags, u.of, if u.is(GONE) { [0; ROOMS] } else { *m })).collect()
+}
+
+/// What has to be true whatever happened, also after a restart and after tidying up.
+fn sound(w: &mut World) {
+    let n = &w.n;
+    for (i, u) in n.users.iter().enumerate().take(n.user_count as usize).filter(|(_, u)| u.of > 0) {
+        let a = &n.users[u.of as usize - 1];
+        assert!(a.of == 0 && !a.is(GONE) && !u.is(GONE) && u.name == [0; 12], "{i}");
+        assert_eq!((u.kept(), u.flags), (a.kept(), a.flags), "{i}");
+        assert!(!n.messages.iter().any(|m| m.id > 0 && m.from == i as u8), "{i}");
+    }
+    let live = everybody(n);
+    let mut again = Box::new(Node::new());
+    again.boot(&mut w.disk, 7);
+    let before = everybody(&again);
+    assert_eq!(before.len(), live.len());
+    for (log, live) in before.iter().zip(&live) {
+        assert_eq!((log.0, log.1, log.2, log.3, log.4), (live.0, live.1, live.2, live.3, live.4));
+        // While several messages arrive, only the last one is noted
+        assert!(log.5.iter().zip(live.5).all(|(log, live)| *log <= live), "{log:?} {live:?}");
+    }
+    let mut new = Mem::default();
+    assert!(again.compact(&mut w.disk, &mut new, u32::MAX));
+    let mut again = Box::new(Node::new());
+    again.boot(&mut new, 7);
+    assert_eq!(everybody(&again), before);
+}
+
+#[test]
+fn one_account_on_two_radios() {
+    let mut w = casa();
+    let bob = w.n.who(&[2; 6]).unwrap();
+    link(&mut w, 2, 8);
+    sound(&mut w);
+    // The answer comes also when there is little airtime left, unlike those to strangers
+    w.login(9);
+    let more = code(&w.dm(2, "LINK"));
+    w.pass(60_000);
+    w.n.air = HALL_AIR_MAX / 3;
+    assert!(w.dm(9, &format!("LINK {more}")).contains("belongs to Bob"));
+    w.n.air = HALL_AIR_MAX;
+    assert!(w.dm(9, "UNLINK").starts_with("Done."));
+    // Bob hears about it on the radio he had
+    assert!(w.sent.iter().any(|s| s.1 == 2 && s.3.starts_with("One more radio has your account")));
+    assert!(w.dm(8, "W").contains("Bob in Casa"));
+    w.sent.clear();
+    // Private messages come to both, once each
+    w.dm(1, "M bob for both");
+    w.pass(60_000);
+    for radio in [2, 8] {
+        assert_eq!(to(&w, radio).iter().filter(|t| t.contains("for both")).count(), 1, "{radio}");
+    }
+    // What he writes is his wherever he writes it, and doesn't come back to him
+    w.sent.clear();
+    w.dm(8, "from the second radio");
+    w.dm(8, "M alice private from there");
+    w.pass(60_000);
+    assert!(to(&w, 1).iter().any(|t| t.contains("from the second radio")) && to(&w, 1).iter().any(|t| t.contains("private from there")));
+    assert!(to(&w, 2).is_empty(), "{:?}", to(&w, 2));
+    assert!(w.n.all().rev().take(2).all(|m| m.from == bob));
+    // One radio is off. It gets everything later, and the other one right away
+    w.unreachable.insert(2);
+    w.sent.clear();
+    w.dm(1, "M bob while one is off");
+    w.pass(120_000);
+    assert!(to(&w, 8).iter().any(|t| t.contains("while one is off")));
+    // For the sender that is delivered
+    assert_eq!(asks(&mut w, 1, &[6, 1, bob], 156).0.get(6), Some(&0));
+    w.unreachable.clear();
+    w.sent.clear();
+    w.pass(2 * HOUR);
+    assert!(to(&w, 2).iter().any(|t| t.contains("while one is off")) && !to(&w, 8).iter().any(|t| t.contains("while one is off")));
+    sound(&mut w);
+    // An app on either radio sees the same, under the same number
+    let mut apps = [2, 8].map(App::new);
+    for app in &mut apps {
+        assert_eq!(asks(&mut w, app.who, &[1, 0], 156).take(4)[3], bob);
+        app.sync(&mut w, &mut || false, 3);
+        assert_eq!(app.has, app.truth(&mut w));
+    }
+    assert!(apps[0].has == apps[1].has && apps[0].has.len() >= 4);
+    // What was read on one is read on the other
+    let last = w.n.last_id;
+    w.n.marks[bob as usize][LOBBY as usize] = 0;
+    asks(&mut w, 8, &[&[5, LOBBY][..], &var(last)].concat(), 156);
+    assert_eq!(w.n.marks[bob as usize][LOBBY as usize], last);
+    // Nobody else sees that he has two
+    assert_eq!(w.dm(1, "USERS").matches("ob").count(), 1);
+    let two = w.n.who(&[8; 6]).unwrap();
+    assert_eq!(asks(&mut w, 1, &[6, 1, two], 156).0.len(), 1);
+}
+
+#[test]
+fn a_code_works_once_and_not_for_long() {
+    let mut w = casa();
+    let no = "That code is wrong or too old";
+    w.login(8);
+    assert!(w.dm(8, "LINK bob 123456").starts_with(no), "nobody asked for one");
+    let first = code(&w.dm(2, "LINK"));
+    let second = code(&w.dm(2, "LINK"));
+    assert_ne!(first, second);
+    assert!(w.dm(8, &format!("LINK {first}")).starts_with(no), "only the latest");
+    assert!(w.dm(8, &format!("LINK {second}")).contains("belongs to Bob"));
+    w.login(9);
+    assert!(w.dm(9, &format!("LINK {second}")).starts_with(no), "only once");
+    // Three wrong ones end it
+    let third = code(&w.dm(2, "LINK"));
+    for _ in 0..3 {
+        assert!(w.dm(9, "LINK bob 111111").starts_with(no));
+    }
+    assert!(w.dm(9, &format!("LINK {third}")).starts_with(no));
+    // And ten minutes
+    let late = code(&w.dm(2, "LINK"));
+    w.pass(11 * 60_000);
+    assert!(w.dm(9, &format!("LINK {late}")).starts_with(no));
+    // Somebody else's name doesn't fit
+    let bobs = code(&w.dm(2, "LINK"));
+    assert!(w.dm(9, &format!("LINK alice {}", bobs.split(' ').nth(1).unwrap())).starts_with(no));
+    // A radio with an account stays what it is
+    assert!(w.dm(3, &format!("LINK {bobs}")).contains("has an account already"));
+    // And neither of these is a command
+    let last = w.n.last_id;
+    w.dm(3, "link the two pipes");
+    w.dm(3, "unlink them again");
+    assert_eq!(w.n.last_id, last + 2);
+    // The codes of two boards have nothing in common, nor have two in a row
+    let all: HashSet<String> = (0..50u32).flat_map(|seed| {
+        let mut n = Box::new(Node::new());
+        n.boot(&mut casa().disk, seed);
+        n.mix(&seed.to_le_bytes());
+        [0; 4].map(|_| { let mut r = Buf::new(); n.give_code(0, 0, &mut r); code(core::str::from_utf8(r.get()).unwrap()) })
+    }).collect();
+    assert!(all.len() >= 199);
+}
+
+#[test]
+fn a_lost_radio_loses_the_account() {
+    // The first one is lost: the second takes its place
+    let mut w = casa();
+    let bob = w.n.who(&[2; 6]).unwrap();
+    w.dm(2, "Bob was here");
+    link(&mut w, 2, 8);
+    let list = w.dm(8, "LINK");
+    assert!(list.contains("1 02020202, 2 08080808 (this one)") && list.ends_with("If you lost radio 1: UNLINK 1"), "{list}");
+    w.unreachable.insert(2);
+    w.dm(1, "M bob on its way to both");
+    w.pass(120_000);
+    assert!(w.dm(8, "UNLINK 1").starts_with("Done. That radio"));
+    sound(&mut w);
+    w.unreachable.clear();
+    w.sent.clear();
+    w.dm(1, "M bob after that");
+    w.pass(6 * HOUR);
+    assert!(to(&w, 2).is_empty(), "{:?}", to(&w, 2));
+    assert!(to(&w, 8).iter().any(|t| t.contains("after that")));
+    assert_eq!(w.n.who(&[8; 6]), Some(bob));
+    assert!(w.dm(8, "W").contains("Bob in Casa") && w.dm(1, "K").contains("Casa"));
+    assert!(w.n.all().any(|m| m.from == bob && m.room != MAIL));
+    // It is a stranger now, and what it asks for by an app stays without an answer
+    assert_eq!(w.n.who(&[2; 6]), None);
+    let mut out = Buf::new();
+    assert!(!w.n.ask(&[2; 32], &crate::sync::Question { text: &[1, 0], sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out));
+    assert!(w.dm(8, "UNLINK").contains("only this radio"));
+
+    // The second one is lost, or leaves by itself
+    for (by, what) in [(2, "UNLINK 2"), (8, "UNLINK")] {
+        let mut w = casa();
+        link(&mut w, 2, 8);
+        assert!(w.dm(2, "UNLINK 3").contains("no radio with that number"));
+        assert!(w.dm(by, what).starts_with("Done."));
+        sound(&mut w);
+        assert!(w.n.who(&[8; 6]).is_none() && w.dm(2, "W").contains("Bob"));
+        // The same radio can come back
+        link(&mut w, 2, 8);
+        sound(&mut w);
+        assert_eq!(w.n.user_count, 4);
+    }
+
+    // The only one is lost: the sysop gives a code for the new one
+    let mut w = casa();
+    w.dm(2, "Bob was here");
+    assert!(w.dm(3, "LINK bob").is_empty() && w.n.last_id == 2, "for anybody else that is a post");
+    let bobs = code(&w.dm(1, "LINK bob"));
+    w.login(8);
+    assert!(w.dm(8, &format!("LINK {bobs}")).contains("belongs to Bob"));
+    assert!(w.dm(8, "UNLINK 1").starts_with("Done."));
+    sound(&mut w);
+    assert!(w.n.who(&[2; 6]).is_none() && w.dm(8, "W").contains("Bob"));
+}
+
+#[test]
+fn all_radios_are_what_the_account_is() {
+    let mut w = casa();
+    link(&mut w, 3, 8);
+    // Carol is a guest, who can't have more than two
+    assert!(w.dm(3, "LINK").starts_with("No more radios: 2 at most."));
+    assert!(!w.dm(8, "K").contains("Casa"));
+    // As a user she sees the private room on both, and only the latest posts come
+    for i in 0..30 {
+        w.n.keep(0, 2, NOBODY, format!("old {i}").as_bytes(), w.now, &mut w.disk);
+    }
+    w.sent.clear();
+    assert!(w.dm(1, "ADD carol user").contains("is a user now"));
+    sound(&mut w);
+    w.pass(HOUR);
+    for radio in [3, 8] {
+        assert_eq!(to(&w, radio).iter().filter(|t| t.contains("old ")).count(), 10, "{radio}");
+        assert!(w.dm(radio, "K").contains("Casa"));
+    }
+    for (n, new) in (3..=8).zip(20..) {
+        assert_eq!(w.n.radios(2).count(), n - 1);
+        link(&mut w, 8, new);
+    }
+    assert!(w.dm(3, "LINK").starts_with("No more radios: 8 at most."));
+    sound(&mut w);
+    // Banned with one word, on all of them
+    assert!(w.dm(1, "BAN carol").contains("is banned"));
+    sound(&mut w);
+    w.sent.clear();
+    w.dm(1, "M carol nobody gets this");
+    for radio in [3, 8, 20] {
+        assert_eq!(w.dm(radio, "hello?"), "");
+    }
+    w.pass(HOUR);
+    assert!(w.sent.iter().all(|s| s.1 == 1 || s.1 == 2));
+    // The password for the owner makes only that radio the sysop's
+    let mut w = casa();
+    link(&mut w, 1, 8);
+    assert!(w.dm(1, "H").contains("NEWROOM") && !w.dm(8, "H").contains("NEWROOM"));
+    w.n.login(&[8; 32], Role::Owner, &mut w.disk);
+    w.pass(5_000);
+    assert!(w.dm(8, "H").contains("NEWROOM"));
+    sound(&mut w);
+}
+
+/// Cut the power after every byte: afterwards it either happened or it didn't.
+#[test]
+fn a_power_failure_never_splits_an_account() {
+    let mut w = casa();
+    link(&mut w, 2, 8);
+    let start = w.disk.data.clone();
+    let before = everybody(&w.n);
+    for what in ["UNLINK 1", "UNLINK 2", "UNLINK"] {
+        for power in 0..60 {
+            let mut w = World::room(Mem { data: start.clone(), power: Some(power), flash: None });
+            w.dm(2, what);
+            w.disk.power = None;
+            let mut w = w.restart();
+            sound(&mut w);
+            let radios = [2, 8].map(|r| w.n.who(&[r; 6]).is_some());
+            assert!(radios[0] || radios[1], "{what} {power}");
+            assert!(radios != [true, true] || everybody(&w.n)[..2] == before[..2], "{what} {power}");
+            let left = if radios[0] { 2 } else { 8 };
+            assert!(w.dm(left, "W").contains("Bob"));
+        }
+    }
+}
+
+/// Whatever people do in whatever order, it is the same after a restart.
+#[test]
+fn radios_come_and_go() {
+    for seed in 1..=8u32 {
+        let mut x = seed.wrapping_mul(2_654_435_761);
+        let mut dice = move |n: u32| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (x >> 16) % n
+        };
+        let mut w = casa();
+        let mut last = String::from("bob 111111");
+        for step in 0..160 {
+            let radio = 1 + dice(9) as u8;
+            let name = ["alice", "bob", "carol", "dora"][dice(4) as usize];
+            match dice(13) {
+                0..=2 => {
+                    let answer = w.dm(radio, "LINK");
+                    if answer.contains(": LINK ") {
+                        last = code(&answer);
+                    }
+                }
+                3..=5 => _ = w.dm(radio, &format!("LINK {last}")),
+                6 => _ = w.dm(radio, "UNLINK"),
+                7 => _ = w.dm(radio, &format!("UNLINK {}", 1 + dice(3))),
+                8 => _ = w.dm(1, &format!("{} {name}", ["BAN", "UNBAN", "ADD"][dice(3) as usize])),
+                9 => _ = w.dm(1, &format!("ADD {name} {}", ["guest", "user", "admin", "permguest"][dice(4) as usize])),
+                10 => _ = w.dm(radio, "REGISTER dora"),
+                11 => {
+                    w.dm(radio, &format!("step {step}"));
+                    w.dm(radio, &format!("M {name} letter {step}"));
+                }
+                _ => {
+                    w = World::room(w.disk);
+                    w.login(1);
+                }
+            }
+            w.pass(20_000);
+            sound(&mut w);
+            // Every radio is on the list once at most, and every name too
+            let all: Vec<_> = w.n.users.iter().take(w.n.user_count as usize).filter(|u| !u.is(GONE)).collect();
+            assert_eq!(all.iter().map(|u| u.key).collect::<HashSet<_>>().len(), all.len());
+            let names: Vec<_> = all.iter().filter(|u| u.of == 0).map(|u| u.name.to_ascii_lowercase()).collect();
+            assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
+        }
+    }
+}
+
+/// Something is on its way to the radio that was lost, and it even confirms that. The one
+/// that took its place still has to get it.
+#[test]
+fn a_lost_radio_confirms_nothing_for_the_next_one() {
+    let mut w = casa();
+    link(&mut w, 2, 8);
+    let (bob, two) = (w.n.who(&[2; 6]).unwrap(), w.n.who(&[8; 6]).unwrap());
+    let mail = |w: &World| w.n.marks[bob as usize][MAIL as usize];
+    w.n.keep(0, MAIL, bob, b"important", w.now, &mut w.disk).unwrap();
+    let (id, before) = (w.n.last_id, mail(&w));
+    w.n.reply(&[2; 32], b"important", About { user: bob, room: MAIL, read: id, from: 0, ..ANSWER });
+    let mut r = Buf::new();
+    w.n.unlink(two, Some(1), &mut w.disk, &mut r);
+    assert!(r.get().starts_with(b"Done."));
+    w.n.delivered(&mut w.disk);
+    assert_eq!((mail(&w), w.n.who(&[8; 6])), (before, Some(bob)));
+    w.sent.clear();
+    w.pass(60_000);
+    assert!(to(&w, 8).iter().any(|t| t.contains("important")) && mail(&w) == id);
 }
