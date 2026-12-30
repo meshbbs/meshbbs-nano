@@ -464,10 +464,10 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     if let Some(b) = all.get_mut(end - 4..end) {
         copy(b, &(data.len() as u32 * 8).to_be_bytes());
     }
-    for block in all.get(..end).unwrap_or(&[]).chunks_exact(64) {
+    for block in all.get(..end).unwrap_or(&[]).as_chunks::<64>().0 {
         let mut w = [0u32; 16];
-        for (x, b) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *x = u32at(b, 0).swap_bytes();
+        for (x, b) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *x = u32::from_be_bytes(*b);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut i] = h;
         for k in K {
@@ -488,8 +488,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         }
     }
     let mut out = [0; 32];
-    for (o, x) in out.chunks_exact_mut(4).zip(h) {
-        copy(o, &x.to_be_bytes());
+    for (o, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *o = x.to_be_bytes();
     }
     out
 }
