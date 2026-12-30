@@ -59,7 +59,14 @@ pub extern "C" fn bbs_open(seed: u32) -> u32 {
         }
         node().boot(disk(), seed);
     }
-    1
+    // With a part missing, the board would forget people and let others take their names
+    disk().is_whole() as u32
+}
+
+/// How often the log has moved, plus one. Odd numbers are in the first half.
+#[no_mangle]
+pub extern "C" fn bbs_log_number() -> u32 {
+    disk().number()
 }
 
 /// Clean a little more of the half that the log has left: 4 KB, which takes 50 ms

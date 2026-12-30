@@ -20,6 +20,8 @@ struct Sim {
     data: Vec<u8>,
     power: Option<usize>,
     erased: Vec<u32>,
+    /// After this many reads, one goes wrong: it fails, or brings only this byte.
+    wrong: Option<(usize, Option<u8>)>,
 }
 
 impl Sim {
@@ -41,6 +43,15 @@ impl Chip for Sim {
     fn read(&mut self, at: u32, buf: &mut [u8]) -> bool {
         assert!(whole(at as usize, buf));
         buf.copy_from_slice(&self.data[at as usize..][..buf.len()]);
+        match self.wrong {
+            Some((0, how)) => {
+                self.wrong = None;
+                buf.fill(how.unwrap_or(0));
+                return how.is_some();
+            }
+            Some((n, how)) => self.wrong = Some((n - 1, how)),
+            None => {}
+        }
         self.power != Some(0)
     }
     fn write(&mut self, at: u32, data: &[u8]) -> bool {
@@ -73,7 +84,7 @@ impl Mem {
     /// A chip that was used for something else before.
     fn chip(sectors: usize) -> Mem {
         let data = (0..sectors * 4096).map(|i| (i * 7 + i / 300) as u8).collect();
-        Mem { flash: Some(Flash::new(Sim { data, power: None, erased: vec![0; sectors] })), ..Mem::default() }
+        Mem { flash: Some(Flash::new(Sim { data, power: None, erased: vec![0; sectors], wrong: None })), ..Mem::default() }
     }
 }
 
@@ -970,7 +981,43 @@ fn a_broken_chip_is_noticed() {
     assert!(!w.dm(1, "lost").contains("Posted"));
     let mut f = w.disk.flash.take().unwrap();
     assert!(f.untidy(&w.n) && !f.tidy(&mut w.n));
-    assert!(!Flash::new(Sim { data: vec![0; 8192], power: None, erased: vec![0; 2] }).open(), "too small");
+    assert!(!Flash::new(Sim { data: vec![0; 8192], power: None, erased: vec![0; 2], wrong: None }).open(), "too small");
+}
+
+/// On 2026-12-30 every restart of a real radio cost all accounts and messages. The
+/// first read came back too early, the board took that for an empty chip, and started over.
+#[test]
+fn a_log_that_was_misread_is_still_there() {
+    for halves in 0..2 {
+        let mut w = World::members(Mem::chip(16));
+        post(&mut w, "still here");
+        if halves == 1 {
+            // Tidying up puts the log in the other half
+            let f = w.disk.flash.as_mut().unwrap();
+            assert!(f.tidy(&mut w.n));
+        }
+        let safe = w.disk.clone();
+        for how in [None, Some(0xFF), Some(0)] {
+            for n in 0..40 {
+                let mut disk = safe.clone();
+                let f = disk.flash.as_mut().unwrap();
+                f.chip().wrong = Some((n, how));
+                // As the radio does it, and all of it with the same bad read
+                let mut node = Box::new(Node::new());
+                if f.open() {
+                    node.boot(f, 7);
+                    if f.tidy(&mut node) {
+                        while f.sweep() {}
+                    }
+                }
+                f.chip().wrong = None;
+                let mut w = World::on(disk);
+                if how.is_none() || n < 4 {
+                    assert!(w.dm(2, "R").contains("still here"), "{halves} {how:?} {n}");
+                }
+            }
+        }
+    }
 }
 
 /// The radio waits while the board tidies up, so what can happen before or after does.

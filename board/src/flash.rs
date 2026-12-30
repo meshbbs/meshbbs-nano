@@ -47,6 +47,8 @@ pub struct Flash<C> {
     /// The position after the start of what is in the cache, or 0.
     cached: u32,
     failed: bool,
+    /// Something could not be read, so whatever was found may not be everything.
+    unread: bool,
     /// How many sectors of the other half may not be blank yet, from its start.
     dirty: u32,
     /// All of them were looked at, and nothing was written there since.
@@ -95,19 +97,24 @@ impl<C: Chip> Flash<C> {
             cache: Aligned([0; CACHE]),
             cached: 0,
             failed: false,
+            unread: false,
             dirty: 0,
             swept: false,
         }
     }
 
-    /// Find the log, or start one. Whatever else was on the chip is lost.
+    /// Find the log, or start one. Whatever else was on the chip is lost, so that
+    /// takes a chip which clearly has no log: one that can't be read may still have it.
     pub fn open(&mut self) -> bool {
         self.cached = 0;
         self.failed = false;
+        self.unread = false;
         if self.room() < 4 * SECTOR {
             return false;
         }
-        let (a, b) = (self.number_of(0), self.number_of(1));
+        let (Some(a), Some(b)) = (self.number_of(0), self.number_of(1)) else { return false };
+        // Once they agree, an earlier attempt doesn't matter
+        self.unread = false;
         self.half = (b > a) as u8;
         self.number = a.max(b);
         if self.number == 0 {
@@ -139,6 +146,16 @@ impl<C: Chip> Flash<C> {
         true
     }
 
+    /// How often the log has moved, plus one. Odd numbers are in the first half.
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    /// Everything that was asked for since `open` could be read.
+    pub fn is_whole(&self) -> bool {
+        !self.unread
+    }
+
     /// Time to `tidy`: nearly full, or something at the end is damaged.
     pub fn untidy(&self, node: &Node) -> bool {
         self.failed || node.log_size() > self.room() / 4 * 3 || self.end_of(self.half) > node.log_size()
@@ -163,7 +180,8 @@ impl<C: Chip> Flash<C> {
     /// counts. Takes much longer if `sweep` hasn't finished.
     pub fn tidy(&mut self, node: &mut Node) -> bool {
         let (old, new) = (self.half, 1 - self.half.min(1));
-        if !self.forget() {
+        // What the board doesn't know about would be lost
+        if self.unread || !self.forget() {
             return false;
         }
         // Whatever happens next, `open` has to start over
@@ -172,7 +190,7 @@ impl<C: Chip> Flash<C> {
         let (most, number) = (self.room() / 2, self.number + 1);
         let this = RefCell::new(&mut *self);
         let moved = node.compact(&mut Half(&this, old), &mut Half(&this, new), most);
-        if !moved || self.failed || !self.sign(new, number) {
+        if !moved || self.failed || self.unread || !self.sign(new, number) {
             return false;
         }
         (self.half, self.number) = (new, number);
@@ -203,6 +221,7 @@ impl<C: Chip> Flash<C> {
         let from = at / CACHE as u32 * CACHE as u32;
         if self.cached != from + 1 {
             self.cached = if self.chip.read(from, &mut self.cache.0) { from + 1 } else { 0 };
+            self.unread |= self.cached == 0;
         }
         self.cached != 0
     }
@@ -300,15 +319,29 @@ impl<C: Chip> Flash<C> {
         self.put(at, &name)
     }
 
-    /// The number of the log in this half, or 0 if there is none.
-    fn number_of(&mut self, half: u8) -> u32 {
+    /// The number of the log in this half, or 0 if there is none. Everything depends
+    /// on it, so the chip has to say the same twice in a row.
+    fn number_of(&mut self, half: u8) -> Option<u32> {
+        let mut before = None;
+        for _ in 0..4 {
+            let now = self.read_number(half);
+            if now.is_some() && now == before {
+                return now;
+            }
+            before = now;
+        }
+        None
+    }
+
+    fn read_number(&mut self, half: u8) -> Option<u32> {
         let at = self.start(half) - SECTOR;
+        self.cached = 0;
         if !self.load(at) {
-            return 0;
+            return None;
         }
         let name = self.cache.0.get(at as usize % CACHE..).unwrap_or(&[]);
         let number = u32at(name, 8);
-        if name.starts_with(NAME) && u32at(name, 12) == !number { number } else { 0 }
+        Some(if name.starts_with(NAME) && u32at(name, 12) == !number { number } else { 0 })
     }
 }
 
