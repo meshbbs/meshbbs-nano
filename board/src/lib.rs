@@ -647,7 +647,7 @@ impl Node {
             }
             b'W' => {
                 if let Some(u) = self.users.get_mut(x as usize) {
-                    u.sent = u32at(b, 1).max(u.sent);
+                    u.sent = u32at(b, 1);
                 }
             }
             b'T' => {
@@ -1451,6 +1451,16 @@ impl Node {
         all.filter(|u| u.key == *key).map(|u| u.sent).max().unwrap_or(0)
     }
 
+    /// Somebody wrote with a clock that was far ahead, and since they put it right
+    /// everything from them looks old. No date is later than `now` after this.
+    pub fn forgive(&mut self, now: u32, disk: &mut impl Disk) {
+        for i in 0..self.user_count {
+            if self.users.get(i as usize).is_some_and(|u| u.sent > now) {
+                self.save(disk, b'W', &[&[i], &now.to_le_bytes()]);
+            }
+        }
+    }
+
     /// The sysop's own words for newcomers, 100 bytes at most. A new board has
     /// none, so call this after every start.
     pub fn greet(&mut self, text: &[u8]) {
@@ -1557,7 +1567,9 @@ impl Node {
         // Every one, not only those that visibly change something: "C Lobby" decides
         // who can read what comes next. Strangers don't get to write anything
         if let Some(u) = member.or_else(|| self.who(key).filter(|_| who.is_none())) {
-            self.save(disk, b'W', &[&[u], &theirs.to_le_bytes()]);
+            if self.users.get(u as usize).is_some_and(|u| theirs > u.sent) {
+                self.save(disk, b'W', &[&[u], &theirs.to_le_bytes()]);
+            }
         }
         if let Some(u) = who {
             self.arrive(u);

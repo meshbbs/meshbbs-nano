@@ -1714,6 +1714,17 @@ fn the_board_knows_when_each_of_them_last_wrote() {
     assert!(!w.dm(1, "U").contains("carol") && w.n.last_sent(&[3; 32]) == last);
     let mut w = w.restart();
     assert_eq!(w.n.last_sent(&[3; 32]), last);
+    // Their clock was years ahead once, and the owner puts that right
+    w.n.save(&mut w.disk, b'W', &[&[2], &u32::MAX.to_le_bytes()]);
+    let mut w = w.restart();
+    assert_eq!(w.n.last_sent(&[3; 32]), u32::MAX);
+    let others = w.n.last_sent(&[1; 32]);
+    w.n.forgive(last, &mut w.disk);
+    let size = w.n.log_size();
+    w.n.forgive(last, &mut w.disk);
+    assert_eq!(w.n.log_size(), size);
+    let mut w = w.restart();
+    assert_eq!((w.n.last_sent(&[3; 32]), w.n.last_sent(&[1; 32])), (last, others.min(last)));
     w.n.save(&mut w.disk, b'U', &[&[2, WAITING], &[3; 32], b"carol"]);
     assert_eq!((w.n.last_sent(&[3; 32]), w.restart().n.last_sent(&[3; 32])), (last, last));
 }

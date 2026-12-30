@@ -142,6 +142,13 @@ pub extern "C" fn bbs_last_sent(key: *const u8) -> u32 {
     node().last_sent(unsafe { &*(key as *const [u8; 32]) })
 }
 
+/// No date from `bbs_last_sent` is later than `now` after this. For when somebody's
+/// clock was far ahead, and the owner knows that the radio's own one is right.
+#[no_mangle]
+pub extern "C" fn bbs_forgive(now: u32) {
+    node().forgive(now, disk());
+}
+
 /// Call this when the app of somebody who logged in says that it is still there,
 /// and `bbs_tick` soon: new posts keep coming. `key` has 32 bytes.
 #[no_mangle]
