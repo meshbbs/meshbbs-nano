@@ -2437,6 +2437,12 @@ fn questions_have_limits() {
     let secs = u16::from_le_bytes([told[0][1], told[0][2]]) as u64;
     w.pass((secs + 60) * 1000);
     assert_eq!(ask(&mut w, 3, &all).unwrap()[0], 2, "after {secs} seconds");
+    // Whoever waits as long as it says always hears something
+    w.n.air = 0;
+    for _ in 0..12 {
+        let a = ask(&mut w, 3, &all).expect("an answer, or for how long to wait");
+        w.pass(if a[0] == 0 { (u16::from_le_bytes([a[1], a[2]]) as u64 + 1) * 1000 } else { 1000 });
+    }
     // Those still waiting get nothing, nor does anybody who was banned
     w.dm(4, "REGISTER dora");
     w.dm(1, "BAN carol");

@@ -189,7 +189,7 @@ impl Node {
         let most = most.min(ANSWER);
         let whole = airtime(most, self.sf, self.bw);
         if self.air < whole {
-            // Once a minute is enough
+            // Once is enough, until the next answer or minute
             let secs = ((whole - self.air) / 10).clamp(1, HALL_AIR_MAX) as u16;
             let told = self.later_told.get_mut(u as usize).is_none_or(|t| core::mem::replace(t, true));
             return !told && out.put(&[LATER]) && out.put(&secs.to_le_bytes());
@@ -215,6 +215,9 @@ impl Node {
             out.put(&[NO]);
         }
         self.air = self.air.saturating_sub(airtime(out.get().len(), self.sf, self.bw));
+        if let Some(t) = self.later_told.get_mut(u as usize) {
+            *t = false;
+        }
         true
     }
 

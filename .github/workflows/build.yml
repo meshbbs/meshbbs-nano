@@ -36,6 +36,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo test --locked ${{ matrix.size }}
       - run: cargo clippy --locked --all-targets ${{ matrix.size }} -- -D warnings
+      # How an app asks, written in another language, with the real board
+      - run: python3 ../tools/sync_test.py
+        if: contains(matrix.size, 'medium')
 
   linux-and-web:
     # Linking fails if any line of the board could panic

@@ -178,7 +178,7 @@ This adds two questions, which only work for logs:
 
 Days are counted from 1970. The lowest bit of "which" is the first day. If they don't
 all fit, the app asks for the others again. If the question came by flood, a sketch has
-only 23 numbers, which find up to 23 differences.
+23 numbers, which find up to 23 differences, and never anything between 23 and 38.
 
 The numbers of a sketch are what Minisketch writes with 32 bits (`bits = 32`,
 implementation 0): the sums of the 1st, 3rd, 5th... power of all fingerprints, in the
@@ -248,8 +248,9 @@ tidying: about 40%, 40% and 20%.
 ### Limits
 
 - Answers count towards the 1% of airtime. When it is used up, the answer is
-  "later" with the number of seconds, once a minute at most.
-- Twenty questions a minute for each account.
+  "later" with the number of seconds. It says so once, and then nothing until that time.
+- Twenty questions a minute for each radio. After that there is no answer until the next
+  minute, so the app has to count them itself.
 - Only accounts get answers. Strangers and those still waiting get none.
 
 ### Before there is an app
@@ -257,4 +258,6 @@ tidying: about 40%, 40% and 20%.
 1. The board and the protocol, with a simulation that loses 30% of all packets and
    restarts the board in between. Afterwards the app has to have everything, once.
 2. The same with random questions, as for everything else that comes from the air.
-3. A small program on the Mac that uses the dongle, for real radios.
+3. A small program on the Mac that uses the dongle, for real radios: `tools/sync.py`. It
+   is also an example of the app's side. `tools/sync_test.py` tries it with the real
+   board, but without a radio.
