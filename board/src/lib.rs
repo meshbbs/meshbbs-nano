@@ -49,6 +49,9 @@ const WELCOMES: u8 = 12;
 /// The sysop's own words for newcomers. How to join has to fit after them.
 const GREETING: usize = 100;
 const JOIN: &[u8] = b"New here? Write REGISTER and a name";
+const WRITE: &[u8] = b"Just write, everyone here can read it.";
+/// What a request to join says in the mail of those who can add people.
+const REQUEST: &[u8] = b"wants to read and write here";
 const _: () = assert!(GREETING + 1 + JOIN.len() <= PART);
 /// Where people log in, guests get what they missed: for this many minutes after
 /// the last sign of life, and this many messages before they have to ask. Having
@@ -938,7 +941,7 @@ impl Node {
                 let mut r = Buf::<PART>::new();
                 r.put(b"Nobody used this account for a long time. In ");
                 r.num((UNUSED - unused).div_ceil(4) as u32);
-                r.put(b" days it goes. To keep it, write N.");
+                r.put(b" days it goes. To keep it, just log in.");
                 self.reply(&u.key, r.get(), About { user: i, ..ANSWER });
             }
         }
@@ -947,12 +950,40 @@ impl Node {
     /// Delete an account, and the mail in it. What they posted stays, so their
     /// place is only free once the last of that is gone.
     fn forget(&mut self, u: u8, disk: &mut impl Disk) {
+        self.settle(u, disk);
         if !self.save(disk, b'F', &[&[u, GONE]]) {
             return;
         }
         for i in 0..MESSAGES {
             if let Some(m) = self.messages.get(i).copied().filter(|m| m.id > 0 && m.room == MAIL && m.to == u && m.from != NOBODY) {
                 self.erase(&m, disk);
+            }
+        }
+    }
+
+    /// Tell those in charge that somebody wants to join: as mail, so it reaches
+    /// them also if they are away right now.
+    fn request(&mut self, u: u8, now: Now, disk: &mut impl Disk) {
+        for i in 0..self.user_count {
+            if self.users.get(i as usize).is_some_and(|x| x.level >= ADMIN && !x.clash && !x.is(GONE)) {
+                self.keep(u, MAIL, i, REQUEST, now, disk);
+            }
+        }
+    }
+
+    /// Somebody decided, or nobody did for a week. Nobody else has to hear about it
+    /// now. What they wrote themselves stays: they may have had an account before.
+    fn settle(&mut self, u: u8, disk: &mut impl Disk) {
+        if self.users.get(u as usize).is_none_or(|x| x.level != WAITING) {
+            return;
+        }
+        for i in 0..MESSAGES {
+            if let Some(m) = self.messages.get(i).copied().filter(|m| m.id > 0 && m.room == MAIL && m.from == u) {
+                let mut rec = [0u8; 14 + REQUEST.len()];
+                disk.read(m.at, &mut rec);
+                if byte(&rec, 1) as usize == 11 + REQUEST.len() && rec.ends_with(REQUEST) {
+                    self.erase(&m, disk);
+                }
             }
         }
     }
@@ -1080,9 +1111,8 @@ impl Node {
             let others = (0..ROOMS as u8).filter(|r| !self.urgent(user, *r));
             let left = others.map(|r| self.unread(user, r).count() as u32).sum();
             let mut r = Buf::<PART>::new();
-            r.put(b"+");
             r.num(left);
-            r.put(b" more. Write N to go on.");
+            r.put(b" more waiting. To get them, log in again.");
             let to = self.users.get(user as usize).map_or([0; 32], |u| u.key);
             self.reply(&to, r.get(), About { user, ..ANSWER });
         }
@@ -1179,7 +1209,15 @@ impl Node {
                 continue;
             }
             let mut text = Buf::<260>::new();
-            if m.room == MAIL {
+            let mut from = m.from;
+            if words == REQUEST && self.users.get(from as usize).is_some_and(|x| x.level == WAITING) {
+                from = NOBODY;
+                text.put(self.name(m.from));
+                text.put(b" ");
+                text.put(words);
+                text.put(b". To allow it: ADD ");
+                text.put(self.name(m.from));
+            } else if m.room == MAIL {
                 text.put(b"Private: ");
                 text.put(words);
                 text.put(b"\nTo answer: M ");
@@ -1198,7 +1236,7 @@ impl Node {
                 *n = n.saturating_sub(1);
             }
             self.turn = u.wrapping_add(1);
-            self.reply(&key, text.get(), About { user: u, room: m.room, read: m.id, report: false, from: m.from, at: u32at(body, 7) });
+            self.reply(&key, text.get(), About { user: u, room: m.room, read: m.id, report: false, from, at: u32at(body, 7) });
             return;
         }
         self.fresh = false;
@@ -1384,6 +1422,7 @@ impl Node {
         if (x.is(USER) && level >= MEMBER) || (level == BANNED && !owner) {
             return false;
         }
+        self.settle(u, disk);
         let ok = level >= MEMBER || self.save(disk, b'L', &[&[u, MEMBER]]);
         let ok = ok && self.save(disk, b'F', &[&[u, x.flags & !WARNED | USER]]);
         if let Some(x) = self.users.get_mut(u as usize) {
@@ -1654,8 +1693,10 @@ impl Node {
         // Somebody whose account was deleted gets their old place back
         let old = (0..self.user_count).find(|i| self.users.get(*i as usize).is_some_and(|u| u.is(GONE) && u.key == *key));
         let no: &[u8] = if !fine {
-            b"REGISTER <name>: 3-12 letters or digits"
-        } else if self.named(name).is_some_and(|i| Some(i) != old) {
+            b"Write REGISTER and a name of 3 to 12 letters or digits, like REGISTER anna"
+        } else if [&b"sysop"[..], b"guest", b"permguest", b"user", b"admin"].iter().any(|w| name.eq_ignore_ascii_case(w))
+            || self.named(name).is_some_and(|i| Some(i) != old)
+        {
             b"That name is taken."
         } else if !owner && !user && waiting >= MOST_WAITING {
             b"Too many people are waiting to join. Try again later."
@@ -1696,13 +1737,17 @@ impl Node {
         if user {
             self.adopt(place, disk);
         }
-        if owner {
+        if owner && self.hall {
+            r.put(b"Welcome, sysop. When somebody wants to join, you get a message. HELP shows what you can do.");
+        } else if owner {
             r.put(b"Welcome, sysop. H = help");
         } else if user {
-            r.put(b"Welcome! Just write. H = help");
+            r.put(b"Welcome! ");
+            r.put(WRITE);
         } else {
-            r.put(b"Welcome! An admin must approve you first.");
+            r.put(b"Welcome! An admin has to add you first.");
             if guest {
+                self.request(place, now, disk);
                 r.put(b" If you don't use it for 60 days, your account goes.");
                 if let Some(m) = self.joined.iter_mut().min() {
                     *m = minute;
@@ -1776,7 +1821,7 @@ impl Node {
         let by_name = |i: &u8| !alone && self.may_see(u, *i) && self.room_name(*i).eq_ignore_ascii_case(arg);
         let named = (0..ROOMS as u8).find(by_name);
         if level < MEMBER {
-            r.put(b"Waiting for an admin to approve you.");
+            r.put(b"An admin has to add you first.");
         } else if is(b"M") && !alone {
             // Never a post, whatever follows: it was meant for one person
             self.mail(u, arg, now, disk, r);
@@ -1826,7 +1871,7 @@ impl Node {
                     r.put(b" new");
                 }
                 None => {
-                    r.put(b"No such room. K lists them.");
+                    r.put(b"There is no such room.");
                 }
             }
         } else if is(b"D") && alone {
@@ -1834,9 +1879,9 @@ impl Node {
             let last = self.messages.iter().filter(|m| m.id > 0 && m.from == u).max_by_key(|m| m.id).copied();
             match last {
                 Some(m) => {
-                    r.put(b"Your last one. D ");
+                    r.put(b"Your last one. To delete it: D ");
                     r.num(m.id);
-                    r.put(b" deletes it:\n");
+                    r.put(b"\n");
                     self.show(&m, now, disk, r);
                 }
                 None => {
@@ -1862,13 +1907,18 @@ impl Node {
                     r.put(self.name(i));
                 }
             }
+        } else if self.hall && level >= ADMIN && is(b"ADD") && (one || self.is_level(arg) || self.has_name(arg)) {
+            self.add(arg, level, disk, r);
+        } else if self.hall && level >= ADMIN && one && (is(b"BAN") || is(b"UNBAN")) {
+            self.ban(arg, is(b"BAN"), level, disk, r);
+        } else if self.hall && level >= ADMIN && is(b"USERS") && (alone || id.is_some()) {
+            self.list(id.unwrap_or(1), level, r);
+        } else if self.hall && level >= SYSOP && is(b"NEWROOM") {
+            self.new_room(arg, disk, r);
         } else if one && ((level >= ADMIN && (is(b"V") || is(b"BAN"))) || (level >= SYSOP && is(b".A"))) {
             match self.find(arg) {
                 Some(p) if self.users.get(p as usize).is_some_and(|p| p.level < level) => {
-                    let to = if is(b"V") { MEMBER } else if is(b".A") { ADMIN } else { BANNED };
-                    self.save(disk, b'L', &[&[p, to]]);
-                    // Not left standing in a room that isn't theirs any more
-                    self.enter(p, self.home(p));
+                    self.promote(p, if is(b"V") { MEMBER } else if is(b".A") { ADMIN } else { BANNED }, disk);
                     r.put(b"Done.");
                 }
                 _ => {
@@ -1877,7 +1927,7 @@ impl Node {
             }
         } else if level >= SYSOP && self.hall && is(b"U") && (alone || id.is_some_and(|n| n > 9)) {
             // "U 2" is something people write. No list starts that early
-            self.list(id.unwrap_or(1), r);
+            self.list(id.unwrap_or(1), level, r);
         } else if level >= SYSOP && self.hall && is(b".S") && one {
             match self.find(arg).and_then(|p| self.users.get(p as usize).map(|x| (p, *x))) {
                 Some((_, x)) if x.trusted() => {
@@ -1905,27 +1955,24 @@ impl Node {
             self.updater = self.users.get(u as usize).map_or([0; 32], |u| u.key);
             self.update = true;
         } else if level >= SYSOP && is(b".C") {
-            let free = (2..ROOMS as u8).find(|i| self.room_name(*i).is_empty());
-            match free.filter(|_| named.is_none() && (1..=15).contains(&arg.len())) {
-                // The power may have failed while this one was becoming private
-                Some(i) if (!self.is_closed(i) || self.save(disk, b'K', &[&[i, 0]])) && self.save(disk, b'R', &[&[i], arg]) => r.put(b"Done."),
-                _ => r.put(b".C <name>: new, 1-15 letters"),
-            };
-        } else if (alone && (is(b"H") || is(b"HELP") || is(b"?") || is(b"!") || is(b"E") || is(b"P") || is(b"U") || is(b".AD") || is(b".UP")))
-            || (one && (is(b"V") || is(b"BAN") || is(b".A") || is(b".S") || is(b".U") || is(b"REGISTER")))
+            let done = named.is_none() && (1..=15).contains(&arg.len()) && self.open(arg, disk);
+            r.put(if done { b"Done." } else { b".C <name>: new, 1-15 letters" });
+        } else if (alone && (is(b"H") || is(b"HELP") || is(b"?") || is(b"!") || is(b"E") || is(b"P") || is(b"U") || is(b"USERS") || is(b"NEWROOM") || is(b".AD") || is(b".UP")))
+            || (one && (is(b"V") || is(b"BAN") || is(b"UNBAN") || is(b".A") || is(b".S") || is(b".U") || is(b"REGISTER")))
             || is(b".C")
             || is(b".P")
         {
             // Also for what only admins may do: that isn't meant as a post
+            if self.hall {
+                self.help(u, level, r);
+                return (0, 0);
+            }
             r.put(b"Just write: all members can read it. M <name> <text> is private. M mail, N new, R [id] back, K rooms, C <n> enter, D [id] delete, W me, MESH, PING");
             if level >= ADMIN {
                 r.put(b", P waiting, V|BAN <name>");
             }
             if level >= SYSOP {
                 r.put(b", .A <name> admin, .C <name> new room, .AD announce");
-                if self.hall {
-                    r.put(b", .P <name> private room, U accounts, .U <name> user, .S <name> guest who stays");
-                }
                 if UPDATES && self.can_update {
                     r.put(b", .UP update");
                 }
@@ -1942,14 +1989,156 @@ impl Node {
         (0, 0)
     }
 
-    /// All accounts from this number on, as many as fit.
-    fn list(&self, first: u32, r: &mut Buf<REPLY>) {
-        let first = first.saturating_sub(1).min(USERS as u32) as usize;
-        let all = self.users.iter().enumerate().take(self.user_count as usize);
-        for (i, u) in all.skip(first).filter(|(_, u)| !u.is(GONE)) {
+    /// Where messages come by themselves there isn't much to know.
+    fn help(&self, u: u8, level: u8, r: &mut Buf<REPLY>) {
+        r.put(WRITE);
+        r.put(b" Only for Anna: M Anna hello");
+        let theirs = |i: &u8| *i != MAIL && !self.room_name(*i).is_empty() && self.may_see(u, *i);
+        if (0..ROOMS as u8).filter(theirs).count() > 1 {
+            r.put(b"\nOther rooms: K lists them, C 3 goes to number 3");
+        }
+        if level >= ADMIN {
+            r.put(if level >= SYSOP {
+                b"\nADD <name>, or ADD <name> permguest, user or admin. BAN, UNBAN <name>. USERS. NEWROOM <name>, or NEWROOM <name> private"
+            } else {
+                &b"\nADD, BAN, UNBAN <name>. USERS"[..]
+            });
+        }
+    }
+
+    /// Another level for somebody, who then isn't left standing in a room that
+    /// isn't theirs any more.
+    fn promote(&mut self, p: u8, to: u8, disk: &mut impl Disk) -> bool {
+        self.settle(p, disk);
+        if !self.save(disk, b'L', &[&[p, to]]) {
+            return false;
+        }
+        self.enter(p, self.home(p));
+        true
+    }
+
+    /// "anna admin": a name, and what this person should be.
+    fn is_level(&self, arg: &[u8]) -> bool {
+        let (_, what) = word(arg);
+        [&b"guest"[..], b"permguest", b"user", b"admin"].iter().any(|w| what.eq_ignore_ascii_case(w))
+    }
+
+    /// "anna admni": two words, and the first is somebody here. That isn't a post.
+    fn has_name(&self, arg: &[u8]) -> bool {
+        let (name, rest) = word(arg);
+        !rest.contains(&b' ') && self.find(name).is_some()
+    }
+
+    fn nobody(name: &[u8], r: &mut Buf<REPLY>) {
+        // It may have been meant as a post
+        r.put(b"Not sent: nobody here is called ");
+        r.put(name);
+        r.put(b".");
+    }
+
+    /// Let somebody in, or change what they are. It says what it did, or why not.
+    fn add(&mut self, arg: &[u8], by: u8, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+        let (name, what) = word(arg);
+        let Some((p, x)) = self.find(name).and_then(|p| self.users.get(p as usize).map(|x| (p, *x))) else {
+            return Self::nobody(name, r);
+        };
+        let is = |w: &[u8]| what.eq_ignore_ascii_case(w);
+        let guest = what.is_empty() || is(b"guest");
+        r.put(self.name(p));
+        if x.level == BANNED {
+            r.put(b" is banned. First: UNBAN ");
+            r.put(self.name(p));
+            return;
+        } else if what.is_empty() && x.level >= MEMBER {
+            r.put(b" is in already.");
+            return;
+        } else if x.level >= by || (by < SYSOP && !(guest && x.level == WAITING)) {
+            r.put(b" stays as before: only the sysop can change that.");
+            return;
+        } else if !guest && !self.is_level(arg) {
+            r.put(b" stays as before. After the name: guest, permguest, user or admin.");
+            return;
+        }
+        let admin = is(b"admin");
+        let flags = if admin || is(b"user") { USER } else if is(b"permguest") { STICKY } else { 0 };
+        let ok = if flags == USER {
+            // As a user first: they get what is new in private rooms, not all of it
+            (x.is(USER) || self.adopt(p, disk)) && self.promote(p, if admin { ADMIN } else { MEMBER }, disk)
+        } else {
+            // Their 60 days start now, however long ago they were here
+            self.save(disk, b'D', &[&[p], &self.quarter.to_le_bytes()])
+                && self.save(disk, b'F', &[&[p, flags]])
+                && self.promote(p, MEMBER, disk)
+        };
+        // Being told is what they waited for
+        if ok && x.level == WAITING {
+            let mut hello = Buf::<PART>::new();
+            hello.put(b"You're in. ");
+            hello.put(WRITE);
+            self.reply(&x.key, hello.get(), About { user: p, ..ANSWER });
+        }
+        r.put(match (ok, flags) {
+            (false, _) => b" stays as before: that could not be kept. Please try again later.",
+            _ if admin => b" is an admin now.",
+            (_, USER) => b" is a user now.",
+            (_, STICKY) => b" is a permguest now: a guest whose account stays.",
+            _ => &b" is a guest now, and can read and write."[..],
+        });
+    }
+
+    fn ban(&mut self, name: &[u8], ban: bool, by: u8, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+        let Some((p, level)) = self.find(name).and_then(|p| self.users.get(p as usize).map(|x| (p, x.level))) else {
+            return Self::nobody(name, r);
+        };
+        r.put(self.name(p));
+        r.put(match (ban, level) {
+            (_, l) if l >= by => b" stays as before: you can't ban them.",
+            (true, BANNED) => b" is banned already.",
+            (false, l) if l != BANNED => b" isn't banned.",
+            _ if !self.promote(p, if ban { BANNED } else { MEMBER }, disk) => b" stays as before: that could not be kept. Please try again later.",
+            (true, _) => b" is banned.",
+            _ => &b" can read and write again."[..],
+        });
+    }
+
+    /// "garden", or "family private".
+    fn new_room(&mut self, arg: &[u8], disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+        let last = arg.iter().rposition(|c| *c == b' ').and_then(|at| arg.split_at_checked(at));
+        let private = last.map(|(name, w)| (name.trim_ascii(), w.trim_ascii())).filter(|(_, w)| w.eq_ignore_ascii_case(b"private"));
+        let name = private.map_or(arg, |(name, _)| name);
+        let there = (0..ROOMS as u8).find(|i| self.room_name(*i).eq_ignore_ascii_case(name));
+        if name.is_empty() || name.eq_ignore_ascii_case(b"private") {
+            r.put(b"Write NEWROOM and a name, like NEWROOM garden. For a room that only users see: NEWROOM garden private");
+        } else if name.len() > 15 {
+            r.put(b"That name is too long: at most 15 letters.");
+        } else if there.is_some_and(|i| i <= MAIL || private.is_none() || self.is_closed(i)) {
+            r.put(b"There is a room with that name already.");
+        } else if if private.is_some() { self.close(there, name, disk) } else { self.open(name, disk) } {
+            r.put(b"Room ");
+            r.put(name);
+            r.put(if private.is_some() { b" is there, only for users." } else { b" is there, for everybody." });
+        } else {
+            r.put(b"There is no space for another room.");
+        }
+    }
+
+    /// Make a room for everybody.
+    fn open(&mut self, name: &[u8], disk: &mut impl Disk) -> bool {
+        let Some(i) = (MAIL + 1..ROOMS as u8).find(|i| self.room_name(*i).is_empty()) else { return false };
+        // The power may have failed while this one was becoming private
+        (!self.is_closed(i) || self.save(disk, b'K', &[&[i, 0]])) && self.save(disk, b'R', &[&[i], name])
+    }
+
+    /// Who is waiting, and then everybody else, from this number on and as many as
+    /// fit. Admins see those they can do something about.
+    fn list(&self, first: u32, by: u8, r: &mut Buf<REPLY>) {
+        let all = || self.users.iter().enumerate().take(self.user_count as usize).filter(|(_, u)| !u.is(GONE));
+        let waiting = all().filter(|(_, u)| u.level == WAITING);
+        let others = all().filter(|(_, u)| u.level != WAITING && (by >= SYSOP || u.level == BANNED));
+        for (n, (i, u)) in (1..).zip(waiting.chain(others)).skip(first.saturating_sub(1) as usize) {
             if r.n + 48 > REPLY {
-                r.put(b"More: U ");
-                r.num(i as u32 + 1);
+                r.put(b"More: USERS ");
+                r.num(n);
                 return;
             }
             r.put(self.name(i as u8));
@@ -1959,26 +2148,26 @@ impl Node {
                 WAITING => b" waiting",
                 ADMIN => b" admin",
                 _ if u.is(USER) => b" user",
-                _ if u.is(STICKY) => b" guest, stays",
-                _ => b" guest",
+                _ if u.is(STICKY) => b" permguest",
+                _ => &b" guest"[..],
             });
             r.put(b", ");
             r.num(self.quarter.wrapping_sub(u.used) as u32 / 4);
             r.put(b"d\n");
         }
         if r.n == 0 {
-            r.put(b"No accounts there.");
+            r.put(b"Nobody to show.");
         }
     }
 
     fn mail(&mut self, u: u8, arg: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
         let (name, text) = word(arg);
         let Some(to) = self.find(name) else {
-            r.put(b"Not sent: no member has that name. M <name> <text>");
+            r.put(b"Not sent: nobody here has that name.");
             return;
         };
         if text.is_empty() {
-            r.put(b"Not sent: M <name> <text>");
+            r.put(b"Not sent: write M, the name and your text.");
         } else if self.keep(u, MAIL, to, text, now, disk).is_some() {
             r.put(b"Kept for ");
             r.put(self.name(to));
@@ -2034,7 +2223,7 @@ impl Node {
         } else if left > 0 {
             r.put(b"+");
             r.num(left);
-            r.put(b" more: N");
+            r.put(if self.hall { b" more: M" } else { b" more: N" });
         }
         last
     }

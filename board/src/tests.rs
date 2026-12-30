@@ -346,9 +346,9 @@ fn join_post_and_read() {
     let mut w = World::on(Mem::default());
     assert!(w.dm(2, "hello").contains("REGISTER"));
     assert!(w.dm(1, "REGISTER alice").contains("sysop"));
-    assert!(w.dm(2, "REGISTER bob").contains("approve"));
+    assert!(w.dm(2, "REGISTER bob").contains("has to add you"));
     for c in ["N", "E spam", "K", "M", "V bob", ".C Mine", "P"] {
-        assert!(w.dm(2, c).contains("Waiting for"), "{c}");
+        assert!(w.dm(2, c).contains("has to add you"), "{c}");
     }
     assert_eq!(w.dm(1, "P"), "Waiting: bob");
     assert_eq!(w.dm(1, "v BOB"), "Done.");
@@ -357,7 +357,7 @@ fn join_post_and_read() {
     assert_eq!(w.dm(2, "N"), "#1 alice 1m: Dzień dobry, mesh!\n");
     assert_eq!(w.dm(2, "N"), "Nothing new.");
     assert!(w.dm(9, "REGISTER ALICE").contains("taken"));
-    assert!(w.dm(9, "REGISTER a b").contains("3-12") && w.dm(9, "REGISTER ab").contains("3-12"));
+    assert!(w.dm(9, "REGISTER a b").contains("3 to 12") && w.dm(9, "REGISTER ab").contains("3 to 12"));
 }
 
 #[test]
@@ -396,7 +396,7 @@ fn moderation() {
     assert!(w.dm(1, ".C net").contains("new"));
     assert_eq!(w.dm(3, "C 3"), "Net: 0 new");
     for c in ["C 0", "C 257", "C 9", "C"] {
-        assert!(w.dm(3, c).contains("No such"), "{c}");
+        assert!(w.dm(3, c).contains("no such"), "{c}");
     }
 }
 
@@ -737,7 +737,7 @@ fn rubbish_for(mut w: World, rnd: &mut impl FnMut(usize) -> usize) {
         w.login(1);
         w.dm(1, ".P Casa");
     }
-    let words = ["REGISTER", "K", "C", "N", "G", "E", "R", "M", "D", "W", "V", "BAN", ".A", ".C", "P", "MESH", "PING", "H", "", "!", "U", ".S", ".U", ".P"];
+    let words = ["REGISTER", "K", "C", "N", "G", "E", "R", "M", "D", "W", "V", "BAN", "UNBAN", "ADD", "USERS", "NEWROOM", "NEWROOM x private", "ADD bob admin", "ADD bob guest", ".A", ".C", "P", "MESH", "PING", "H", "", "!", "U", ".S", ".U", ".P"];
     for i in 0..60_000u32 {
         match rnd(10) {
             0..=5 => {
@@ -826,7 +826,7 @@ fn strangers_cannot_take_every_place() {
     assert!(w.dm(200, "x").len() < 200);
     w.dm(1, "BAN spam0");
     w.contacts.push([99; 32]);
-    assert!(w.dm(99, "REGISTER anna").contains("approve"), "room again once an admin has looked");
+    assert!(w.dm(99, "REGISTER anna").contains("has to add you"), "room again once an admin has looked");
     // However long that goes on, refused newcomers don't use up places
     for i in 1..20 {
         w.dm(1, &format!("BAN spam{i}"));
@@ -837,7 +837,7 @@ fn strangers_cannot_take_every_place() {
     for i in 0..60u8 {
         w.contacts.push([i + 170; 32]);
         w.pass(120_000); // the airtime limit is not what is tested here
-        assert!(w.dm(i + 170, &format!("REGISTER more{i}")).contains("approve"), "{i}");
+        assert!(w.dm(i + 170, &format!("REGISTER more{i}")).contains("has to add you"), "{i}");
         w.dm(1, &format!("BAN more{i}"));
     }
     // Members who were banned keep theirs, with what they wrote
@@ -845,7 +845,7 @@ fn strangers_cannot_take_every_place() {
     w.dm(1, "BAN bob");
     assert!(w.dm(99, "x").len() < 200 && w.dm(1, "V anna").contains("Done"));
     w.contacts.push([240; 32]);
-    assert!(w.dm(240, "REGISTER last").contains("approve"));
+    assert!(w.dm(240, "REGISTER last").contains("has to add you"));
     let mut w = w.restart();
     assert!(w.dm(1, "R").contains("Bob") && w.dm(1, "R").contains("mine"));
     assert!(w.dm(1, "V bob").contains("Done") && w.dm(2, "W").contains("Bob"));
@@ -1103,7 +1103,7 @@ fn posts_keep_coming_while_the_room_is_open() {
     assert!(w.sent.is_empty(), "{:?}", w.sent);
     // A lot at once still comes in helpings, for which they have to ask
     let got = w.login(3);
-    assert_eq!((got.len(), got.last().unwrap().as_str()), (HELPING as usize + 1, "+14 more. Write N to go on."));
+    assert_eq!((got.len(), got.last().unwrap().as_str()), (HELPING as usize + 1, "14 more waiting. To get them, log in again."));
     w.sent.clear();
     open(&mut w, 3, 60);
     assert!(w.sent.is_empty(), "{:?}", w.sent);
@@ -1161,7 +1161,7 @@ fn much_missed_comes_in_helpings() {
     w.n.login(&[2; 32], Role::Guest, &mut w.disk);
     w.pass(900_000);
     assert_eq!(count(&mut w), HELPING as usize);
-    assert_eq!(w.sent.last().unwrap().3, "+24 more. Write N to go on.");
+    assert_eq!(w.sent.last().unwrap().3, "24 more waiting. To get them, log in again.");
     let log = w.n.log_size();
     w.dm(2, "N");
     w.pass(900_000);
@@ -1211,7 +1211,7 @@ fn only_exact_commands_are_commands() {
         assert!(!w.dm(2, text).is_empty() && w.n.last_id == n, "{text}");
     }
     // Which one would go is shown before anything is deleted
-    assert!(w.dm(2, "D").contains("D 13 deletes it:\n#13 Bob") && w.dm(2, "D 13") == "Deleted.");
+    assert!(w.dm(2, "D").contains("To delete it: D 13\n#13 Bob") && w.dm(2, "D 13") == "Deleted.");
 }
 
 #[test]
@@ -1227,7 +1227,7 @@ fn newcomers_are_told_what_to_do() {
     assert!(w.login(9).is_empty(), "nothing before an admin looked");
     w.dm(1, "V nina");
     let got = w.login(9);
-    assert_eq!((got.len(), got[0].as_str()), (RECENT as usize, "1>post 20"), "{got:?}");
+    assert_eq!((got.len(), got[0].as_str()), (RECENT as usize - 1, "1>post 21"), "{got:?}");
     // Those who are thrown out get nothing, also in the middle of it
     w.dm(1, "BAN nina");
     w.sent.clear();
@@ -1306,6 +1306,138 @@ fn newcomers_get_the_sysops_own_words() {
     let before = w.sent.len();
     (20..50).for_each(|i| drop(w.login(i)));
     assert!(w.sent.len() - before < WELCOMES as usize);
+}
+
+#[test]
+fn who_wants_to_join_is_announced_once() {
+    let mut w = casa();
+    w.dm(1, "ADD carol admin");
+    w.sent.clear();
+    // Those who can add people hear about it by themselves, also if they are away
+    w.unreachable.insert(3);
+    assert!(w.dm(4, "REGISTER dora").contains("An admin has to add you first"));
+    w.dm(5, "REGISTER emil");
+    w.pass(HOUR);
+    let ask = |name: &str| format!("{name} wants to read and write here. To allow it: ADD {name}");
+    assert_eq!(to(&w, 1), [ask("dora"), ask("emil")]);
+    assert!(to(&w, 2).is_empty(), "not a matter for users: {:?}", to(&w, 2));
+    // Whoever is added hears that. Then nobody else has to hear about it any more
+    assert_eq!(w.dm(1, "ADD dora"), "dora is a guest now, and can read and write.");
+    w.pass(60_000);
+    assert_eq!(to(&w, 4).last().unwrap(), "You're in. Just write, everyone here can read it.");
+    w.unreachable.clear();
+    w.sent.clear();
+    w.pass(5 * HOUR);
+    assert_eq!(to(&w, 3), [ask("emil")]);
+    // Not again after a restart, and nothing is left of it after a week
+    let mut w = w.restart();
+    w.pass(5 * HOUR);
+    assert!(to(&w, 1).is_empty() && to(&w, 3).is_empty(), "{:?}", w.sent);
+    assert!(holds(&w, "wants to read"));
+    days(&mut w, 8);
+    assert!(!w.dm(1, "USERS").contains("emil") && !holds(&w, "wants to read"));
+    // Somebody who comes back keeps what they had written to others
+    w.dm(4, "M alice Remember me");
+    days(&mut w, 62);
+    w.login(1);
+    assert!(w.dm(4, "REGISTER dora").contains("has to add you"));
+    w.dm(1, "ADD dora");
+    assert!(w.dm(1, "M").contains("Remember me"));
+}
+
+#[test]
+fn people_become_what_the_sysop_says() {
+    let mut w = casa();
+    w.dm(1, "ADD carol admin");
+    let is = |w: &mut World, what: &str| w.dm(1, "USERS").contains(what);
+    for (say, hear, then) in [
+        ("ADD dora", "dora is a guest now, and can read and write.", "dora guest, 0d"),
+        ("add dora", "dora is in already.", "dora guest, 0d"),
+        ("ADD Dora user", "dora is a user now.", "dora user, 0d"),
+        ("ADD dora admin", "dora is an admin now.", "dora admin, 0d"),
+        ("ADD dora USER", "dora is a user now.", "dora user, 0d"),
+        ("ADD dora permguest", "dora is a permguest now: a guest whose account stays.", "dora permguest, 0d"),
+        ("ADD dora guest", "dora is a guest now, and can read and write.", "dora guest, 0d"),
+        ("ADD dora admni", "dora stays as before. After the name: guest, permguest, user or admin.", "dora guest, 0d"),
+        ("UNBAN dora", "dora isn't banned.", "dora guest, 0d"),
+        ("BAN dora", "dora is banned.", "dora banned, 0d"),
+        ("BAN dora", "dora is banned already.", "dora banned, 0d"),
+        ("ADD dora", "dora is banned. First: UNBAN dora", "dora banned, 0d"),
+        ("ADD dora admin", "dora is banned. First: UNBAN dora", "dora banned, 0d"),
+        ("UNBAN dora", "dora can read and write again.", "dora guest, 0d"),
+        ("ADD alice guest", "alice stays as before: only the sysop can change that.", "alice sysop, 0d"),
+        ("BAN alice", "alice stays as before: you can't ban them.", "alice sysop, 0d"),
+        ("ADD milk", "Not sent: nobody here is called milk.", "alice sysop, 0d"),
+        ("ADD milk user", "Not sent: nobody here is called milk.", "alice sysop, 0d"),
+    ] {
+        if say == "ADD dora" && !is(&mut w, "dora") {
+            w.dm(4, "REGISTER dora");
+        }
+        assert_eq!(w.dm(1, say), hear, "{say}");
+        assert!(is(&mut w, then), "{say}: {}", w.dm(1, "USERS"));
+    }
+    // Admins let guests in, and that is all they can do about what somebody is
+    w.pass(HOUR);   // all of this took a lot of airtime
+    w.dm(5, "REGISTER emil");
+    for no in ["ADD emil user", "ADD emil admin", "ADD bob guest", "ADD dora permguest"] {
+        assert!(w.dm(3, no).contains("only the sysop"), "{no}");
+    }
+    let done = w.dm(3, "ADD emil guest");
+    assert!(done.contains("is a guest now"), "{done}");
+    assert_eq!(w.dm(3, "NEWROOM x"), "");
+    // For everybody else these are ordinary words
+    let before = w.n.last_id;
+    for post in ["Add milk", "add milk please", "ADD dora", "add bob user", "newroom for the baby", "users of the car: call me"] {
+        assert_eq!(w.dm(2, post), "", "{post}");
+    }
+    assert_eq!(w.n.last_id, before + 6);
+    // Somebody who hasn't been here for long isn't deleted for becoming a guest
+    days(&mut w, 62);
+    w.dm(1, "ADD bob guest");
+    days(&mut w, 50);
+    assert!(is(&mut w, "Bob guest, 50d"), "{}", w.dm(1, "USERS"));
+    // Nobody can pass for more than they are
+    for name in ["admin", "Sysop", "user", "guest", "PermGuest"] {
+        assert!(w.dm(9, &format!("REGISTER {name}")).contains("taken"), "{name}");
+    }
+}
+
+#[test]
+fn rooms_are_made_with_one_word() {
+    let mut w = casa();
+    for (say, hear) in [
+        ("NEWROOM garden", "Room garden is there, for everybody."),
+        ("NEWROOM my plans private", "Room my plans is there, only for users."),
+        ("newroom Garden", "There is a room with that name already."),
+        ("NEWROOM casa PRIVATE", "There is a room with that name already."),
+        ("NEWROOM lobby private", "There is a room with that name already."),
+        ("NEWROOM", "Write NEWROOM and a name, like NEWROOM garden. For a room that only users see: NEWROOM garden private"),
+        ("NEWROOM private", "Write NEWROOM and a name, like NEWROOM garden. For a room that only users see: NEWROOM garden private"),
+        ("NEWROOM this name is too long private", "That name is too long: at most 15 letters."),
+    ] {
+        assert_eq!(w.dm(1, say), hear, "{say}");
+    }
+    let mut w = w.restart();
+    assert!(w.dm(3, "K").contains("garden") && !w.dm(3, "K").contains("plans") && w.dm(2, "K").contains("my plans"));
+    assert_eq!(w.dm(1, "NEWROOM garden private"), "Room garden is there, only for users.");
+    assert!(!w.dm(3, "K").contains("garden"));
+    while w.dm(1, &format!("NEWROOM r{}", w.clock)).contains("is there") {}
+    assert_eq!(w.dm(1, "NEWROOM more"), "There is no space for another room.");
+}
+
+#[test]
+fn the_help_fits_the_person() {
+    let mut w = World::hall();
+    w.login(1);
+    let all = "Just write, everyone here can read it. Only for Anna: M Anna hello";
+    let sysop = "\nADD <name>, or ADD <name> permguest, user or admin. BAN, UNBAN <name>. USERS. NEWROOM <name>, or NEWROOM <name> private";
+    assert_eq!((w.dm(3, "H"), w.dm(1, "help")), (all.into(), format!("{all}{sysop}")));
+    w.dm(1, "NEWROOM Casa private");
+    w.dm(1, "ADD bob admin");
+    let rooms = "\nOther rooms: K lists them, C 3 goes to number 3";
+    assert_eq!((w.dm(3, "?"), w.dm(1, "H")), (all.into(), format!("{all}{rooms}{sysop}")));
+    assert_eq!(w.dm(2, "H"), format!("{all}{rooms}\nADD, BAN, UNBAN <name>. USERS"));
+    assert_eq!(w.dm(2, "USERS"), "Nobody to show.");
 }
 
 #[test]
@@ -1463,7 +1595,7 @@ fn guests_never_hear_of_a_private_room() {
     assert!(w.dm(3, "K").contains("3 Casa") && w.dm(3, "P").contains("Waiting"));
     // Whoever is thrown out loses it, the password doesn't help, and coming back
     // means as a guest
-    assert_eq!(w.dm(1, "BAN bob"), "Done.");
+    assert_eq!(w.dm(1, "BAN bob"), "Bob is banned.");
     join(&mut w, 2);
     w.sent.clear();
     w.dm(1, "C Casa");
@@ -1492,7 +1624,7 @@ fn a_room_can_become_private() {
     assert!(!w.dm(3, "K").contains("Net") && w.dm(2, "K").contains("Net"));
     // All of the help arrives
     let help = w.dm(1, "H");
-    assert!(help.starts_with("Just write") && help.ends_with(".S <name> guest who stays"), "{help}");
+    assert!(help.starts_with("Just write") && help.ends_with("NEWROOM <name> private"), "{help}");
     // Without any private room everybody starts in the Lobby
     let mut w = World::hall();
     w.login(1);
@@ -1512,7 +1644,7 @@ fn the_password_for_users_is_enough_to_join() {
     w.known.insert(6);
     join(&mut w, 6);
     assert!(to(&w, 6)[0].contains("REGISTER"));
-    assert!(w.dm(6, "REGISTER fay").starts_with("Welcome! Just write. H = help"));
+    assert!(w.dm(6, "REGISTER fay").starts_with("Welcome! Just write, everyone here can read it."));
     w.pass(HOUR);
     // A few recent posts, not everything there ever was
     let posts = |w: &World, n| to(w, n).iter().filter(|t| t.starts_with("1>post")).count();
@@ -1561,13 +1693,13 @@ fn accounts_of_guests_go_when_nobody_uses_them() {
     days(&mut w, 3);
     w.dm(1, "PING");
     let list = w.dm(1, "U");
-    assert_eq!(list, "alice sysop, 0d\nBob user, 62d\ncarol guest, 14d\nemil guest, stays, 62d\n");
+    assert_eq!(list, "alice sysop, 0d\nBob user, 62d\ncarol guest, 14d\nemil permguest, 62d\n");
     assert!(w.dm(1, "M dora Hello?").contains("Not sent") && !holds(&w, "Are you still there"));
     // Her posts stay, and nobody else can pass for her
     w.dm(1, "C Lobby");
     assert!(w.dm(1, "R").contains("dora") && w.dm(7, "REGISTER dora").contains("taken"));
     assert_eq!(w.dm(4, "N"), "New here? Write REGISTER and a name, like REGISTER anna");
-    assert!(w.dm(4, "REGISTER dora").contains("approve"));
+    assert!(w.dm(4, "REGISTER dora").contains("has to add you"));
     assert_eq!((w.dm(1, "V dora").as_str(), w.n.user_count), ("Done.", 6));
     // Using it is enough to keep it
     w.login(3);
@@ -1577,7 +1709,7 @@ fn accounts_of_guests_go_when_nobody_uses_them() {
         w.login(3);
     }
     assert!(w.dm(1, "U").contains("dora guest, 0d") && w.dm(1, "U").contains("carol guest, 0d"));
-    assert_eq!(w.dm(1, "U 99"), "No accounts there.");
+    assert_eq!(w.dm(1, "U 99"), "Nobody to show.");
 }
 
 #[test]
@@ -1590,9 +1722,9 @@ fn a_place_is_free_again_when_nothing_refers_to_it() {
     w.dm(4, "one post");
     days(&mut w, 61);
     // Emil never wrote, so somebody else gets his place, with nothing left of him
-    assert!(w.dm(6, "REGISTER fritz").contains("approve"));
+    assert!(w.dm(6, "REGISTER fritz").contains("has to add you"));
     assert_eq!((w.n.user_count, w.n.name(4)), (5, &b"fritz"[..]));
-    assert!(w.dm(7, "REGISTER gina").contains("approve"));
+    assert!(w.dm(7, "REGISTER gina").contains("has to add you"));
     assert_eq!((w.n.user_count, w.n.name(3)), (6, &b"dora"[..]));
     let mut w = w.restart();
     assert_eq!(w.dm(1, "P"), "Waiting: fritz gina");
@@ -1602,7 +1734,7 @@ fn a_place_is_free_again_when_nothing_refers_to_it() {
 fn eight_new_guests_a_day() {
     let mut w = casa();
     for n in 10..18 {
-        assert!(w.dm(n, &format!("REGISTER guest{n}")).contains("approve"));
+        assert!(w.dm(n, &format!("REGISTER guest{n}")).contains("has to add you"));
         w.pass(30 * 60_000);
     }
     let no = w.dm(18, "REGISTER guest18");
@@ -1614,7 +1746,7 @@ fn eight_new_guests_a_day() {
     let soon = w.dm(18, "REGISTER guest18");
     assert!(soon.contains("again in ") && !soon.contains(" h "), "{soon}");
     w.pass(12 * 60_000);
-    assert!(w.dm(18, "REGISTER guest18").contains("approve"));
+    assert!(w.dm(18, "REGISTER guest18").contains("has to add you"));
     assert!(w.dm(20, "REGISTER guest20").contains("Try again in "));
 }
 
@@ -1666,7 +1798,7 @@ fn tidying_keeps_what_accounts_are() {
             let now = n.users[i];
             assert_eq!((n.marks[i], now.flags, now.used, now.name), (marks[i], u.flags, u.used, u.name), "{i}");
         }
-        assert!((n.quarter, n.closed[2], n.closed[3], n.last_id) == (12, true, false, 2));
+        assert!((n.quarter, n.closed[2], n.closed[3], n.last_id) == (12, true, false, 3));
     }
     let mut w = w.restart();
     assert!(w.dm(1, "U").contains("carol guest, 3d"), "{}", w.dm(1, "U"));
@@ -1703,7 +1835,7 @@ fn a_log_from_before_there_were_users() {
     let old = include_bytes!("testdata/2026-12-29.log").to_vec();
     let mut w = World::room(Mem { data: old, power: None, flash: None });
     w.login(1);
-    assert_eq!(w.dm(1, "U"), "alice sysop, 0d\nBob guest, 0d\ncarol guest, 0d\ndora waiting, 0d\nevil banned, 0d\n");
+    assert_eq!(w.dm(1, "U"), "dora waiting, 0d\nalice sysop, 0d\nBob guest, 0d\ncarol guest, 0d\nevil banned, 0d\n");
     assert!(w.dm(2, "K").contains("3 Net") && w.dm(2, "M").contains("Bring a spoon"));
     let all = w.dm(1, "R");
     assert!(all.contains("Soup is on at six") && all.contains("On my way"), "{all}");
@@ -1726,7 +1858,7 @@ fn strangers_cannot_use_up_the_airtime() {
     // Nor can those who registered, but whom nobody approved
     let mut w = casa();
     for n in 10..18 {
-        assert!(w.dm(n, &format!("REGISTER guest{n}")).contains("approve"));
+        assert!(w.dm(n, &format!("REGISTER guest{n}")).contains("has to add you"));
     }
     w.pass(3 * HOUR);
     for i in 0..3 * 720u32 {
