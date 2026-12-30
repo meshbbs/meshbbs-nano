@@ -211,11 +211,11 @@ impl Node {
             Some(WRITE) => self.written(u, q, sent, now, disk, out),
             Some(READ) => self.read_to(u, q, disk, out),
             Some(WHO) => self.people(u, q, most, out),
-            Some(DAYS) => self.days(q, most, disk, out),
-            Some(SKETCH) => self.sketch(q, most, disk, out),
+            Some(DAYS) => self.days(u, q, most, disk, out),
+            Some(SKETCH) => self.sketch(u, q, most, disk, out),
             Some(KEY) => self.key(u, q, out),
             Some(HAND_IN) => self.hand_in(u, q, now, disk, out),
-            Some(LEAVE) => self.farewell(u, q, sent, disk, out),
+            Some(LEAVE) => self.farewell(u, q, sent, now, disk, out),
             _ => None,
         };
         if done.is_none() {
@@ -423,8 +423,26 @@ impl Node {
         if !self.save(disk, b'W', &[&[u], &typed.to_le_bytes(), &sent.to_le_bytes()]) {
             return (BROKEN, 0);
         }
-        let id = if report { self.tell_admins(self.main(u), text, now, disk) } else { self.keep(u, room, to, text, now, disk) };
-        let Some(id) = id else { return (if report { NOWHERE } else { BROKEN }, 0) };
+        let id = if report {
+            // With the same limits as any other private message
+            let mut last = Err(NOWHERE);
+            for i in (0..self.user_count).filter(|i| *i != d.from) {
+                if self.in_charge(i) {
+                    last = match last {
+                        _ if self.mail_full(u, i).is_none() => self.keep(u, MAIL, i, text, now, disk).ok_or(BROKEN).or(last),
+                        Err(NOWHERE) => Err(FULL),
+                        other => other,
+                    };
+                }
+            }
+            last
+        } else {
+            self.keep(u, room, to, text, now, disk).ok_or(BROKEN)
+        };
+        let id = match id {
+            Ok(id) => id,
+            Err(why) => return (why, 0),
+        };
         if let Some(w) = self.written.get_mut(self.written_next as usize % WRITTEN) {
             *w = (u, own, id);
         }
@@ -518,8 +536,8 @@ impl Node {
     }
 
     /// For each day, how many messages there are and all their fingerprints XORed.
-    fn days(&mut self, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
-        let room = q.u8()?;
+    fn days(&mut self, u: u8, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let room = q.u8().filter(|r| self.may_see(u, *r))?;
         let first = u16::from_le_bytes([q.u8()?, q.u8()?]) as u32;
         let which = u16::from_le_bytes([q.u8()?, q.u8()?]);
         // Apps ask this whenever somebody opens them, and to look it up takes long
@@ -558,8 +576,8 @@ impl Node {
     /// The same sketch as by Bitcoin's Minisketch with 32 bits: the sums of all odd
     /// powers of the fingerprints. Together with the sketch of somebody who has nearly
     /// the same, that gives exactly those that only one of the two has.
-    fn sketch(&self, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
-        let (room, from, to) = (q.u8()?, q.u32()?, q.u32()?);
+    fn sketch(&self, u: u8, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (room, from, to) = (q.u8().filter(|r| self.may_see(u, *r))?, q.u32()?, q.u32()?);
         // An app knows from the number of messages about how many it misses
         let wanted = q.u8().filter(|n| *n > 0).map_or(DIFFERENCES, |n| n as usize);
         let mut sums = [0u32; DIFFERENCES];
@@ -604,7 +622,7 @@ impl Node {
         let print = u32::from_le_bytes(fingerprint(date, text.get()));
         let mut there = false;
         let near = now.unix.saturating_sub(3 * DAY)..now.unix.saturating_add(3600);
-        let result = if self.logged(room, date..date.saturating_add(1), disk, |_, p| there |= p == print).is_none() || !self.may_see(u, room) {
+        let result = if !self.may_see(u, room) || self.logged(room, date..date.saturating_add(1), disk, |_, p| there |= p == print).is_none() {
             NOWHERE
         } else if there {
             KEPT
@@ -625,13 +643,17 @@ impl Node {
 impl Node {
     /// Whoever leaves takes their posts with them. The name has to be right, so that it
     /// can't happen by accident.
-    fn farewell(&mut self, u: u8, q: Reader, sent: u32, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+    fn farewell(&mut self, u: u8, q: Reader, sent: u32, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (account, name) = (self.main(u), clean(q.0));
+        let x = *self.users.get(u as usize)?;
+        // A recording must not throw out somebody who came back. The date is saved first, but
+        // it goes with the account when the chip is tidied, so an old one doesn't count either
+        let old = sent <= x.wrote.max(x.sent) || sent.saturating_add(3600) < now.unix;
         let result = if !self.name(account).eq_ignore_ascii_case(name.get().trim_ascii()) {
             FORBIDDEN
-        } else if self.users.get(u as usize).is_none_or(|x| sent <= x.wrote.max(x.sent)) {
+        } else if old {
             OLD
-        } else if self.leave(account, disk) {
+        } else if self.save(disk, b'W', &[&[u], &x.sent.to_le_bytes(), &sent.to_le_bytes()]) && self.leave(account, disk) {
             KEPT
         } else {
             BROKEN

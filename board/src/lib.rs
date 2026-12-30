@@ -130,7 +130,7 @@ const LOG_OFF: u8 = 3;
 /// Added to these for a channel that only users see.
 const LOG_PRIVATE: u8 = 4;
 /// So many messages deleted from channels to remember.
-const DELETED: usize = 16;
+const DELETED: usize = if MESSAGES > 2048 { 64 } else { 16 };
 /// So many channels besides #Public.
 const CHANNELS: usize = 4;
 /// The key of the channel that every MeshCore radio has from the start.
@@ -568,8 +568,9 @@ pub struct Node {
     /// The channels besides #Public: which room each one has, or 0, and its key.
     channels: [(u8, [u8; 16]); CHANNELS],
     /// Fingerprints of what was deleted from channels lately, with the date, so that no app
-    /// hands it in again.
+    /// hands it in again. In the order of deleting: the dates are what somebody's radio said.
     deleted: [(u32, u32); DELETED],
+    deleted_next: u8,
     /// Nobody is leaving. After a start that isn't sure.
     settled: bool,
     /// How many messages of the log are from each of 16 days, and their fingerprints XORed:
@@ -681,6 +682,7 @@ impl Node {
             log_count: [0; ROOMS],
             channels: [(0, [0; 16]); CHANNELS],
             deleted: [(0, 0); DELETED],
+            deleted_next: 0,
             settled: false,
             days: [(0, 0); 16],
             days_from: 0,
@@ -883,11 +885,14 @@ impl Node {
                 }
             }
             // A post, a deleted one, or just the last number
-            // Deleted from a channel: its date and fingerprint. The oldest one makes room
+            // Deleted from a channel: its date and fingerprint. The one deleted first makes room
             b'Z' => {
-                let (date, print) = (u32at(b, 0), u32at(b, 4));
-                if let Some(d) = self.deleted.iter_mut().min_by_key(|d| d.0).filter(|d| d.0 <= date) {
-                    *d = (date, print);
+                let one = (u32at(b, 0), u32at(b, 4));
+                if !self.deleted.contains(&one) {
+                    if let Some(d) = self.deleted.get_mut(self.deleted_next as usize % DELETED) {
+                        *d = one;
+                    }
+                    self.deleted_next = ((self.deleted_next as usize + 1) % DELETED) as u8;
                 }
             }
             b'P' | b'X' | b'N' => {
@@ -1172,8 +1177,11 @@ impl Node {
                 left -= size;
             }
         }
+        // The one deleted first comes first. They are all there already, so saving them
+        // doesn't change the list
         for i in 0..DELETED {
-            let Some((date, print)) = self.deleted.get(i).copied().filter(|d| d.0 > 0) else { continue };
+            let at = (self.deleted_next as usize + i) % DELETED;
+            let Some((date, print)) = self.deleted.get(at).copied().filter(|d| *d != (0, 0)) else { continue };
             ok &= self.save(new, b'Z', &[&date.to_le_bytes(), &print.to_le_bytes()]);
         }
         for i in 0..self.message_count as usize {
@@ -1429,18 +1437,15 @@ impl Node {
     /// Tell those in charge that somebody wants to join: as mail, so it reaches
     /// them also if they are away right now.
     fn request(&mut self, u: u8, now: Now, disk: &mut impl Disk) {
-        self.tell_admins(u, REQUEST, now, disk);
-    }
-
-    /// A private message to each of those in charge. Returns the number of the last one.
-    fn tell_admins(&mut self, from: u8, text: &[u8], now: Now, disk: &mut impl Disk) -> Option<u32> {
-        let mut last = None;
         for i in 0..self.user_count {
-            if i != from && self.users.get(i as usize).is_some_and(|x| x.level >= ADMIN && !x.clash && !x.is(GONE) && x.of == 0) {
-                last = self.keep(from, MAIL, i, text, now, disk).or(last);
+            if self.in_charge(i) {
+                self.keep(u, MAIL, i, REQUEST, now, disk);
             }
         }
-        last
+    }
+
+    fn in_charge(&self, i: u8) -> bool {
+        self.users.get(i as usize).is_some_and(|x| x.level >= ADMIN && !x.clash && !x.is(GONE) && x.of == 0)
     }
 
     /// Somebody decided, or nobody did for a week. Nobody else has to hear about it
@@ -2020,7 +2025,7 @@ impl Node {
 
     /// This was on a channel, and somebody deleted it.
     fn was_deleted(&self, date: u32, text: &[u8]) -> bool {
-        self.deleted.contains(&(date, u32::from_le_bytes(sync::fingerprint(date, text)))) && date > 0
+        self.deleted.contains(&(date, u32::from_le_bytes(sync::fingerprint(date, text))))
     }
 
     fn log_room(&self) -> Option<u8> {
@@ -2338,7 +2343,7 @@ impl Node {
         while !self.settled {
             let before = self.log_end;
             self.clear_out(disk, MESSAGES);
-            if self.log_end == before {
+            if !self.settled && self.log_end == before {
                 r.put(b"That could not be kept. Please try again later.");
                 return;
             }
@@ -3119,7 +3124,9 @@ impl Node {
             disk.read(m.at, &mut rec);
             let body = rec.get(3..).and_then(|b| b.get(..m.len as usize)).unwrap_or(&[]);
             let print = sync::fingerprint(u32at(body, 7), body.get(11..).unwrap_or(&[]));
-            self.save(disk, b'Z', &[&u32at(body, 7).to_le_bytes(), &print]);
+            if !self.save(disk, b'Z', &[&u32at(body, 7).to_le_bytes(), &print]) {
+                return false;
+            }
         }
         self.save(disk, b'X', &[&m.id.to_le_bytes()]) && wipe(disk, m.at) && disk.forget()
     }

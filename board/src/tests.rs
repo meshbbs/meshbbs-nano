@@ -4213,3 +4213,143 @@ fn a_report_reaches_those_in_charge() {
     w.pass(HOUR);
     assert!(w.sent.iter().any(|s| s.1 == 1 && s.3.contains("Report of #12")) && w.sent.iter().any(|s| s.1 == 3 && s.3.contains("Report of #12")));
 }
+
+/// Whatever a guest asks about a private channel or room, it is as if it didn't exist.
+#[test]
+fn no_question_tells_guests_about_what_is_private() {
+    let mut w = casa();
+    assert!(w.n.set_channel(b"boat", Some(&[7; 16]), true, &mut w.disk));
+    let (boat, now) = (w.n.channel(1).unwrap().0, w.now);
+    let casa = (0..ROOMS as u8).find(|r| w.n.room_name(*r) == b"Casa").unwrap();
+    assert!(w.n.heard(boat, now.unix, b"Bob: hello", now, &mut w.disk));
+    w.dm(2, "Only for us");
+    let print = crate::sync::fingerprint(now.unix, b"Bob: hello");
+    let ids: Vec<(u8, u32)> = w.n.all().map(|m| (m.room, m.id)).collect();
+    let day = ((now.unix / 86_400) as u16).to_le_bytes();
+    let (from, to) = ((now.unix - 9).to_le_bytes(), (now.unix + 9).to_le_bytes());
+    let about = |room: u8| -> Vec<Vec<u8>> {
+        let id = ids.iter().find(|m| m.0 == room).map_or(9_999, |m| m.1);
+        vec![
+            [&[2, room, 1][..], &var(0), &[0]].concat(),
+            [&[2, room, 4][..], &var(0), &[0]].concat(),
+            [&[2, room, 9][..], &var(0), &[1], &print].concat(),
+            [&[3][..], &var(id), &[0]].concat(),
+            [&[4, room, 0][..], &77u32.to_le_bytes(), b"hello"].concat(),
+            [&[5, room][..], &var(id)].concat(),
+            [&[7, room][..], &day, &[1, 0]].concat(),
+            [&[8, room][..], &from, &to].concat(),
+            [&[8, room][..], &from, &to, &[5]].concat(),
+            vec![9, room],
+            [&[10, room][..], &now.unix.to_le_bytes(), b"Bob: hello"].concat(),
+        ]
+    };
+    for room in [boat, casa] {
+        for (real, none) in about(room).into_iter().zip(about(ROOMS as u8 - 1)) {
+            // A user asks first: what the board remembers from that is not for guests either
+            let user = asks(&mut w, 2, &real, 156).0;
+            let (guest, nothing) = (asks(&mut w, 3, &real, 156).0, asks(&mut w, 3, &none, 156).0);
+            assert_eq!(guest, nothing, "{real:?}");
+            assert!(user != guest || (room == casa && real[0] > 6) || (room == boat && real[0] == 4), "{real:?} {user:?}");
+        }
+    }
+    assert!(!rooms(&mut w, 3).iter().any(|r| r.0 == boat || r.0 == casa));
+}
+
+/// The dates on a channel are whatever somebody's radio says, also years ahead.
+#[test]
+fn many_deleted_ones_stay_deleted() {
+    let mut w = casa();
+    assert!(w.n.set_channel(b"boat", Some(&[7; 16]), true, &mut w.disk));
+    let (boat, start) = (w.n.channel(1).unwrap().0, w.now);
+    // More than there is space for, and the first ones claim to be from the future
+    let date = |i: usize| if i < DELETED { u32::MAX - i as u32 } else { start.unix + i as u32 };
+    let text = |i: usize| format!("Bob: nasty {i}");
+    let mut first = 0;
+    for i in 0..DELETED + DELETED / 2 {
+        let now = Now { ms: start.ms + (i as u64 / 50) * HOUR, ..start };
+        assert!(w.n.heard(boat, date(i), text(i).as_bytes(), now, &mut w.disk));
+        let m = *w.n.all().find(|m| m.from == HEARD).unwrap();
+        assert!(w.n.erase(&m, &mut w.disk));
+        first = (i + 1).saturating_sub(DELETED);
+        for n in 0..=i {
+            assert_eq!(w.n.was_deleted(date(n), text(n).as_bytes()), n >= first, "{n} of {i}");
+        }
+        // Tidying again and again, or a restart, changes nothing about that
+        if i % 7 == 0 {
+            let mut new = Mem::default();
+            let before = w.n.deleted;
+            assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX) && w.n.deleted == before);
+            w.disk = new;
+        }
+        if i % 5 == 0 {
+            w = World::room(w.disk);
+        }
+    }
+    assert_eq!(first, DELETED / 2);
+}
+
+/// Reports go to the admins' mailboxes, and those have limits.
+#[test]
+fn reports_cannot_fill_the_board() {
+    let mut w = casa();
+    w.dm(1, "ADD carol admin");
+    let report = |w: &mut World, who: u8, own: u32| {
+        w.now.unix += 5;
+        w.n.calls = [0; USERS + 1];
+        let mut a = asks(w, who, &[&[4, MAIL, NOBODY][..], &own.to_le_bytes(), format!("Report {own}").as_bytes()].concat(), 156);
+        (a.u8(), a.u8())
+    };
+    // From a guest
+    w.dm(4, "REGISTER dora");
+    w.dm(1, "ADD dora");
+    let kept = (0..200).filter(|i| report(&mut w, 4, *i) == (4, 0)).count();
+    assert_eq!((kept, report(&mut w, 4, 999)), (GUEST_MAILS / 2, (4, 2)));
+    // And from a user: it ends when both mailboxes are full
+    let kept = (1_000..1_000 + 2 * MAILBOX as u32).filter(|i| report(&mut w, 2, *i) == (4, 0)).count();
+    assert!(kept < MAILBOX && w.n.mails_to(0) <= MAILBOX && w.n.mails_to(2) <= MAILBOX, "{kept}");
+    assert_eq!(report(&mut w, 2, 9_999), (4, 2));
+    // Nobody in charge writes to themselves
+    let to_carol = w.n.mails_to(2);
+    report(&mut w, 1, 5);
+    assert!(w.n.mails_to(2) <= to_carol + 1 && !w.n.all().any(|m| m.room == MAIL && m.from == 0 && m.to == 0));
+}
+
+/// Somebody recorded the goodbye, and the account came back later.
+#[test]
+fn a_recorded_goodbye_throws_nobody_out() {
+    let mut w = casa();
+    w.pass(HOUR);
+    let sent = w.now.unix;
+    let ask = |w: &mut World, sent: u32| {
+        let mut out = Buf::new();
+        (w.n.air, w.n.asked) = (HALL_AIR_MAX, [0; USERS]);
+        w.n.ask(&[2; 32], &crate::sync::Question { text: b"\x0cbob", sent, most: 156 }, w.now, &mut w.disk, &mut out).then(|| out.get().to_vec())
+    };
+    let back = |w: &mut World| {
+        let mut r = Answer::new();
+        let now = w.now;
+        w.n.register(&[2; 32], b"bob", now, &mut w.disk, &mut r);
+        w.n.settle(1, &mut w.disk);   // as ADD does
+        assert!(w.n.save(&mut w.disk, b'L', &[&[1, MEMBER]]) && w.n.named(b"bob") == Some(1));
+    };
+    assert_eq!(ask(&mut w, sent), Some(vec![12, 0]));
+    // At once, although the clock of the phone is behind the one of the radio
+    back(&mut w);
+    assert!(w.n.users[1].sent < sent && w.n.users[1].wrote == sent);
+    assert_eq!(ask(&mut w, sent), Some(vec![12, 6]));
+    // And when everything about the old account is gone
+    assert_eq!(ask(&mut w, sent + 1), Some(vec![12, 0]));
+    w.pass(HOUR + 60_000);
+    let mut new = Mem::default();
+    assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+    (w.n, w.disk) = (Box::new(Node::new()), new);
+    w.n.boot(&mut w.disk, 7);
+    back(&mut w);
+    assert_eq!((w.n.users[1].sent, w.n.users[1].wrote), (0, 0));
+    assert_eq!(ask(&mut w, sent + 1), Some(vec![12, 6]));
+    let today = w.now.unix;
+    // Nor one from before they registered again, if that was just now
+    let typed = |w: &mut World, date: u32| w.n.save(&mut w.disk, b'W', &[&[1], &date.to_le_bytes(), &[0; 4]]);
+    assert!(typed(&mut w, today + 10) && ask(&mut w, today + 5) == Some(vec![12, 6]) && typed(&mut w, today - 1));
+    assert_eq!(ask(&mut w, today), Some(vec![12, 0]), "but the real one works");
+}
