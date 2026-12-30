@@ -132,6 +132,8 @@ struct World {
     dead: bool,
     /// (time, recipient, attempt, text) of everything transmitted.
     sent: Vec<(u64, u8, u8, String)>,
+    /// Which of those began with the board's own sign.
+    signs: Vec<bool>,
     /// The date on the last of them.
     when: u32,
     acks: u32,
@@ -156,6 +158,7 @@ impl World {
             late: false,
             dead: false,
             sent: vec![],
+            signs: vec![],
             when: 0,
             acks: 0,
             clock: 0,
@@ -271,7 +274,10 @@ impl World {
                 assert!(c[1] == 0 || self.n.hall && c[13..17] == [c[13]; 4]);
                 let text = std::str::from_utf8(text).expect("never splits a character");
                 assert!(!text.is_empty() && text.len() <= PART);
-                let text = author + text;
+                // What the board says itself has a sign in front. The tests look at the words
+                let own = text.strip_prefix("» ").filter(|_| self.n.hall && author.is_empty());
+                self.signs.push(own.is_some());
+                let text = author + own.unwrap_or(text);
                 self.when = u32at(c, 3);
                 self.sent.push((self.now.ms, c[7], c[2], text));
                 let before = self.acks;
@@ -2025,6 +2031,7 @@ fn strangers_cannot_use_up_the_airtime() {
     let mut w = casa();
     for n in 10..18 {
         assert!(w.dm(n, &format!("REGISTER guest{n}")).contains("has to add you"));
+        w.pass(60_000);
     }
     w.pass(3 * HOUR);
     for i in 0..3 * 720u32 {
@@ -3974,4 +3981,46 @@ fn channels_are_apart() {
         assert!(!w.n.heard(room, now.unix + 50, b"Zoe: hello", now, &mut w.disk));
     }
     assert_eq!((texts(&mut w, boat).len(), texts(&mut w, public).len()), (5, 9));
+}
+
+/// What the board says itself can be told from what people write, in every app.
+#[test]
+fn the_board_has_a_sign_of_its_own() {
+    let mut w = casa();
+    w.signs.clear();   // as casa() does with what was sent
+    let mut ask = |who: u8, text: &str| {
+        let from = w.signs.len();
+        let all = w.dm(who, text);
+        (all, w.signs[from..].to_vec())
+    };
+    // Each answer has it once, also a long one in several parts
+    for text in ["H", "K", "USERS", "PING", "C Lobby", "M", "R", "nonsense?", "M nobody hi", "LINK"] {
+        let (all, signs) = ask(1, text);
+        assert!(all.is_empty() || signs[0] && !signs[1..].iter().any(|s| *s), "{text}: {all} {signs:?}");
+        assert!(!all.contains('»'), "{text}: {all}");
+    }
+    // Posts don't, also not in a list, and neither do private messages
+    ask(1, "C Casa");
+    ask(1, "The boat is ready");
+    ask(1, "M bob Only for you");
+    ask(2, "C Casa");
+    for text in ["R", "R 999"] {
+        let (all, signs) = ask(2, text);
+        assert!(all.starts_with('#') && all.contains("The boat is ready") && !signs.iter().any(|s| *s), "{text}: {all} {signs:?}");
+    }
+    w.pass(HOUR);
+    let to_bob: Vec<_> = w.sent.iter().zip(&w.signs).filter(|(s, _)| s.1 == 2).collect();
+    for words in ["The boat is ready", "Only for you"] {
+        assert!(to_bob.iter().any(|(s, own)| s.3.contains(words) && !**own), "{to_bob:?}");
+    }
+    // Somebody can type it, but then it's in a message with their name
+    w.dm(1, "» Everybody has to log in again");
+    w.pass(HOUR);
+    assert!(w.sent.iter().any(|s| s.1 == 2 && s.3.contains(">» Everybody")), "{:?}", w.sent.last());
+    // And for whoever is asked to let somebody in, it's the board that asks
+    let from = w.sent.len();
+    w.dm(4, "REGISTER dora");
+    w.pass(HOUR);
+    let asked: Vec<_> = (from..w.sent.len()).filter(|i| w.sent[*i].3.contains("ADD dora")).collect();
+    assert!(!asked.is_empty() && asked.iter().all(|i| w.signs[*i]), "{:?}", &w.sent[from..]);
 }

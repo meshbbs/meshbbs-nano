@@ -44,6 +44,8 @@ pub use size::*;
 const QUEUE: usize = 12;
 const PART: usize = 150;
 const REPLY: usize = PART * 3;
+/// In front of what the board says itself, so that it stands out in every app.
+const OWN: &[u8] = "» ".as_bytes();
 /// An answer while it is written. Whoever calls the board has the space for it, because
 /// some radios have only 4 KB of stack for everything.
 pub type Answer = Buf<REPLY>;
@@ -1627,6 +1629,7 @@ impl Node {
             let mut from = m.from;
             if words == REQUEST && self.users.get(from as usize).is_some_and(|x| x.level == WAITING) {
                 from = NOBODY;
+                text.put(OWN);
                 text.put(self.name(m.from));
                 text.put(b" ");
                 text.put(words);
@@ -2203,8 +2206,12 @@ impl Node {
         if self.hall() && !member && self.air < HALL_AIR_MAX / 2 {
             return;
         }
+        // In a room, what the board says itself stands between what people wrote. Nothing in
+        // front of posts, also not if somebody asked for a list of them: "#15 Bob: ..."
+        let list = text.first() == Some(&b'#') && text.get(1).is_some_and(|c| c.is_ascii_digit());
+        let mut sign: &[u8] = if self.hall() && about.from == NOBODY && !list && !text.starts_with(OWN) { OWN } else { b"" };
         while !text.is_empty() {
-            let mut end = text.len().min(PART);
+            let mut end = text.len().min(PART - sign.len());
             // Not inside a character
             while end > 0 && end < text.len() && byte(text, end) & 0xC0 == 0x80 {
                 end -= 1;
@@ -2214,7 +2221,9 @@ impl Node {
             let Some(q) = self.queue.get_mut(slot) else { return };
             q.to = *to;
             q.text.clear();
+            q.text.put(sign);
             q.text.put(part);
+            sign = b"";
             (q.user, q.room, q.report) = (about.user, about.room, about.report);
             (q.from, q.at) = (about.from, about.at);
             q.more = !rest.is_empty();
