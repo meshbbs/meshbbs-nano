@@ -578,17 +578,14 @@ const _: () = assert!(USERS <= 250 && ADMIN < 16);
 
 /// Tells one message from another in four bytes. Never 0.
 pub fn fingerprint(date: u32, text: &[u8]) -> [u8; 4] {
-    let mut all = Buf::<260>::new();
-    all.put(&date.to_le_bytes());
-    all.put(text);
-    let hash = sha256(all.get());
+    let hash = sha256(&[&date.to_le_bytes(), text]);
     let mut four = [0; 4];
     copy(&mut four, &hash);
     if four == [0; 4] { [1, 0, 0, 0] } else { four }
 }
 
-/// For at most 260 bytes, which is all the board needs.
-pub fn sha256(data: &[u8]) -> [u8; 32] {
+/// Of all parts together. Without a copy of them, because this runs deep down on a small stack.
+pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74,
         0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d,
@@ -598,19 +595,19 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     ];
     let mut h = [0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
     // A one after the data, zeros, and its length in bits at the end of a block
-    let mut all = [0u8; 320];
-    copy(&mut all, data);
-    if let Some(b) = all.get_mut(data.len()) {
-        *b = 0x80;
-    }
-    let end = (data.len() + 9).next_multiple_of(64).min(all.len());
-    if let Some(b) = all.get_mut(end - 4..end) {
-        copy(b, &(data.len() as u32 * 8).to_be_bytes());
-    }
-    for block in all.get(..end).unwrap_or(&[]).as_chunks::<64>().0 {
+    let len = parts.iter().fold(0u32, |n, p| n.wrapping_add(p.len() as u32));
+    let mut bytes = parts.iter().copied().flatten().copied().chain([0x80]);
+    let blocks = len.wrapping_add(8) / 64 + 1;
+    for block in 1..=blocks {
         let mut w = [0u32; 16];
-        for (x, b) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-            *x = u32::from_be_bytes(*b);
+        for x in &mut w {
+            for _ in 0..4 {
+                *x = *x << 8 | bytes.next().unwrap_or(0) as u32;
+            }
+        }
+        if block == blocks {
+            let [.., last] = &mut w;
+            *last = len.wrapping_mul(8);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut i] = h;
         for k in K {

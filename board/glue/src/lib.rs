@@ -5,7 +5,7 @@
 #![no_std]
 
 use core::ptr::addr_of_mut;
-use board::{sync::Question, Buf, Node, Now, Role};
+use board::{sync::Question, Answer, Buf, Node, Now, Role};
 
 /// If any code path could panic, linking fails on this name.
 #[panic_handler]
@@ -25,6 +25,7 @@ static mut NODE: Node = Node::new();
 static mut PLACE: *mut Node = core::ptr::null_mut();
 static mut IN: [u8; INPUT] = [0; INPUT];
 static mut OUT: Buf<512> = Buf::new();
+static mut ANSWER: Answer = Buf::new();
 static mut WAIT: u32 = 0;
 
 /// SAFETY: single-threaded, and no function here calls another.
@@ -65,7 +66,7 @@ pub extern "C" fn bbs_receive(len: u32, ms: u64, unix: u32) -> u32 {
     let out = the!(OUT);
     out.clear();
     let data = the!(IN).get(..len as usize).unwrap_or(&[]);
-    node().receive(data, Now { ms, unix }, disk(), out);
+    node().receive(data, Now { ms, unix }, disk(), out, the!(ANSWER));
     out.get().len() as u32
 }
 

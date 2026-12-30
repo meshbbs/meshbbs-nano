@@ -44,7 +44,7 @@ fn main() {
             Ok(0) => return,
             Ok(n) => {
                 let mut out = Buf::new();
-                node.receive(&buf[..n], now(), &mut disk, &mut out);
+                node.receive(&buf[..n], now(), &mut disk, &mut out, &mut Buf::new());
                 port.write_all(out.get()).unwrap();
             }
             Err(_) => quiet = true,

@@ -44,6 +44,9 @@ pub use size::*;
 const QUEUE: usize = 12;
 const PART: usize = 150;
 const REPLY: usize = PART * 3;
+/// An answer while it is written. Whoever calls the board has the space for it, because
+/// some radios have only 4 KB of stack for everything.
+pub type Answer = Buf<REPLY>;
 /// Airtime saved up at most, in ms. Refills at 2.5%, so no hour exceeds 5%.
 const AIR_MAX: u32 = 90_000;
 const AIR_REFILL: u64 = 40;
@@ -1136,7 +1139,7 @@ impl Node {
     // Bytes from the radio
 
     /// Feed received bytes. Commands for the radio are added to `out`.
-    pub fn receive(&mut self, data: &[u8], now: Now, disk: &mut impl Disk, out: &mut Buf<512>) {
+    pub fn receive(&mut self, data: &[u8], now: Now, disk: &mut impl Disk, out: &mut Buf<512>, r: &mut Answer) {
         let now = self.dated(now);
         for &b in data {
             match self.state {
@@ -1154,8 +1157,10 @@ impl Node {
                     self.frame.put(&[b]);
                     if self.frame.n >= self.want {
                         self.state = 0;
-                        let f = core::mem::take(&mut self.frame);
-                        self.handle(f.get(), now, disk);
+                        // Not take(), which needs the space of two on the stack
+                        let mut f = Buf::new();
+                        core::mem::swap(&mut f, &mut self.frame);
+                        self.handle(f.get(), now, disk, r);
                         self.pump(now, disk, out);
                     }
                 }
@@ -1592,7 +1597,7 @@ impl Node {
         more && self.waiting > 0
     }
 
-    fn handle(&mut self, f: &[u8], now: Now, disk: &mut impl Disk) {
+    fn handle(&mut self, f: &[u8], now: Now, disk: &mut impl Disk, r: &mut Answer) {
         let code = byte(f, 0);
         match code {
             0x82 => {
@@ -1635,10 +1640,11 @@ impl Node {
                 self.due = now.ms + 5_000;
             }
             (CONTACTS, _) => {
-                let held = core::mem::take(&mut self.held);
+                let mut held = Buf::new();
+                core::mem::swap(&mut held, &mut self.held);
                 if self.held_matches == 1 {
                     let key = self.held_key;
-                    self.message(&key, None, held.get(), now, disk);
+                    self.message(&key, None, held.get(), now, disk, r);
                 }
             }
             (START, 5) => {
@@ -1664,7 +1670,7 @@ impl Node {
             }
             (SYNC, 7 | 16) => {
                 self.todo |= SYNC;
-                self.incoming(f.get(if code == 16 { 4 } else { 1 }..).unwrap_or(&[]), now, disk);
+                self.incoming(f.get(if code == 16 { 4 } else { 1 }..).unwrap_or(&[]), now, disk, r);
             }
             (SYNC, 8 | 17 | 27) => self.todo |= SYNC,
             _ => {}
@@ -1960,7 +1966,7 @@ impl Node {
     }
 
     /// Message layout: key prefix (6), path, type, time (4), text.
-    fn incoming(&mut self, m: &[u8], now: Now, disk: &mut impl Disk) {
+    fn incoming(&mut self, m: &[u8], now: Now, disk: &mut impl Disk, r: &mut Answer) {
         let id = hash(self.seed, &[m.get(..6).unwrap_or(&[]), m.get(8..).unwrap_or(&[])]);
         if m.len() <= 12 || byte(m, 7) != 0 || self.seen.contains(&id) {
             return;
@@ -1974,7 +1980,7 @@ impl Node {
             Some((_, u)) if u.clash || u.level == BANNED => {}
             Some((i, u)) => {
                 let key = u.key;
-                self.message(&key, Some(i), m, now, disk);
+                self.message(&key, Some(i), m, now, disk, r);
             }
             None => {
                 self.held.clear();
@@ -1986,11 +1992,11 @@ impl Node {
 
     // Commands
 
-    fn message(&mut self, key: &[u8; 32], who: Option<u8>, m: &[u8], now: Now, disk: &mut impl Disk) {
+    fn message(&mut self, key: &[u8; 32], who: Option<u8>, m: &[u8], now: Now, disk: &mut impl Disk, r: &mut Answer) {
         let text = clean(m.get(12..).unwrap_or(&[]));
         let text = text.get().trim_ascii();
         let (verb, arg) = word(text.strip_prefix(b"!").unwrap_or(text));
-        let mut r = Buf::<REPLY>::new();
+        r.clear();
         let (mut room, mut read) = (LOBBY, 0);
         let mut report = false;
         let is = |w: &[u8]| arg.is_empty() && verb.eq_ignore_ascii_case(w);
@@ -2023,13 +2029,13 @@ impl Node {
             }
         } else if is(b"MESH") {
             report = true;
-            self.summary(now, &mut r);
+            self.summary(now, r);
         } else if let Some(u) = who {
-            (room, read) = self.member(u, text, now, disk, &mut r);
+            (room, read) = self.member(u, text, now, disk, r);
         } else if verb.eq_ignore_ascii_case(b"REGISTER") {
-            self.register(key, arg, now, disk, &mut r);
+            self.register(key, arg, now, disk, r);
         } else if self.hall() && verb.eq_ignore_ascii_case(b"LINK") {
-            self.link(key, arg, disk, &mut r);
+            self.link(key, arg, disk, r);
         } else {
             self.welcome(key);
         }
@@ -2102,7 +2108,7 @@ impl Node {
             .map(|i| i as u8)
     }
 
-    fn register(&mut self, key: &[u8; 32], name: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+    fn register(&mut self, key: &[u8; 32], name: &[u8], now: Now, disk: &mut impl Disk, r: &mut Answer) {
         let fine = (3..=12).contains(&name.len())
             && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_');
         let waiting = self.users.iter().filter(|u| u.level == WAITING).count();
@@ -2207,32 +2213,35 @@ impl Node {
     }
 
     /// Adds one message to the reply. False if it doesn't fit.
-    fn show(&self, m: &Message, now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> bool {
+    fn show(&self, m: &Message, now: Now, disk: &mut impl Disk, r: &mut Answer) -> bool {
         let mut rec = [0u8; 260];
         disk.read(m.at, &mut rec);
         let len = byte(&rec, 1) as usize;
         let body = rec.get(3..).and_then(|b| b.get(..len)).unwrap_or(&[]);
-        let mut line = Buf::<220>::new();
-        line.put(b"#");
-        line.num(m.id);
-        line.put(b" ");
+        // All of it or nothing
+        let start = r.n;
+        r.put(b"#");
+        r.num(m.id);
+        r.put(b" ");
         if m.from != HEARD {
-            line.put(self.name(m.from));
-            line.put(b" ");
+            r.put(self.name(m.from));
+            r.put(b" ");
         }
-        line.ago(now.unix.saturating_sub(u32at(body, 7)));
-        line.put(b": ");
-        line.put(body.get(11..).unwrap_or(&[]));
-        line.put(b"\n");
+        r.ago(now.unix.saturating_sub(u32at(body, 7)));
+        r.put(b": ");
+        let fits = r.put(body.get(11..).unwrap_or(&[])) && r.put(b"\n") && r.n + 16 <= REPLY;
+        if !fits {
+            r.n = start;
+        }
         // Keep space for the "more" hint
-        r.n + line.n + 16 <= REPLY && r.put(line.get())
+        fits
     }
 
     /// What a member writes is a post, unless it is exactly a command: "K" lists
     /// the rooms, "K thanks" is for everyone. An exclamation mark may come first.
     ///
     /// Returns the room and the message to mark as read once this reply arrives.
-    fn member(&mut self, u: u8, text: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> (u8, u32) {
+    fn member(&mut self, u: u8, text: &[u8], now: Now, disk: &mut impl Disk, r: &mut Answer) -> (u8, u32) {
         let Some(&User { level, room, .. }) = self.users.get(u as usize) else { return (0, 0) };
         let me = self.main(u);
         let (verb, arg) = word(text.strip_prefix(b"!").unwrap_or(text));
@@ -2429,7 +2438,7 @@ impl Node {
     }
 
     /// Where messages come by themselves there isn't much to know.
-    fn help(&self, u: u8, level: u8, r: &mut Buf<REPLY>) {
+    fn help(&self, u: u8, level: u8, r: &mut Answer) {
         r.put(b"Available cmds: M, R, D, ");
         let theirs = |i: &u8| *i != MAIL && !self.room_name(*i).is_empty() && self.may_see(u, *i);
         if (0..ROOMS as u8).filter(theirs).count() > 1 {
@@ -2468,7 +2477,7 @@ impl Node {
         !rest.contains(&b' ') && self.find(name).is_some()
     }
 
-    fn nobody(name: &[u8], r: &mut Buf<REPLY>) {
+    fn nobody(name: &[u8], r: &mut Answer) {
         // It may have been meant as a post
         r.put(b"Not sent: nobody here is called ");
         r.put(name);
@@ -2476,7 +2485,7 @@ impl Node {
     }
 
     /// Let somebody in, or change what they are. It says what it did, or why not.
-    fn add(&mut self, arg: &[u8], by: u8, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+    fn add(&mut self, arg: &[u8], by: u8, disk: &mut impl Disk, r: &mut Answer) {
         let (name, what) = word(arg);
         let Some((p, x)) = self.find(name).and_then(|p| self.users.get(p as usize).map(|x| (p, *x))) else {
             return Self::nobody(name, r);
@@ -2530,7 +2539,7 @@ impl Node {
         });
     }
 
-    fn ban(&mut self, name: &[u8], ban: bool, by: u8, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+    fn ban(&mut self, name: &[u8], ban: bool, by: u8, disk: &mut impl Disk, r: &mut Answer) {
         let Some((p, level)) = self.find(name).map(|p| (p, self.rank(p))) else {
             return Self::nobody(name, r);
         };
@@ -2552,11 +2561,11 @@ impl Node {
         let mut all = Buf::<96>::new();
         all.put(&self.noise);
         all.put(noise.get(..noise.len().min(64)).unwrap_or(&[]));
-        self.noise = sync::sha256(all.get());
+        self.noise = sync::sha256(&[all.get()]);
     }
 
     /// A code with which one more radio gets this account, and which ones it has.
-    fn give_code(&mut self, account: u8, by: u8, r: &mut Buf<REPLY>) {
+    fn give_code(&mut self, account: u8, by: u8, r: &mut Answer) {
         let most = if self.trusted(account) { RADIOS } else { GUEST_RADIOS };
         let count = self.radios(account).count();
         if self.users.get(account as usize).is_none_or(|x| x.level < MEMBER) {
@@ -2568,7 +2577,7 @@ impl Node {
             let mut all = Buf::<40>::new();
             all.put(&self.noise);
             all.put(&self.seed.to_le_bytes());
-            let code = u32at(&sync::sha256(all.get()), 0) % 900_000 + 100_000;
+            let code = u32at(&sync::sha256(&[all.get()]), 0) % 900_000 + 100_000;
             self.mix(b"next");
             let (minute, id) = (self.minute, account + 1);
             let same = self.codes.iter().position(|c| c.0 == id);
@@ -2609,7 +2618,7 @@ impl Node {
     }
 
     /// "anna 482177" from a radio without an account.
-    fn link(&mut self, key: &[u8; 32], arg: &[u8], disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+    fn link(&mut self, key: &[u8; 32], arg: &[u8], disk: &mut impl Disk, r: &mut Answer) {
         let (name, code) = word(arg);
         let account = self.find(name).filter(|a| self.users.get(*a as usize).is_some_and(|x| x.level >= MEMBER));
         let minute = self.minute;
@@ -2661,7 +2670,7 @@ impl Node {
     }
 
     /// This radio leaves its account, or the one with this number on the list.
-    fn unlink(&mut self, by: u8, number: Option<u32>, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+    fn unlink(&mut self, by: u8, number: Option<u32>, disk: &mut impl Disk, r: &mut Answer) {
         let account = self.main(by);
         let which = match number {
             Some(n) => (n as usize).checked_sub(1).and_then(|n| self.radios(account).nth(n)),
@@ -2699,7 +2708,7 @@ impl Node {
     }
 
     /// "garden", or "family private".
-    fn new_room(&mut self, arg: &[u8], disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+    fn new_room(&mut self, arg: &[u8], disk: &mut impl Disk, r: &mut Answer) {
         let last = arg.iter().rposition(|c| *c == b' ').and_then(|at| arg.split_at_checked(at));
         let private = last.map(|(name, w)| (name.trim_ascii(), w.trim_ascii())).filter(|(_, w)| w.eq_ignore_ascii_case(b"private"));
         let name = private.map_or(arg, |(name, _)| name);
@@ -2728,7 +2737,7 @@ impl Node {
 
     /// Who is waiting, and then everybody else, from this number on and as many as
     /// fit. Admins see those they can do something about.
-    fn list(&self, first: u32, by: u8, r: &mut Buf<REPLY>) {
+    fn list(&self, first: u32, by: u8, r: &mut Answer) {
         let all = || self.users.iter().enumerate().take(self.user_count as usize).filter(|(_, u)| !u.is(GONE) && u.of == 0);
         let waiting = all().filter(|(_, u)| u.level == WAITING);
         let others = all().filter(|(_, u)| u.level != WAITING && (by >= SYSOP || u.level == BANNED));
@@ -2757,7 +2766,7 @@ impl Node {
         }
     }
 
-    fn mail(&mut self, u: u8, arg: &[u8], now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+    fn mail(&mut self, u: u8, arg: &[u8], now: Now, disk: &mut impl Disk, r: &mut Answer) {
         let (name, text) = word(arg);
         let Some(to) = self.find(name) else {
             r.put(b"Not sent: nobody here has that name.");
@@ -2777,7 +2786,7 @@ impl Node {
     }
 
     /// New mail, or if there is none, the latest again.
-    fn read_mail(&self, u: u8, now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> u32 {
+    fn read_mail(&self, u: u8, now: Now, disk: &mut impl Disk, r: &mut Answer) -> u32 {
         let count = self.mails_to(self.main(u));
         if count >= MAILBOX - 30 {
             r.put(b"Mailbox nearly full: ");
@@ -2795,7 +2804,7 @@ impl Node {
     }
 
     /// Adds the last few messages up to this one, as many as fit.
-    fn look_back(&self, u: u8, room: u8, from: u32, now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) {
+    fn look_back(&self, u: u8, room: u8, from: u32, now: Now, disk: &mut impl Disk, r: &mut Answer) {
         let start = r.n;
         let count = self.in_room(u, room).filter(|m| m.id <= from).count();
         for n in (1..=4).rev() {
@@ -2816,7 +2825,7 @@ impl Node {
         }
     }
 
-    fn read_new(&self, u: u8, room: u8, now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> u32 {
+    fn read_new(&self, u: u8, room: u8, now: Now, disk: &mut impl Disk, r: &mut Answer) -> u32 {
         let (mut last, mut left) = (0, 0);
         for m in self.unread(u, room) {
             if left == 0 && self.show(m, now, disk, r) {
@@ -2888,7 +2897,7 @@ impl Node {
         }
     }
 
-    fn summary(&self, now: Now, r: &mut Buf<REPLY>) {
+    fn summary(&self, now: Now, r: &mut Answer) {
         let m = &self.mesh;
         r.put(b"Mesh ");
         r.ago((now.ms.saturating_sub(m.since) / 1000) as u32);

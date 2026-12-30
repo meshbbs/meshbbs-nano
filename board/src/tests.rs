@@ -205,7 +205,7 @@ impl World {
         // USB splits frames wherever it likes
         for part in bytes.chunks(7) {
             let mut out = Buf::new();
-            self.n.receive(part, self.now, &mut self.disk, &mut out);
+            self.n.receive(part, self.now, &mut self.disk, &mut out, &mut Buf::new());
             self.n.tick(self.now, false, &mut self.disk, &mut out);
             got.extend(out.get());
         }
@@ -781,7 +781,7 @@ fn rubbish_for(mut w: World, rnd: &mut impl FnMut(usize) -> usize) {
             8 => {
                 let junk: Vec<u8> = (0..rnd(300)).map(|_| rnd(256) as u8).collect();
                 let mut out = Buf::new();
-                w.n.receive(&junk, w.now, &mut w.disk, &mut out);
+                w.n.receive(&junk, w.now, &mut w.disk, &mut out, &mut Buf::new());
                 w.settle(out.get().to_vec());
             }
             _ => {
@@ -2069,7 +2069,7 @@ fn the_board_knows_when_each_of_them_last_wrote() {
 
 #[test]
 fn sha256_is_the_real_one() {
-    let hex = |d: &[u8]| crate::sync::sha256(d).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hex = |d: &[u8]| crate::sync::sha256(&[d]).iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     assert_eq!(hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     assert_eq!(hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
@@ -2080,7 +2080,7 @@ fn sha256_is_the_real_one() {
 /// Apps work these out themselves, so they can never change.
 #[test]
 fn fingerprints_stay_the_same() {
-    let hash = crate::sync::sha256(b"\x00\x00\x00\x01Hello");
+    let hash = crate::sync::sha256(&[b"\x00\x00\x00\x01", b"Hel", b"", b"lo"]);
     assert_eq!(crate::sync::fingerprint(0x0100_0000, b"Hello")[..], hash[..4]);
     let different: HashSet<_> = (0..5000).map(|i| crate::sync::fingerprint(1_800_000_000 + i / 9, format!("text {}", i % 9).as_bytes())).collect();
     assert!(different.len() >= 4998, "{}", different.len());

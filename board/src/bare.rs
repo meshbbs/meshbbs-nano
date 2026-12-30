@@ -260,7 +260,7 @@ extern "C" fn start(stack: *const usize) -> ! {
         let n = sys(READ, port, buf.as_mut_ptr() as usize, buf.len(), 0, 0);
         let Some(data) = buf.get(..n.max(0) as usize).filter(|d| !d.is_empty()) else { break };
         let mut out = Buf::new();
-        node.receive(data, now(), &mut disk, &mut out);
+        node.receive(data, now(), &mut disk, &mut out, &mut Buf::new());
         send(port, out.get());
     }
     exit(b"radio: connection lost\n", 1)
