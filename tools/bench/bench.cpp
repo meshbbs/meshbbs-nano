@@ -9,7 +9,7 @@ extern "C" {
 uint8_t* bbs_input();
 const uint8_t* bbs_output();
 uint32_t bbs_open(uint32_t), bbs_memory(), bbs_sweep(), bbs_receive(uint32_t, uint64_t, uint32_t), bbs_tick(uint64_t, uint32_t, uint32_t);
-uint32_t bbs_ask(const uint8_t*, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t), bbs_heard(uint32_t, uint64_t, uint32_t);
+uint32_t bbs_ask(const uint8_t*, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t), bbs_heard(uint32_t, uint32_t, uint64_t, uint32_t);
 void bbs_login(const uint8_t*, uint32_t), bbs_tidy();
 extern uint32_t _stack_bottom, _stack_top;
 }
@@ -191,7 +191,7 @@ int main() {
   ask("App: a sketch of all of #Public", WHO, sketch, 10);
   a = START - 86400; memcpy(sketch + 2, &a, 4);
   ask("App: a sketch of one day", WHO, sketch, 10);
-  measure("A message on #Public", [] { uint32_t d = now(); memcpy(bbs_input(), &d, 4); memcpy(bbs_input() + 4, "Zoe: is anybody there?", 22); counted([] { return bbs_heard(26, ms, now()); }); });
+  measure("A message on #Public", [] { uint32_t d = now(); memcpy(bbs_input(), &d, 4); memcpy(bbs_input() + 4, "Zoe: is anybody there?", 22); counted([] { return bbs_heard(4, 26, ms, now()); }); });
   while (bbs_sweep());   // which happened long ago
   bbs_tidy();
   measure("Tidying up, and starting again", [] { if (!counted([] { return bbs_open(7); })) say("THE CHIP DOESN'T WORK\n"); });

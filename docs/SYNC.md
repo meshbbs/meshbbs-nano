@@ -18,8 +18,10 @@ The app always says what it already has, and the board sends only the rest:
   you scroll up.
 - **What arrived by itself isn't sent again.** The board only sends a short
   fingerprint for it. If the app doesn't know that one, it asks for the text.
-- **#Public** goes day by day. Your own radio hears most of it, so the app asks for
-  the gaps only, and never again about a day that is complete.
+- **Channels** go day by day. Your own radio hears most of it, so the app asks for
+  the gaps only, and never again about a day that is complete. That works for #Public
+  and for channels of your own. In the normal MeshCore app they are channels like any
+  other, only without the gaps filled in.
 - **It works with any radio that has MeshCore's normal firmware,** because the
   radio only passes these packets on.
 
@@ -79,8 +81,8 @@ when it has the last one.
 | 5 | **Read**: room `u8`, up to `var` | the same, as the board has it now. What was read doesn't come by itself any more |
 | 6 | **Who**: how many `u8`, accounts `u8` each | for each: account `u8`, first 4 bytes of the key, first one on its way `var`, length `u8`, name |
 
-**Rooms** in the answer to Hello: number `u8`, what kind `u8` (1 private, 2 only
-for reading, 4 mail), oldest and newest message `var`, read up to `var`, length `u8`,
+**Rooms** in the answer to Hello: number `u8`, what kind `u8` (add up: 1 private, 2 a
+channel, 4 mail), oldest and newest message `var`, read up to `var`, length `u8`,
 name. My level is 2 for members, 3 for admins, 4 for the sysop, plus 16 for users.
 Rooms that somebody may not see are left out. If they don't all fit, the app asks
 again with the next number.
@@ -126,6 +128,10 @@ There is no log until an admin writes `set public.log on` on the board's admin p
 Then the board has a room called #Public, which is only for reading. Nobody gets those
 messages without asking. Their author is 254, because the name is in the text, and the
 date is what the sender's radio said. At most 100 messages an hour are written down.
+
+#Public is the same channel everywhere, but the log is for the people around the board
+(Luca, 2026-12-30). So only messages for a region that its repeater passes on are written
+down, and those without a region if they came over 3 repeaters at most.
 
 Luca's idea of 2026-12-30: ask about each day once. A day that is over doesn't
 change any more. As soon as the app has all of it, it never asks about that day
@@ -174,7 +180,7 @@ This adds two questions, which only work for logs:
 | | Question | Answer |
 |---|---|---|
 | 7 | **Days**: room `u8`, first day `u16`, which of the 16 from there `u16` | which of them follow `u16`, then for each: how many messages `var`, check `u32` |
-| 8 | **Sketch**: room `u8`, from `u32`, up to but without `u32` | how many messages `var`, then up to 38 times `u32` |
+| 8 | **Sketch**: room `u8`, from `u32`, up to but without `u32`, how many numbers `u8` (0 or nothing: as many as fit) | how many messages `var`, then up to 38 times `u32` |
 
 Days are counted from 1970. The lowest bit of "which" is the first day. If they don't
 all fit, the app asks for the others again. If the question came by flood, a sketch has
@@ -189,6 +195,51 @@ real library (d44dca4): it finds everything in the board's sketches. To check yo
 ```
 681766b3e52f2ee3fba06205d8da700f42d6c2c02dead9e873a37ceb51d2ad99
 ```
+
+**A short sketch is enough** if little is missing. From question 7 the app knows how many
+messages the board has more, and asks for 4 numbers more than that. If something comes out
+that needs all of them, it may be wrong, so then the app asks for the whole sketch.
+
+**What only the app has,** because the board never heard it, comes out of the sketch too.
+The app remembers those and leaves them out the next time. Otherwise that day would never
+look the same on both sides.
+
+### Channels that the board remembers
+
+Luca's idea of 2026-12-30: "a hybrid channel, which looks like a regular channel but can
+also recover missed msgs (only the missed ones!!)". Whoever writes sends once, on the
+channel, like everywhere in MeshCore. Everybody in reach hears it, and so does the board,
+which writes it down. An app asks only for what its own radio missed, day by day, as for
+#Public.
+
+An admin sets them up on the board's admin page, four at most:
+
+- `set channel boat` makes a private one with a new key, and answers with the link that the
+  MeshCore app takes, also as a QR code. Only users of the board see it there, and all of it
+  is written down, wherever it comes from. The same again makes a new key, for when somebody
+  had to go.
+- `set channel #krakow` listens to a hashtag channel, whose key comes from its name. For
+  these, the same is written down as for #Public.
+- `get channels`, `get channel boat` for the link, and `del channel boat` to stop. What is
+  there stays until it is too old: 90 days for a private one, 7 for the others.
+
+A busy #Public can't push out what was said on a private one: that counts as a room.
+
+| | Question | Answer |
+|---|---|---|
+| 9 | **Key**: room `u8` | the channel's key, 16 bytes |
+| 10 | **Hand in**: room `u8`, date `u32`, text | result `u8`, as for Write |
+
+- **Key** is for the app, which sets up the channel in its radio by itself. The name is the
+  one of the room, only #Public is called "Public" there. Nobody gets the key of a room that
+  they can't see.
+- **Hand in** is for a message that the board didn't hear. The app of whoever wrote it notices,
+  because it comes out of the sketch as one that only the app has. Date and text are exactly
+  as sent on the channel, with the name in front, so it is the same message for everybody and
+  nobody gets it twice. Only users may do that, and only for the last three days.
+
+On a channel, whoever has the key can write any name in front. That is so in all of
+MeshCore. In rooms and private messages the board knows who it was.
 
 ### When does the board send a fingerprint instead of a text?
 
@@ -236,7 +287,7 @@ Each message once, as today. New: how far each account has read, which accounts
 belong together, and which room is a log. All of these are added to the end of the
 log, like everything else, and older versions skip them.
 
-Private messages, rooms and logs each get a share of what fits on the chip after
+Private messages, rooms (with private channels) and the other logs each get a share of what fits on the chip after
 tidying: about 40%, 40% and 20%.
 
 - **Private messages** are never dropped to make room. The sender hears "mailbox full"

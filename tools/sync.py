@@ -8,19 +8,22 @@ Through any radio with MeshCore's companion firmware that the board knows as a m
     python sync.py --radio ... --board ... log
     python sync.py --radio ... --board ... write 3 "Hello from the Mac"
     python sync.py --radio ... --board ... mail Anna "Only for Anna"
+    python sync.py --radio ... --board ... join boat
+    python sync.py --radio ... --board ... say boat "On the channel, for everybody who has it"
 
 What it has is kept in a file, so the next time it only asks for the rest. Needs the
 Python package "meshcore", but not for the class App, which works with any way to ask.
 """
 import argparse, asyncio, hashlib, json, os, random, re, struct, sys, time
 
-HELLO, MISSING, REST, WRITE, READ, WHO, DAYS, SKETCH = range(1, 9)
+HELLO, MISSING, REST, WRITE, READ, WHO, DAYS, SKETCH, KEY, HAND_IN = range(1, 11)
 LATER, NO = 0, 255
 NEWEST, TEXTS, PRINTS, PICK = 1, 2, 4, 8
 PRIVATE, LOG, LETTERS = 1, 2, 4
 RESULTS = ["kept", "too fast", "mailbox full", "not allowed", "no such room or person", "the chip doesn't work", "too old"]
 MOST = 143
 A_MINUTE = 20
+DIFFERENCES = 38
 DAY = 86400
 
 
@@ -216,10 +219,14 @@ class App:
 
     def __init__(self, ask, have=None, sleep=asyncio.sleep, now=time.time):
         self.ask, self.sleep, self.now = ask, sleep, now
-        have = have or {}
-        # By number: room, from, to, date, text. By fingerprint: date, text
+        # Files from before there was more than one channel start again
+        have = have if have and "logs" in have else {}
+        # By number: room, from, to, date, text. For each channel by fingerprint: date, text
         self.messages = {int(i): tuple(m) for i, m in have.get("messages", {}).items()}
-        self.log = {int(i): tuple(m) for i, m in have.get("log", {}).items()}
+        self.logs = {int(r): {int(i): tuple(m) for i, m in log.items()} for r, log in have.get("logs", {}).items()}
+        # What the board doesn't have, and which of it was written here
+        self.extra = {int(r): set(all) for r, all in have.get("extra", {}).items()}
+        self.mine = {int(r): set(all) for r, all in have.get("mine", {}).items()}
         # For each room the numbers it needn't ask for again, and days that are complete
         self.complete = {int(r): [tuple(x) for x in all] for r, all in have.get("complete", {}).items()}
         self.settled = {int(r): set(all) for r, all in have.get("settled", {}).items()}
@@ -231,8 +238,8 @@ class App:
         self.tries = 12
 
     def have(self):
-        return {"messages": self.messages, "log": self.log, "complete": self.complete, "people": self.people, "names": self.names,
-                "settled": {r: sorted(all) for r, all in self.settled.items()}}
+        lists = {k: {r: sorted(all) for r, all in getattr(self, k).items()} for k in ("settled", "extra", "mine")}
+        return {"messages": self.messages, "logs": self.logs, "complete": self.complete, "people": self.people, "names": self.names, **lists}
 
     async def question(self, kind, rest=b""):
         q = bytes([kind]) + rest
@@ -331,7 +338,7 @@ class App:
                 if text is None or cut:
                     text = await self.rest(number, text or b"")
                 if kind & LOG:
-                    self.log[fingerprint(date, text)] = (date, text.decode(errors="surrogateescape"))
+                    self.heard(room, date, text)
                 else:
                     self.messages[number] = (room, author, to, date, text.decode(errors="replace"))
                 lowest, count = number, count + 1
@@ -340,16 +347,26 @@ class App:
                 break
         return count
 
-    def heard(self, date, text):
-        """What this radio heard on the channel itself."""
+    def heard(self, room, date, text, mine=False):
+        """What this radio heard on the channel itself, or sent there."""
         text = clean(text)
         if text.strip():
-            self.log[fingerprint(date, text)] = (date, text.decode(errors="surrogateescape"))
+            p = fingerprint(date, text)
+            self.logs.setdefault(room, {})[p] = (date, text.decode(errors="surrogateescape"))
+            if mine:
+                self.mine.setdefault(room, set()).add(p)
 
-    async def fetch_log(self, room, days=7):
+    def shared(self, room, start, end):
+        """Fingerprints from this time, without those that the board doesn't have anyway."""
+        extra = self.extra.get(room, set())
+        return [p for p, (date, _) in self.logs.get(room, {}).items() if start <= date < end and p not in extra]
+
+    async def fetch_log(self, room, days=None):
         """Only what this radio didn't hear, one day after the other."""
-        if not self.log:
+        if not self.logs.get(room):
             return await self.fetch(room)
+        # So long the board keeps them
+        days = days or (90 if self.rooms.get(room, {}).get("kind", 0) & PRIVATE else 7)
         today = int(self.now()) // DAY
         settled = self.settled.setdefault(room, set())
         todo = {d for d in range(today - days, today + 1) if d not in settled}
@@ -365,33 +382,44 @@ class App:
                     todo.discard(first + i)
             if not done:
                 raise Refused("no day in the answer")
-        wanted = []
+        wanted, got = [], 0
         for day, (count, check) in sorted(checks.items(), reverse=True):
-            own = [p for p, (date, _) in self.log.items() if date // DAY == day]
-            whole = 0
-            for p in own:
-                whole ^= p
-            if (len(own), whole) != (count, check):
-                wanted += await self.compare(room, day * DAY, (day + 1) * DAY)
-        got = await self.pick(room, wanted)
+            def differs():
+                own, whole = self.shared(room, day * DAY, (day + 1) * DAY), check
+                for p in own:
+                    whole ^= p
+                return count - len(own), whole
+            more, whole = differs()
+            if more == 1:
+                # Then this is its fingerprint, unless there are also differences the other way
+                got += await self.pick(room, [whole])
+                more, whole = differs()
+            if (more, whole) != (0, 0):
+                wanted += await self.compare(room, day * DAY, (day + 1) * DAY, more)
+        got += await self.pick(room, wanted)
         for day in checks:
             if (day + 1) * DAY + 3600 < self.now():
                 settled.add(day)
         return got
 
-    async def compare(self, room, start, end):
-        """Fingerprints of what only the board has from this time."""
-        own = [p for p, (date, _) in self.log.items() if start <= date < end]
-        a = await self.question(SKETCH, struct.pack("<BII", room, start, end))
+    async def compare(self, room, start, end, more=DIFFERENCES):
+        """Fingerprints of what only the board has from this time. `more` is how many messages
+        it has more, or fewer: with little to find, a short sketch is enough."""
+        own, log, extra = self.shared(room, start, end), self.logs.setdefault(room, {}), self.extra.setdefault(room, set())
+        size = min(abs(more) + 4, DIFFERENCES)
+        a = await self.question(SKETCH, struct.pack("<BIIB", room, start, end, size))
         count = a.var()
         # By flood there is less space, and zeros at the end don't count
-        size = 38 if len(a.data) - a.at >= 38 * 4 else 23
+        size = min(size, DIFFERENCES if len(a.data) - a.at >= DIFFERENCES * 4 else 23)
         sums = [a.u32() for _ in range(size)]
-        if count == 0:
-            return []
         found = differences([x ^ y for x, y in zip(sums, sketch(own, size))])
-        if found is not None and len(found) >= abs(count - len(own)):
-            return [p for p in found if p not in self.log]
+        # A short one can come out by chance, but hardly ever with a number to spare
+        if found is not None and len(found) >= abs(count - len(own)) and (len(found) < size or size >= 20):
+            wanted = [p for p in found if p not in log]
+            extra ^= set(found) - set(wanted)
+            return wanted
+        if size < 20:
+            return await self.compare(room, start, end)
         if end - start < 2:
             raise Refused("too many messages in one second")
         middle = (start + end) // 2
@@ -410,7 +438,7 @@ class App:
                 p = fingerprint(date, text)
                 if p in wanted:
                     wanted.remove(p)
-                    self.log[p] = (date, text.decode(errors="surrogateescape"))
+                    self.heard(room, date, text)
                     got += 1
             if len(wanted) == before:
                 wanted = wanted[33:]   # gone in the meantime
@@ -422,7 +450,25 @@ class App:
         count = 0
         for room in sorted(rooms, key=lambda r: (not rooms[r]["kind"] & LETTERS, not rooms[r]["kind"] & PRIVATE)):
             count += await (self.fetch_log if rooms[room]["kind"] & LOG else self.fetch)(room)
+            if rooms[room]["kind"] & LOG:
+                await self.hand_in(room)
         return count
+
+    async def key(self, room):
+        """The key of a channel, to set it up in the radio."""
+        return (await self.question(KEY, bytes([room]))).bytes(16)
+
+    async def hand_in(self, room):
+        """What was written here and the board didn't hear. Only right after fetch_log."""
+        results = []
+        for p in self.mine.get(room, set()) & self.extra.get(room, set()):
+            date, text = self.logs[room][p]
+            a = await self.question(HAND_IN, struct.pack("<BI", room, date) + text.encode(errors="surrogateescape"))
+            result = a.u8()
+            results.append(RESULTS[result] if result < len(RESULTS) else f"error {result}")
+            if result == 0:
+                self.extra[room].discard(p)
+        return results
 
     async def who(self, accounts):
         """Names, and for each the first message from here that is still on its way."""
@@ -460,7 +506,7 @@ async def main():
     p.add_argument("--board", required=True, help="the first characters of the board's key")
     p.add_argument("--file", default="messages.json", help="where to keep what it has")
     p.add_argument("--seconds", type=float, default=8, help="how long to wait for an answer")
-    p.add_argument("what", choices=["rooms", "get", "log", "write", "mail"])
+    p.add_argument("what", choices=["rooms", "get", "log", "write", "mail", "join", "say"])
     p.add_argument("rest", nargs="*")
     o = p.parse_args()
     from meshcore import EventType, MeshCore
@@ -492,12 +538,45 @@ async def main():
 
     have = json.load(open(o.file)) if os.path.exists(o.file) else None
     app, start = App(ask, have), time.monotonic()
+
+    async def slot(name, free=False):
+        """Where the radio has the channel with this name, or a place for it."""
+        for i in range(8):
+            c = await mc.commands.get_channel(i)
+            here = c.payload.get("channel_name", "") if c.type == EventType.CHANNEL_INFO else None
+            if here == name or (free and here == ""):
+                return i
+
+    async def collect(rooms):
+        """What the radio heard on these channels since the last time."""
+        at = {await slot("Public" if x["name"] == "#Public" else x["name"]): r for r, x in rooms.items() if x["kind"] & LOG}
+        while (m := await mc.commands.get_msg()).type not in (EventType.NO_MORE_MSGS, EventType.ERROR):
+            if m.type == EventType.CHANNEL_MSG_RECV and m.payload["channel_idx"] in at:
+                app.heard(at[m.payload["channel_idx"]], m.payload["sender_timestamp"], m.payload["text"].encode())
+
     try:
         rooms = await app.hello()
+        room = next((r for r, x in rooms.items() if o.rest and x["name"].lower() == o.rest[0].lower()), None)
+        if o.what in ("get", "log"):
+            await collect(rooms)
         if o.what == "get":
             print(await app.get(), "new")
         elif o.what == "log":
-            print(sum([await app.fetch_log(r) for r in rooms if rooms[r]["kind"] & LOG]), "new")
+            for r in rooms:
+                if rooms[r]["kind"] & LOG:
+                    print(rooms[r]["name"], await app.fetch_log(r), "new", *await app.hand_in(r))
+        elif o.what in ("join", "say") and room is None:
+            print("no such channel")
+        elif o.what == "join":
+            i = await slot(rooms[room]["name"], free=True)
+            done = await mc.commands.set_channel(i, rooms[room]["name"], await app.key(room))
+            print("channel", i, done.type)
+        elif o.what == "say":
+            text, date = " ".join(o.rest[1:]), int(time.time())
+            done = await mc.commands.send_chan_msg(await slot(rooms[room]["name"]), text, date)
+            if done.type != EventType.ERROR:
+                app.heard(room, date, f"{mc.self_info['name']}: {text}".encode(), mine=True)
+            print(done.type)
         elif o.what == "write":
             print(*await app.write(int(o.rest[0]), " ".join(o.rest[1:])))
         elif o.what == "mail":
@@ -508,8 +587,8 @@ async def main():
         await app.who({m[1] for m in app.messages.values()} | {m[2] for m in app.messages.values() if m[2] < 250})
         name = lambda i: app.people.get(i, {}).get("name", f"account {i}")
         for r, x in rooms.items():
-            print(f"{r} {x['name']}: {['', 'private', 'only for reading', '', 'private messages'][x['kind']]}")
-            all = [(d, t) for d, t in app.log.values()] if x["kind"] & LOG else \
+            print(f"{r} {x['name']}: {['', 'private', 'channel', 'private channel', 'private messages'][x['kind']]}")
+            all = [(d, t) for d, t in app.logs.get(r, {}).values()] if x["kind"] & LOG else \
                   [(d, f"#{i} {name(f)}{' to ' + name(t) if x['kind'] & LETTERS else ''}: {text}") for i, (room, f, t, d, text) in app.messages.items() if room == r]
             for date, text in sorted(all)[-10:]:
                 print("  ", time.strftime("%d.%m. %H:%M", time.localtime(date)), text.encode(errors="replace").decode())

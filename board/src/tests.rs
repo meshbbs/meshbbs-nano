@@ -337,6 +337,11 @@ impl World {
         self.sent[before..].iter().filter(|s| s.1 == who).map(|s| s.3.clone()).collect()
     }
 
+    /// On #Public.
+    fn hears(&mut self, date: u32, text: &[u8], now: Now) -> bool {
+        self.n.log_room().is_some_and(|room| self.n.heard(room, date, text, now, &mut self.disk))
+    }
+
     fn restart(self) -> World {
         if self.hall { World::room(self.disk) } else { World::on(self.disk) }
     }
@@ -2405,7 +2410,7 @@ fn strange_questions_do_no_harm() {
         x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         (x >> 16) as u8
     };
-    assert!(w.n.set_log(true, &mut w.disk) && w.n.heard(5, b"Zoe: hello", w.now, &mut w.disk));
+    assert!(w.n.set_log(true, &mut w.disk) && w.hears(5, b"Zoe: hello", w.now));
     let (last, users) = (w.n.last_id, w.n.user_count);
     for i in 0..60_000 {
         let mut q: Vec<u8> = (0..byte() % 40).map(|_| if byte() < 90 { byte() % 6 } else { byte() }).collect();
@@ -2895,21 +2900,21 @@ fn a_channel_is_logged_and_never_pushed() {
     let now = w.now;
     let (date, users) = (w.n.date, w.n.user_count);
     // Off until somebody wants it
-    assert!(!w.n.logs() && !w.n.heard(now.unix, b"Zoe: hello", now, &mut w.disk) && !w.dm(1, "K").contains("#Public"));
+    assert!(!w.n.logs() && !w.hears(now.unix, b"Zoe: hello", now) && !w.dm(1, "K").contains("#Public"));
     assert!(w.n.set_log(false, &mut w.disk) && w.n.set_log(true, &mut w.disk) && w.n.logs());
-    assert!(w.n.heard(now.unix, b"Zoe: hello\neverybody", now, &mut w.disk));
+    assert!(w.hears(now.unix, b"Zoe: hello\neverybody", now));
     // Clocks of strangers can be anything, and ours doesn't follow them
-    assert!(w.n.heard(4_000_000_000, b"Max: from the future", now, &mut w.disk));
+    assert!(w.hears(4_000_000_000, b"Max: from the future", now));
     assert!(w.n.date < 2_000_000_000 && w.n.date >= date);
     // The same packet again, as after a restart
-    assert!(!w.n.heard(now.unix, b"Zoe: hello\neverybody", now, &mut w.disk));
-    assert!(!w.n.heard(now.unix, b" \n ", now, &mut w.disk));
+    assert!(!w.hears(now.unix, b"Zoe: hello\neverybody", now));
+    assert!(!w.hears(now.unix, b" \n ", now));
     let sent = w.sent.len();
     w.login(3);
     w.pass(3 * HOUR);
     assert!(w.sent[sent..].iter().all(|s| !s.3.contains("hello") && !s.3.contains("future")), "nobody asked for it");
     let mut w = w.restart();
-    assert!(!w.n.heard(now.unix, b"Zoe: hello\neverybody", now, &mut w.disk) && w.n.date < 2_000_000_000);
+    assert!(!w.hears(now.unix, b"Zoe: hello\neverybody", now) && w.n.date < 2_000_000_000);
     for who in [1, 2, 3] {
         assert!(w.dm(who, "K").contains("#Public\n"), "and no number of new ones");
         assert!(w.dm(who, "C #public").contains("To read it: R"));
@@ -2928,12 +2933,12 @@ fn a_channel_is_logged_and_never_pushed() {
     assert!(w.n.logs() && w.n.is_log(room) && !w.n.is_closed(room) && w.n.user_count == users);
     assert_eq!(w.n.in_room(0, room).count(), 2);
     // Switched off, it stays as it is, and goes on when it is switched on again
-    assert!(w.n.set_log(false, &mut w.disk) && !w.n.heard(1, b"Zoe: hi", now, &mut w.disk));
+    assert!(w.n.set_log(false, &mut w.disk) && !w.hears(1, b"Zoe: hi", now));
     let mut new = Mem::default();
     assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
     let mut w = World::room(new);
     assert!(!w.n.logs() && w.n.is_log(room) && w.n.in_room(0, room).count() == 2);
-    assert!(w.n.set_log(true, &mut w.disk) && w.n.heard(1, b"Zoe: hi", now, &mut w.disk));
+    assert!(w.n.set_log(true, &mut w.disk) && w.hears(1, b"Zoe: hi", now));
     assert_eq!(w.n.in_room(0, room).count(), 3);
     // Cut the power after every byte: a log is never a room to write in, or the reverse
     for power in 0..30 {
@@ -2960,7 +2965,7 @@ fn a_busy_channel_leaves_space_for_the_rest() {
         w.n.keep(0, LOBBY, NOBODY, format!("post {i}").as_bytes(), at(i), &mut w.disk).unwrap();
     }
     for i in 100..MESSAGES as u32 * 2 {
-        assert!(w.n.heard(at(i).unix, format!("Zoe: number {i}").as_bytes(), at(i), &mut w.disk));
+        assert!(w.hears(at(i).unix, format!("Zoe: number {i}").as_bytes(), at(i)));
     }
     let count = |n: &Node, log: bool| n.all().filter(|m| (m.from == HEARD) == log).count();
     assert_eq!(count(&w.n, false), 100);
@@ -2986,7 +2991,7 @@ fn a_busy_channel_leaves_space_for_the_rest() {
     // Somebody who writes all the time gets a hundred an hour
     let mut w = casa();
     assert!(w.n.set_log(true, &mut w.disk));
-    let kept = (0..500).filter(|i| w.n.heard(5, format!("Zoe: {i}").as_bytes(), Now { ms: 1000 + i, unix: 9 }, &mut w.disk)).count();
+    let kept = (0..500).filter(|i| w.hears(5, format!("Zoe: {i}").as_bytes(), Now { ms: 1000 + i, unix: 9 })).count();
     assert_eq!(kept, 100);
 }
 
@@ -3015,7 +3020,7 @@ fn an_app_gets_what_its_radio_missed_day_by_day() {
         }
         if !bad || dice(100) < 97 {
             let now = Now { ms: w.now.ms + (date - midnight) as u64 * 1000, unix: date };
-            assert!(w.n.heard(date, text.trim_end().as_bytes(), now, &mut w.disk));
+            assert!(w.hears(date, text.trim_end().as_bytes(), now));
             board.insert(print(date, text.trim_end()), text.trim_end().to_string());
         }
     }
@@ -3108,7 +3113,7 @@ fn a_log_goes_after_a_week() {
         let now = Now { ms: start.ms + day as u64 * 86_400_000, unix: start.unix + day * 86_400 };
         // Somebody's clock is years behind, somebody else's ahead
         let date = [now.unix, 1_000_000_000 + day, 3_000_000_000 + day][if day < 19 { 0 } else { day as usize - 18 }];
-        assert!(w.n.heard(date, format!("Zoe: day {day}").as_bytes(), now, &mut w.disk));
+        assert!(w.hears(date, format!("Zoe: day {day}").as_bytes(), now));
     }
     let mut new = Mem::default();
     assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
@@ -3576,7 +3581,7 @@ fn days_are_remembered_and_right() {
         // Some clocks are years behind, or a little ahead
         let date = match dice(40) { 0 => 5, 1 => day(3) - 1, 2 => day(30), 3 => day(9 + i / 400), _ => day(1 + i / 400) + dice(86_400) };
         w.now.ms += 40_000;
-        assert!(w.n.heard(date, format!("Zoe: number {i}").as_bytes(), w.now, &mut w.disk));
+        assert!(w.hears(date, format!("Zoe: number {i}").as_bytes(), w.now));
         match dice(200) {
             0 => {
                 let some: Vec<_> = w.n.all().filter(|m| m.from == HEARD).copied().collect();
@@ -3752,4 +3757,221 @@ fn five_days_with_more_and_more_people() {
 fn how_large() {
     println!("all {}: accounts {}, marks {}, messages {}, waiting to be sent {}, statistics {}", size_of::<Node>(), USERS * size_of::<User>(),
         USERS * ROOMS * 4, MESSAGES * size_of::<Message>(), QUEUE * size_of::<Out>(), size_of::<Mesh>());
+}
+
+/// What the app asks about rooms: number, kind, oldest, newest, name.
+fn rooms(w: &mut World, who: u8) -> Vec<(u8, u8, String)> {
+    let mut b = asks(w, who, &[1, 0], 156);
+    b.take(11);
+    let mut all = vec![];
+    while b.0.len() > 5 {
+        let (room, kind, _, _, _) = (b.u8(), b.u8(), b.var(), b.var(), b.var());
+        let len = b.u8() as usize;
+        if len == 0 {
+            break;
+        }
+        all.push((room, kind, String::from_utf8(b.take(len)).unwrap()));
+    }
+    all
+}
+
+fn texts(w: &mut World, room: u8) -> Vec<String> {
+    let all: Vec<_> = w.n.all().filter(|m| m.room == room).copied().collect();
+    all.iter().map(|m| {
+        let mut rec = [0; 260];
+        w.disk.read(m.at, &mut rec);
+        String::from_utf8_lossy(&rec[14..3 + rec[1] as usize]).into()
+    }).collect()
+}
+
+/// A channel like any other, and the board has what somebody missed. Luca's idea.
+#[test]
+fn a_channel_that_the_board_remembers() {
+    let mut w = casa();
+    w.dm(3, "REGISTER gina");
+    let (key, other) = ([7u8; 16], [8u8; 16]);
+    assert!(w.n.channel(0).is_none() && w.n.set_log(true, &mut w.disk));
+    assert!(w.n.set_channel(b"boat", Some(&key), true, &mut w.disk) && w.n.set_channel(b"#krakow", Some(&other), false, &mut w.disk));
+    let (public, boat, krakow) = (w.n.channel(0).unwrap(), w.n.channel(1).unwrap(), w.n.channel(2).unwrap());
+    assert_eq!((public.1, public.2, boat.1, boat.2, krakow.1, krakow.2), (PUBLIC_KEY, false, key, true, other, false));
+    assert!(w.n.channel(3).is_none() && w.n.channel(9).is_none());
+    // Users see all of them, guests not the private one
+    let of = |w: &mut World, who| rooms(w, who).into_iter().filter(|r| r.1 & 2 > 0).map(|r| (r.0, r.1, r.2)).collect::<Vec<_>>();
+    assert_eq!(of(&mut w, 2), [(public.0, 2, "#Public".into()), (boat.0, 3, "boat".into()), (krakow.0, 2, "#krakow".into())]);
+    assert_eq!(of(&mut w, 3), [(public.0, 2, "#Public".into()), (krakow.0, 2, "#krakow".into())]);
+    // The same for the key, which strangers don't get at all
+    for (who, room, gets) in [(2, boat.0, Some(key)), (3, boat.0, None), (2, public.0, Some(PUBLIC_KEY)), (3, krakow.0, Some(other)), (2, LOBBY, None), (2, 2, None), (2, 99, None)] {
+        let mut a = asks(&mut w, who, &[9, room], 156);
+        match gets {
+            Some(k) => assert_eq!((a.u8(), a.take(16)), (9, k.to_vec())),
+            None => assert_eq!(a.u8(), 255, "{who} {room}"),
+        }
+    }
+    let now = w.now;
+    assert!(w.n.heard(boat.0, now.unix, b"Bob: the engine is broken", now, &mut w.disk));
+    assert!(w.n.heard(krakow.0, now.unix, b"Zoe: who is near the castle?", now, &mut w.disk));
+    assert!(!w.n.heard(2, now.unix, b"Bob: not a channel", now, &mut w.disk) && !w.n.heard(99, now.unix, b"Bob: nowhere", now, &mut w.disk));
+    // With the normal app one can read it in the room of the board, but not write there
+    assert!(w.dm(2, "C boat").contains("what the radio heard") && w.dm(2, "R").contains("the engine is broken"));
+    assert!(w.dm(2, "Is it?").contains("only for reading"));
+    assert!(w.dm(3, "C boat").is_empty() || !w.dm(3, "R").contains("engine"));
+    assert!(!w.dm(3, "K").contains("boat"));
+    // Nobody gets it without asking
+    w.sent.clear();
+    w.pass(3 * HOUR);
+    assert!(!w.sent.iter().any(|s| s.3.contains("engine") || s.3.contains("castle")), "{:?}", w.sent);
+    // All of it survives a restart and tidying
+    let before: Vec<_> = (0..6).map(|n| w.n.channel(n)).collect();
+    for tidy in [false, true] {
+        if tidy {
+            let mut new = Mem::default();
+            assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+            w.disk = new;
+        }
+        w = World::room(w.disk);
+        assert_eq!((0..6).map(|n| w.n.channel(n)).collect::<Vec<_>>(), before);
+        assert_eq!(texts(&mut w, boat.0), ["Bob: the engine is broken"]);
+        assert!(!w.n.may_see(2, boat.0) && w.n.may_see(1, boat.0));
+    }
+    // Somebody had to go, so there is a new key. What was said stays
+    assert!(w.n.set_channel(b"BOAT", Some(&[9; 16]), false, &mut w.disk));
+    assert_eq!(w.n.channel(1), Some((boat.0, [9; 16], true)), "and it is still private");
+    // No longer listening
+    assert!(w.n.set_channel(b"boat", None, false, &mut w.disk) && w.n.channel(1).is_none());
+    assert!(!w.n.heard(boat.0, now.unix + 1, b"Bob: hello?", now, &mut w.disk) && w.n.is_closed(boat.0));
+    assert_eq!(asks(&mut w, 2, &[9, boat.0], 156).u8(), 255);
+    assert_eq!(texts(&mut w, boat.0).len(), 1);
+    assert!(w.n.set_channel(b"boat", Some(&key), false, &mut w.disk));
+    assert_eq!(w.n.channel(1), Some((boat.0, key, true)));
+    // What doesn't work changes nothing
+    for no in [&b"Casa"[..], b"Lobby", b"Mail", b"#public", b"", b"two words", b"sixteen letters!", b"a\nb"] {
+        assert!(!w.n.set_channel(no, Some(&key), false, &mut w.disk), "{no:?}");
+    }
+    assert!(!w.n.set_channel(b"nothing", None, false, &mut w.disk));
+    assert!(w.n.set_channel(b"three", Some(&key), false, &mut w.disk) && w.n.set_channel(b"four", Some(&key), true, &mut w.disk));
+    assert!(!w.n.set_channel(b"five", Some(&key), false, &mut w.disk) && w.n.set_channel(b"four", Some(&other), true, &mut w.disk));
+    sound(&mut w);
+}
+
+/// A busy #Public can't push out what was said on a private channel.
+#[test]
+fn a_private_channel_is_kept_like_a_room() {
+    let mut w = casa();
+    assert!(w.n.set_log(true, &mut w.disk) && w.n.set_channel(b"boat", Some(&[7; 16]), true, &mut w.disk));
+    let boat = w.n.channel(1).unwrap().0;
+    let start = w.now;
+    let at = |hours: u32| Now { ms: start.ms + hours as u64 * HOUR, unix: start.unix + hours * 3600 };
+    for i in 0..20 {
+        assert!(w.n.heard(boat, at(i).unix, format!("Bob: number {i}").as_bytes(), at(i), &mut w.disk));
+    }
+    for i in 0..MESSAGES as u32 * 2 {
+        assert!(w.hears(at(20 + i / 60).unix, format!("Zoe: number {i}").as_bytes(), at(20 + i / 60)));
+    }
+    assert_eq!(texts(&mut w, boat).len(), 20);
+    let ages = |days: u32, most: u32| {
+        let mut n = Box::new(Node::new());
+        let mut disk = w.disk.clone();
+        n.boot(&mut disk, 7);
+        assert!(n.save(&mut disk, b'P', &[&(n.last_id + 1).to_le_bytes(), &[LOBBY, 0, NOBODY], &(start.unix + days * 86_400).to_le_bytes(), b"today"]));
+        let mut new = Mem::default();
+        assert!(n.compact(&mut disk, &mut new, most));
+        let mut n = Box::new(Node::new());
+        n.boot(&mut new, 7);
+        let all = |private: bool| n.all().filter(|m| m.from == HEARD && n.is_closed(m.room) == private).count();
+        (all(true), all(false) > 0)
+    };
+    assert_eq!(ages(5, 40_000), (20, true));
+    assert_eq!(ages(20, 40_000), (20, false), "a week for #Public");
+    assert_eq!(ages(29 + 1, 40_000), (20, false));
+}
+
+/// The board missed it, but not the app that sent it.
+#[test]
+fn an_app_hands_in_what_the_board_missed() {
+    let mut w = casa();
+    w.dm(3, "REGISTER gina");
+    assert!(w.n.set_log(true, &mut w.disk) && w.n.set_channel(b"boat", Some(&[7; 16]), true, &mut w.disk));
+    let boat = w.n.channel(1).unwrap().0;
+    let public = w.n.channel(0).unwrap().0;
+    let now = w.now.unix;
+    let hand_in = |w: &mut World, who: u8, room: u8, date: u32, text: &str| {
+        let mut a = asks(w, who, &[&[10, room][..], &date.to_le_bytes(), text.as_bytes()].concat(), 156);
+        (a.u8(), a.u8())
+    };
+    assert_eq!(hand_in(&mut w, 2, boat, now - 100, "Bob: on my way"), (10, 0));
+    // The answer got lost, or somebody else did the same, or the radio hears it after all
+    assert_eq!(hand_in(&mut w, 2, boat, now - 100, "Bob: on my way"), (10, 0));
+    assert_eq!(hand_in(&mut w, 1, boat, now - 100, "Bob: on my way"), (10, 0));
+    assert!(!w.n.heard(boat, now - 100, b"Bob: on my way", w.now, &mut w.disk));
+    assert_eq!(texts(&mut w, boat), ["Bob: on my way"]);
+    // Somebody else at the same time isn't the same
+    assert_eq!(hand_in(&mut w, 2, boat, now - 100, "Bob: on my way!"), (10, 0));
+    // Guests don't, and don't get to know about a private one either
+    assert_eq!((hand_in(&mut w, 3, public, now, "Gina: hi"), hand_in(&mut w, 3, boat, now, "Gina: hi"), hand_in(&mut w, 3, 99, now, "x")), ((10, 3), (10, 4), (10, 4)));
+    assert_eq!((hand_in(&mut w, 2, LOBBY, now, "Bob: hi"), hand_in(&mut w, 2, MAIL, now, "Bob: hi")), ((10, 4), (10, 4)));
+    // Nobody can rewrite the past, or fill it up
+    for (date, text) in [(now - 4 * 86_400, "Bob: long ago"), (now + 9_000, "Bob: later"), (u32::MAX, "Bob: never"), (0, "Bob: 1970"), (now, ""), (now, "  ")] {
+        assert_eq!(hand_in(&mut w, 2, boat, date, text), (10, 6), "{date} {text}");
+    }
+    let kept = (0..150).filter(|i| hand_in(&mut w, 2, boat, now + 1, &format!("Bob: {i}")) == (10, 0)).count();
+    assert_eq!(kept, 98, "a hundred an hour, with the two before");
+    assert_eq!(hand_in(&mut w, 2, public, now, "Bob: hello"), (10, 0), "but each channel on its own");
+}
+
+/// When the app knows that few are missing, it asks for a short sketch.
+#[test]
+fn a_sketch_is_as_long_as_it_has_to_be() {
+    let mut w = casa();
+    assert!(w.n.set_log(true, &mut w.disk));
+    let (room, now) = (w.n.channel(0).unwrap().0, w.now);
+    for i in 0..50 {
+        assert!(w.hears(now.unix + i, format!("Zoe: {i}").as_bytes(), now));
+    }
+    let mut ask = |numbers: &[u8], most: usize| {
+        let q = [&[8, room][..], &now.unix.to_le_bytes(), &(now.unix + 100).to_le_bytes(), numbers].concat();
+        let mut a = asks(&mut w, 2, &q, most);
+        assert_eq!((a.u8(), a.var()), (8, 50));
+        Vec::from(a.0)
+    };
+    let all = ask(&[], 156);
+    assert_eq!((all.len(), ask(&[0], 156)), (152, all.clone()));
+    assert_eq!((ask(&[5], 156), ask(&[200], 156), ask(&[38], 96)), (all[..20].to_vec(), all.clone(), all[..92].to_vec()));
+}
+
+/// Two channels don't get into each other's way.
+#[test]
+fn channels_are_apart() {
+    let mut w = casa();
+    assert!(w.n.set_log(true, &mut w.disk) && w.n.set_channel(b"boat", Some(&[7; 16]), true, &mut w.disk));
+    let (public, boat) = (w.n.channel(0).unwrap().0, w.n.channel(1).unwrap().0);
+    let now = w.now;
+    let day = (now.unix / 86_400) as u16;
+    let mut said: Vec<(u8, u32, String)> = vec![];
+    let days = |w: &mut World, said: &[(u8, u32, String)], room: u8| {
+        let mut a = asks(w, 2, &[&[7, room][..], &(day - 1).to_le_bytes(), &3u16.to_le_bytes()].concat(), 156);
+        assert_eq!((a.u8(), a.take(2)), (7, vec![3, 0]));
+        for d in [day - 1, day] {
+            let of: Vec<_> = said.iter().filter(|m| m.0 == room && (m.1 / 86_400) as u16 == d).collect();
+            let check = of.iter().fold(0, |c, m| c ^ u32::from_le_bytes(crate::sync::fingerprint(m.1, m.2.as_bytes())));
+            assert_eq!((a.var(), a.take(4)), (of.len() as u32, check.to_le_bytes().to_vec()), "room {room}, day {d}");
+        }
+    };
+    // In any order, whichever one the board looked at last
+    for i in 0..12 {
+        let room = if i % 3 == 0 { boat } else { public };
+        let (date, text) = (now.unix - (i % 2) * 86_400 + i, format!("Zoe: number {i}"));
+        assert!(w.n.heard(room, date, text.as_bytes(), now, &mut w.disk));
+        said.push((room, date, text));
+        if i % 4 > 0 {
+            days(&mut w, &said, if i % 5 < 3 { public } else { boat });
+        }
+        days(&mut w, &said, boat);
+        days(&mut w, &said, public);
+    }
+    // The same words at the same time on both are two messages
+    for room in [boat, public] {
+        assert!(w.n.heard(room, now.unix + 50, b"Zoe: hello", now, &mut w.disk));
+        assert!(!w.n.heard(room, now.unix + 50, b"Zoe: hello", now, &mut w.disk));
+    }
+    assert_eq!((texts(&mut w, boat).len(), texts(&mut w, public).len()), (5, 9));
 }

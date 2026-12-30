@@ -125,6 +125,12 @@ const LOG_HOUR: u8 = 100;
 const LOG_NAME: &[u8] = b"#Public";
 const LOG_ON: u8 = 2;
 const LOG_OFF: u8 = 3;
+/// Added to these for a channel that only users see.
+const LOG_PRIVATE: u8 = 4;
+/// So many channels besides #Public.
+const CHANNELS: usize = 4;
+/// The key of the channel that every MeshCore radio has from the start.
+const PUBLIC_KEY: [u8; 16] = [0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72];
 /// Radios with the same account, for users and for guests. How long a code for one more
 /// is good, in minutes, how many can be out at the same time, and how many wrong ones
 /// somebody may try.
@@ -548,11 +554,14 @@ pub struct Node {
     /// much was written in which hour.
     logs: [u8; ROOMS],
     log_hour: u32,
-    log_count: u8,
+    log_count: [u8; ROOMS],
+    /// The channels besides #Public: which room each one has, or 0, and its key.
+    channels: [(u8, [u8; 16]); CHANNELS],
     /// How many messages of the log are from each of 16 days, and their fingerprints XORed:
     /// the first of these days plus one, or 0 if that has to be looked up again.
     days: [(u32, u32); 16],
     days_from: u32,
+    days_room: u8,
     /// Quarters of a day so far, and when the last one began.
     quarter: u16,
     quarter_at: u64,
@@ -654,9 +663,11 @@ impl Node {
             closed: [false; ROOMS],
             logs: [0; ROOMS],
             log_hour: 0,
-            log_count: 0,
+            log_count: [0; ROOMS],
+            channels: [(0, [0; 16]); CHANNELS],
             days: [(0, 0); 16],
             days_from: 0,
+            days_room: 0,
             quarter: 0,
             quarter_at: 0,
             joined: [0; JOINERS],
@@ -833,7 +844,15 @@ impl Node {
             }
             b'K' if x > MAIL => {
                 if let (Some(c), Some(l)) = (self.closed.get_mut(x as usize), self.logs.get_mut(x as usize)) {
-                    (*c, *l) = (y == 1, if matches!(y, LOG_ON | LOG_OFF) { y } else { 0 });
+                    let log = matches!(y & !LOG_PRIVATE, LOG_ON | LOG_OFF);
+                    (*c, *l) = (y == 1 || (log && y & LOG_PRIVATE > 0), if log { y & !LOG_PRIVATE } else { 0 });
+                }
+                // With the key of its channel, if that isn't #Public
+                for c in self.channels.iter_mut().filter(|c| c.0 == x) {
+                    c.0 = 0;
+                }
+                if let (Some(key), Some(c)) = (b.get(2..).and_then(|k| k.first_chunk::<16>()), self.channels.iter_mut().find(|c| c.0 == 0)) {
+                    *c = (x, *key);
                 }
             }
             b'R' => {
@@ -975,7 +994,7 @@ impl Node {
     /// has more than its share. Several at once, because the others have to move up.
     /// Private ones stay: there are never that many.
     fn make_room(&mut self) {
-        let log = self.all().filter(|m| m.from == HEARD).count() > MESSAGES / LOG_SHARE;
+        let log = self.all().filter(|m| self.passes(m)).count() > MESSAGES / LOG_SHARE;
         if log {
             self.days_from = 0;
         }
@@ -986,7 +1005,7 @@ impl Node {
             if m.from == NOBODY {
                 continue;
             }
-            if posts > 0 && m.room != MAIL && (m.from == HEARD) == log {
+            if posts > 0 && m.room != MAIL && self.passes(&m) == log {
                 posts -= 1;
                 continue;
             }
@@ -1068,7 +1087,9 @@ impl Node {
             if byte(&name, 0) != 0 {
                 if self.is_closed(i) || self.is_log(i) {
                     let log = self.logs.get(i as usize).copied().unwrap_or(0);
-                    ok &= self.save(new, b'K', &[&[i, log.max(1)]]);
+                    let kind = if log > 0 { log | if self.is_closed(i) { LOG_PRIVATE } else { 0 } } else { 1 };
+                    let key = self.key_of(i);
+                    ok &= self.save(new, b'K', &[&[i, kind], key.as_ref().map_or(&[], |k| k)]);
                 }
                 ok &= self.save(new, b'R', &[&[i], &name]);
             }
@@ -1085,7 +1106,7 @@ impl Node {
             old.read(m.at, &mut head);
             let date = u32at(&head, 10);
             let size = m.len as u32 + 5;
-            if m.from == HEARD {
+            if self.passes(&m) {
                 let old = sure && self.date.saturating_sub(date) > LOG_KEPT;
                 if size > left.min(log_left) {
                     log_left = 0;
@@ -1094,6 +1115,15 @@ impl Node {
                     self.drop_message(m.id);
                 } else {
                     (left, log_left) = (left - size, log_left - size);
+                }
+                continue;
+            } else if m.from == HEARD {
+                // The dates on a channel come from everybody's radios, so they say nothing
+                // about the messages before
+                if size > left || (sure && self.date.saturating_sub(date) > KEPT) {
+                    self.drop_message(m.id);
+                } else {
+                    left -= size;
                 }
                 continue;
             }
@@ -1866,8 +1896,58 @@ impl Node {
         self.logs.get(room as usize).is_some_and(|c| *c != 0)
     }
 
+    /// What was heard on a channel that is open to everybody. That goes first.
+    fn passes(&self, m: &Message) -> bool {
+        m.from == HEARD && !self.is_closed(m.room)
+    }
+
+    fn key_of(&self, room: u8) -> Option<[u8; 16]> {
+        self.channels.iter().find(|c| c.0 == room && room > MAIL).map(|c| c.1)
+    }
+
+    /// The channels to listen to: which room, the key, and if only users see it.
+    pub fn channel(&self, n: u8) -> Option<(u8, [u8; 16], bool)> {
+        let (room, key) = match n.checked_sub(1) {
+            None => (self.log_room().filter(|_| self.logs())?, PUBLIC_KEY),
+            Some(n) => self.channels.get(n as usize).copied().filter(|c| c.0 > 0)?,
+        };
+        Some((room, key, self.is_closed(room)))
+    }
+
+    pub fn channel_name(&self, room: u8) -> &[u8] {
+        self.room_name(room)
+    }
+
+    /// Which room a channel with this name has or would get, and if it is there already.
+    /// None if that isn't possible: no space, or no good name.
+    pub fn place_for_channel(&self, name: &[u8], on: bool) -> Option<(u8, bool)> {
+        let there = (0..ROOMS as u8).find(|i| self.room_name(*i).eq_ignore_ascii_case(name));
+        let ok = (1..=15).contains(&name.len()) && !name.iter().any(|c| *c <= 32 || *c == 127);
+        if !ok || name.eq_ignore_ascii_case(LOG_NAME) || there.is_some_and(|i| !self.is_log(i)) {
+            return None;
+        }
+        let listens = there.is_some_and(|i| self.key_of(i).is_some());
+        if on && !listens && !self.channels.iter().any(|c| c.0 == 0) {
+            return None;
+        }
+        let free = (MAIL + 1..ROOMS as u8).find(|i| on && self.room_name(*i).is_empty());
+        there.or(free).map(|i| (i, there.is_some()))
+    }
+
+    /// Listen to one more channel, or to the same one with another key. Or without a key,
+    /// no longer. Then what is there stays until it is too old.
+    pub fn set_channel(&mut self, name: &[u8], key: Option<&[u8; 16]>, private: bool, disk: &mut impl Disk) -> bool {
+        let Some((i, there)) = self.place_for_channel(name, key.is_some()) else { return false };
+        let private = if there { self.is_closed(i) } else { private };
+        let kind = |on: u8| on | if private { LOG_PRIVATE } else { 0 };
+        match key {
+            Some(key) => self.save(disk, b'K', &[&[i, kind(LOG_ON)], key]) && (there || self.save(disk, b'R', &[&[i], name])),
+            None => self.save(disk, b'K', &[&[i, kind(LOG_OFF)]]),
+        }
+    }
+
     fn log_room(&self) -> Option<u8> {
-        (MAIL + 1..ROOMS as u8).find(|i| self.is_log(*i) && !self.room_name(*i).is_empty())
+        (MAIL + 1..ROOMS as u8).find(|i| self.is_log(*i) && self.room_name(*i) == LOG_NAME)
     }
 
     /// Whether the radio should tell what it hears on the channel that everybody has.
@@ -1887,20 +1967,20 @@ impl Node {
         self.save(disk, b'K', &[&[i, if on { LOG_ON } else { LOG_OFF }]]) && (there.is_some() || self.save(disk, b'R', &[&[i], LOG_NAME]))
     }
 
-    /// The radio heard this on the channel. Returns whether it was written down.
-    pub fn heard(&mut self, date: u32, text: &[u8], now: Now, disk: &mut impl Disk) -> bool {
+    /// The radio heard this on the channel of that room. Returns whether it was written down.
+    pub fn heard(&mut self, room: u8, date: u32, text: &[u8], now: Now, disk: &mut impl Disk) -> bool {
         let (text, now) = (clean(text), self.dated(now));
         let hour = (now.ms / 3_600_000) as u32;
         if hour != self.log_hour {
-            (self.log_hour, self.log_count) = (hour, 0);
+            (self.log_hour, self.log_count) = (hour, [0; ROOMS]);
         }
-        if text.get().trim_ascii().is_empty() || self.log_count >= LOG_HOUR {
+        let often = self.log_count.get(room as usize).is_none_or(|n| *n >= LOG_HOUR);
+        if text.get().trim_ascii().is_empty() || often || self.logs.get(room as usize) != Some(&LOG_ON) {
             return false;
         }
-        let Some(room) = self.log_room().filter(|_| self.logs()) else { return false };
         // After a restart, the radio doesn't know any more what it heard already
         let len = text.n + 11;
-        for m in self.all().rev().filter(|m| m.from == HEARD).take(50).filter(|m| m.len as usize == len) {
+        for m in self.all().rev().filter(|m| m.from == HEARD && m.room == room).take(50).filter(|m| m.len as usize == len) {
             let mut rec = [0u8; 260];
             disk.read(m.at, &mut rec);
             let body = rec.get(3..3 + len).unwrap_or(&[]);
@@ -1908,14 +1988,16 @@ impl Node {
                 return false;
             }
         }
-        self.log_count += 1;
+        if let Some(n) = self.log_count.get_mut(room as usize) {
+            *n += 1;
+        }
         // The dates in there don't count, so note once a day how late it is
         if now.unix / 86_400 > self.date / 86_400 {
             self.save(disk, b'T', &[&self.quarter.to_le_bytes(), &now.unix.to_le_bytes()]);
         }
         let id = self.last_id + 1;
         let kept = self.save(disk, b'P', &[&id.to_le_bytes(), &[room, HEARD, NOBODY], &date.to_le_bytes(), text.get()]);
-        let first = self.days_from.checked_sub(1).filter(|_| kept);
+        let first = self.days_from.checked_sub(1).filter(|_| kept && room == self.days_room);
         if let Some((count, check)) = first.and_then(|f| (date / 86_400).checked_sub(f)).and_then(|d| self.days.get_mut(d as usize)) {
             *count += 1;
             *check ^= u32::from_le_bytes(sync::fingerprint(date, text.get()));

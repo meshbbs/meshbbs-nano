@@ -26,6 +26,8 @@ const READ: u8 = 5;
 const WHO: u8 = 6;
 const DAYS: u8 = 7;
 const SKETCH: u8 = 8;
+const KEY: u8 = 9;
+const HAND_IN: u8 = 10;
 /// Answers that aren't what was asked for.
 const LATER: u8 = 0;
 const NO: u8 = 255;
@@ -210,6 +212,8 @@ impl Node {
             Some(WHO) => self.people(u, q, most, out),
             Some(DAYS) => self.days(q, most, disk, out),
             Some(SKETCH) => self.sketch(q, most, disk, out),
+            Some(KEY) => self.key(u, q, out),
+            Some(HAND_IN) => self.hand_in(u, q, now, disk, out),
             _ => None,
         };
         if done.is_none() {
@@ -242,7 +246,7 @@ impl Node {
                 continue;
             }
             let mut one = Buf::<48>::new();
-            one.put(&[r, if r == MAIL { LETTERS } else if self.is_log(r) { LOG } else if self.is_closed(r) { PRIVATE } else { 0 }]);
+            one.put(&[r, if r == MAIL { LETTERS } else { (self.is_log(r) as u8 * LOG) | (self.is_closed(r) as u8 * PRIVATE) }]);
             one.var(self.in_room(u, r).next().map_or(0, |m| m.id));
             one.var(self.in_room(u, r).next_back().map_or(0, |m| m.id));
             one.var(self.marks.get(u as usize).and_then(|m| m.get(r as usize)).copied().unwrap_or(0));
@@ -515,7 +519,7 @@ impl Node {
         let which = u16::from_le_bytes([q.u8()?, q.u8()?]);
         // Apps ask this whenever somebody opens them, and to look it up takes long
         let days = 16 - which.leading_zeros();
-        let known = self.days_from.checked_sub(1).filter(|_| self.is_log(room));
+        let known = self.days_from.checked_sub(1).filter(|_| self.is_log(room) && self.days_room == room);
         let ahead = known.and_then(|k| first.checked_sub(k)).filter(|a| a + days <= 16);
         let skip = if let Some(a) = ahead { a as usize } else {
             let mut all = [(0u32, 0u32); 16];
@@ -525,7 +529,7 @@ impl Node {
                     (*count, *check) = (*count + 1, *check ^ print);
                 }
             })?;
-            (self.days, self.days_from) = (all, first + 1);
+            (self.days, self.days_from, self.days_room) = (all, first + 1, room);
             0
         };
         let mut done = 0u16;
@@ -551,25 +555,64 @@ impl Node {
     /// the same, that gives exactly those that only one of the two has.
     fn sketch(&self, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (room, from, to) = (q.u8()?, q.u32()?, q.u32()?);
+        // An app knows from the number of messages about how many it misses
+        let wanted = q.u8().filter(|n| *n > 0).map_or(DIFFERENCES, |n| n as usize);
         let mut sums = [0u32; DIFFERENCES];
         let mut count = 0;
         self.logged(room, from..to, disk, |_, print| {
             count += 1;
             let square = Times::new(times(print, print));
             let mut power = print;
-            for s in sums.iter_mut() {
+            for s in sums.iter_mut().take(wanted) {
                 *s ^= power;
                 power = square.by(power);
             }
         })?;
         out.put(&[SKETCH]);
         out.var(count);
-        for s in sums {
+        for s in sums.into_iter().take(wanted) {
             if out.n + 4 > most {
                 break;
             }
             out.put(&s.to_le_bytes());
         }
+        Some(())
+    }
+}
+
+impl Node {
+    /// The key of a channel, so that an app can set it up in its radio.
+    fn key(&self, u: u8, mut q: Reader, out: &mut Buf<ANSWER>) -> Option<()> {
+        let room = q.u8()?;
+        let (_, key, _) = (0..=crate::CHANNELS as u8).filter_map(|n| self.channel(n)).find(|c| c.0 == room && self.may_see(u, room))?;
+        out.put(&[KEY]);
+        out.put(&key);
+        Some(())
+    }
+
+    /// The board didn't hear a message, but the app that sent it knows that by now. With
+    /// the same date and text it is the same message, however often it comes.
+    fn hand_in(&mut self, u: u8, mut q: Reader, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (room, date) = (q.u8()?, q.u32()?);
+        let text = clean(q.0);
+        out.put(&[HAND_IN]);
+        let print = u32::from_le_bytes(fingerprint(date, text.get()));
+        let mut there = false;
+        let near = now.unix.saturating_sub(3 * DAY)..now.unix.saturating_add(3600);
+        let result = if self.logged(room, date..date.saturating_add(1), disk, |_, p| there |= p == print).is_none() || !self.may_see(u, room) {
+            NOWHERE
+        } else if there {
+            KEPT
+        } else if !self.trusted(u) {
+            FORBIDDEN
+        } else if !near.contains(&date) || text.get().trim_ascii().is_empty() {
+            OLD
+        } else if self.heard(room, date, text.get(), now, disk) {
+            KEPT
+        } else {
+            FAST
+        };
+        out.put(&[result]);
         Some(())
     }
 }

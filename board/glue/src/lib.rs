@@ -144,12 +144,41 @@ pub extern "C" fn bbs_set_log(on: u32) -> u32 {
     node().set_log(on == 1, disk()) as u32
 }
 
-/// The radio heard a message on that channel: its date and the text, as they were sent,
-/// in `bbs_input`. Returns 1 if it was written down.
+/// The channels to listen to, from 0 on. Puts the key of this one, 16 bytes, and then its
+/// name in `bbs_output`. Returns its room, plus 256 if only users see it, plus 65536 for
+/// each letter of the name, or 0 if there is none with this number. There are 5 at most,
+/// and not always without a gap.
 #[no_mangle]
-pub extern "C" fn bbs_heard(len: u32, ms: u64, unix: u32) -> u32 {
+pub extern "C" fn bbs_channel(n: u32) -> u32 {
+    let Some((room, key, private)) = u8::try_from(n).ok().and_then(|n| node().channel(n)) else { return 0 };
+    let out = the!(OUT);
+    out.clear();
+    out.put(&key);
+    let name = node().channel_name(room);
+    out.put(name);
+    room as u32 | (private as u32) << 8 | (name.len() as u32) << 16
+}
+
+/// Listen to one more channel: its key, 16 bytes, and then the name in `bbs_input`. `what`
+/// is 1 if everybody may see it, 2 if only users, and 0 to stop listening. The same name
+/// again changes the key. With 16 more it only looks if that is possible. Returns 1 if
+/// that worked, or 2 if it was there already.
+#[no_mangle]
+pub extern "C" fn bbs_set_channel(len: u32, what: u32) -> u32 {
+    let Some((key, name)) = the!(IN).get(..len as usize).and_then(|b| b.split_first_chunk::<16>()) else { return 0 };
+    let there = node().place_for_channel(name, what & 15 > 0).map_or(0, |(_, there)| 1 + there as u32);
+    if what < 16 && there > 0 && !node().set_channel(name, (what > 0).then_some(key), what == 2, disk()) {
+        return 0;
+    }
+    there
+}
+
+/// The radio heard a message on the channel of that room: its date and the text, as they
+/// were sent, in `bbs_input`. Returns 1 if it was written down.
+#[no_mangle]
+pub extern "C" fn bbs_heard(room: u32, len: u32, ms: u64, unix: u32) -> u32 {
     let Some((date, text)) = the!(IN).get(..len as usize).and_then(|b| b.split_first_chunk::<4>()) else { return 0 };
-    node().heard(u32::from_le_bytes(*date), text, Now { ms, unix }, disk()) as u32
+    node().heard(room as u8, u32::from_le_bytes(*date), text, Now { ms, unix }, disk()) as u32
 }
 
 /// Random bytes in `bbs_input`, 64 at most, for the codes that link another radio to an

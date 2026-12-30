@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tries sync.py with the real board, without a radio: python3 tools/sync_test.py"""
 import asyncio, ctypes, os, random, struct, subprocess, sys, tempfile, unittest
-from sync import DAY, LOG, App, Refused, clean, differences, fingerprint, sketch, times
+from sync import DAY, HAND_IN, LOG, App, Refused, clean, differences, fingerprint, sketch, times
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DISK = """
@@ -49,7 +49,8 @@ def record(kind, body):
 class Board:
     """Four people: Alice, Bob and Carol are users, Gina is a guest."""
     NOW = 1_800_000_000
-    CASA, PUBLIC = 2, 3
+    CASA, PUBLIC, BOAT = 2, 3, 4
+    KEY = bytes(range(16))
 
     def __init__(self, lib, records=()):
         self.lib, self.ms, self.date = lib, 0, {}
@@ -57,6 +58,8 @@ class Board:
         for i, name in enumerate([b"Alice", b"Bob", b"Carol", b"Gina"]):
             log += record(b"U", bytes([i, 2]) + bytes([i + 1]) * 32 + name) + record(b"F", bytes([i, int(i < 3)]))
         log += record(b"K", bytes([2, 1])) + record(b"R", b"\2Casa") + record(b"K", bytes([3, 2])) + record(b"R", b"\3#Public")
+        # A channel that only users see: 2 is a log, and 4 more says that
+        log += record(b"K", bytes([4, 6]) + self.KEY) + record(b"R", b"\4boat")
         for n, (room, by, to, date, text) in enumerate(records, 1):
             log += record(b"P", struct.pack("<IBBBI", n, room, by, to, date) + text)
         ctypes.memmove(ctypes.addressof((ctypes.c_uint8 * len(log)).in_dll(lib, "disk")), log, len(log))
@@ -167,11 +170,11 @@ class Tests(unittest.TestCase):
             app = board.app(3, None, lose, most)
             for i, (_, _, _, date, text) in enumerate(all):
                 if i % 100 > 5 and not 200 < i < 260:
-                    app.heard(date, text)
-            app.heard(Board.NOW - 5000, b"Max: the board never heard this")
-            missing = 601 - len(app.log)
+                    app.heard(Board.PUBLIC, date, text)
+            app.heard(Board.PUBLIC, Board.NOW - 5000, b"Max: the board never heard this")
+            missing = 601 - len(app.logs[Board.PUBLIC])
             self.assertEqual(asyncio.run(app.get()), missing)
-            self.assertEqual({(d, t.encode()) for d, t in app.log.values()}, {m[3:] for m in all} | {(Board.NOW - 5000, b"Max: the board never heard this")})
+            self.assertEqual({(d, t.encode()) for d, t in app.logs[Board.PUBLIC].values()}, {m[3:] for m in all} | {(Board.NOW - 5000, b"Max: the board never heard this")})
             print(f"  {missing} of 600 were missing: {app.asked} questions, {app.lost} lost, {app.received} bytes")
             # The next time it only asks about today, and what isn't complete
             asked = app.asked
@@ -181,7 +184,54 @@ class Tests(unittest.TestCase):
         # A new phone gets the texts at once
         app = Board(self.lib, all).app(0)
         self.assertEqual(asyncio.run(app.get()), 600)
-        self.assertEqual({(d, t.encode()) for d, t in app.log.values()}, {m[3:] for m in all})
+        self.assertEqual({(d, t.encode()) for d, t in app.logs[Board.PUBLIC].values()}, {m[3:] for m in all})
+
+    def test_a_channel_that_the_board_remembers(self):
+        for lose, most, restarts in ((0, 156, 0), (0.3, 156, 0.05), (0.3, 96, 0.05)):
+            said = [(Board.BOAT, 254, 255, Board.NOW - i * 7000, f"Bob: number {i}".encode()) for i in range(300)]
+            board = Board(self.lib, said[::-1] + week(50))
+            alice, bob, gina = [board.app(i, None, lose, most, restarts) for i in (0, 1, 3)]
+            # Whoever may read it gets the key, and Gina doesn't even know about it
+            asyncio.run(alice.hello()), asyncio.run(bob.hello()), asyncio.run(gina.get())
+            self.assertEqual(asyncio.run(alice.key(Board.BOAT)), Board.KEY)
+            self.assertNotIn(Board.BOAT, gina.rooms)
+            with self.assertRaises(Refused):
+                asyncio.run(gina.key(Board.BOAT))
+            self.assertEqual(gina.logs.keys(), {Board.PUBLIC})
+            # Alice's radio missed three of them, on two days
+            for i, (_, _, _, date, text) in enumerate(said):
+                if i not in (2, 3, 40):
+                    alice.heard(Board.BOAT, date, text)
+            before = alice.received
+            self.assertEqual(asyncio.run(alice.fetch_log(Board.BOAT)), 3)
+            if not lose:
+                self.assertLess(alice.received - before, 900)
+            # Bob writes and the board doesn't hear it, but Alice does
+            for app in (bob, alice):
+                app.heard(Board.BOAT, Board.NOW - 5, b"Bob: only on the air", mine=app is bob)
+            asyncio.run(alice.fetch_log(Board.BOAT))
+            p = fingerprint(Board.NOW - 5, b"Bob: only on the air")
+            self.assertEqual((alice.extra[Board.BOAT], asyncio.run(alice.hand_in(Board.BOAT))), ({p}, []))
+            asyncio.run(bob.get())
+            self.assertEqual(len(bob.logs[Board.BOAT]), 301)
+            asyncio.run(bob.get())
+            self.assertEqual(bob.extra[Board.BOAT], set())
+            carol = board.app(2, None, lose, most, restarts)
+            asyncio.run(carol.get())
+            self.assertIn(p, carol.logs[Board.BOAT])
+            # Now the board has it, and nobody has it twice
+            again = board.app(0, alice.have(), lose, most, restarts)
+            asyncio.run(again.get())
+            self.assertEqual((again.extra[Board.BOAT], len(again.logs[Board.BOAT])), (set(), 301))
+            asked = again.asked
+            self.assertEqual(asyncio.run(again.get()), 0)
+            print(f"  nothing new on two channels: {again.asked - asked} questions")
+
+    def test_short_sketches_dont_lie(self):
+        # With too many differences one comes out by chance now and then: not with one to spare
+        for _ in range(300):
+            found = differences(sketch(random.sample(range(1, 1 << 32), random.randrange(6, 30)), 5))
+            self.assertTrue(found is None or len(found) == 5)
 
     def test_who_and_delivered(self):
         board = Board(self.lib, [(1, 0, 1, Board.NOW, b"one"), (1, 0, 1, Board.NOW, b"two"), (1, 2, 1, Board.NOW, b"by Carol")])
