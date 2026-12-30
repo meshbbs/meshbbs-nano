@@ -74,7 +74,7 @@ when it has the last one.
 
 | | Question | Answer |
 |---|---|---|
-| 1 | **Hello**: first room `u8` | version `u8`, my level `u8`, my account `u8`, date `u32`, fingerprint of all names `u16`, next room to ask for `u8` or 0, then rooms |
+| 1 | **Hello**: first room `u8`, what the app can do `u8` (1: the queue, see below) | version `u8`, my level `u8`, my account `u8`, date `u32`, fingerprint of all names `u16`, next room to ask for `u8` or 0, then rooms |
 | 2 | **Missing**: room `u8`, how `u8`, up to `var`, ranges | more `u8`, then messages |
 | 3 | **Rest**: number `var`, from byte `u8` | length of the whole text `u8`, the text from there on |
 | 4 | **Write**: room `u8`, to `u8`, own number `u32`, text | result `u8`, number `var`, date `u32` |
@@ -82,7 +82,7 @@ when it has the last one.
 | 6 | **Who**: how many `u8`, accounts `u8` each | for each: account `u8`, first 4 bytes of the key, first one on its way `var`, length `u8`, name |
 
 **Rooms** in the answer to Hello: number `u8`, what kind `u8` (add up: 1 private, 2 a
-channel, 4 mail), oldest and newest message `var`, read up to `var`, length `u8`,
+channel, 4 mail, 8 the queue), oldest and newest message `var`, read up to `var`, length `u8`,
 name. My level is 2 for members, 3 for admins, 4 for the sysop, plus 16 for users.
 Rooms that somebody may not see are left out. If they don't all fit, the app asks
 again with the next number.
@@ -246,6 +246,71 @@ What an admin deletes from a channel stays deleted, although every app in reach 
 the board remembers the last 64 of them (16 on a handheld), writes them down no more, and answers a Hand in with
 "not allowed". Then the app doesn't try again.
 
+### Private messages from radio to radio
+
+Luca, 2026-12-30: "send msgs to a specific contact directly and only store them [...] IF there
+is no ack from the recipient, and store them already encrypted", "it should JUST WORK".
+
+The app sends a normal MeshCore private message from its radio to the other one. The board is in
+a repeater that hears it too, so it can keep the packet, and send exactly the same again later.
+It can't open it: only the two radios can. **Nobody has to hand anything to the board.**
+
+A receipt says that the other **radio** has a message. If that radio goes off before its phone
+came, the message is gone. So the board keeps it until the **app** says that it has it.
+
+What a board keeps, and when it stops:
+
+| | Kept | Until |
+|---|---|---|
+| No receipt | yes, and sent again: at the first sign of life, then every hour, later every 4 hours | the radio confirms it, or 90 days |
+| Receipt, and the other app said 1 in Hello | yes, but not sent again by itself | the app has it, or 30 days |
+| Receipt, any other app | no | |
+
+- It only keeps what goes between two people of this board. The keys of their radios may not
+  begin with the same byte as anybody else's here, because more isn't readable in the packet.
+- It can't check who made a packet. So of those that no app asked for, it keeps 20 for each
+  person, and 100 that the other radio confirmed. All of them count for the limits of the mailbox.
+
+**In Hello,** whoever has something in there gets a room with number 200, kind 8 and the name
+Queue. Nobody else hears about it.
+
+| | Question | Answer |
+|---|---|---|
+| 2 | **Missing**: 200 `u8`, 0 `u8`, up to `var` or 0 | more `u8`, then what waits for me and from me, the newest first |
+| 2 | **Missing**: 200 `u8`, 8 `u8`, 0 `u8`, how many `u8`, numbers `u32` each | 0 `u8`. The board sends these to my radio again |
+| 10 | **Hand in**: 200 `u8`, to whom `u8`, receipt `u32`, how many tries `u8` | result `u8`: 0 the board has it, 7 send it again |
+| 11 | **Have**: how many `u8`, numbers `var` each | how many of them are deleted `u8` |
+| 13 | **Radios**: account `u8` | how many `u8`, and their keys, 32 bytes each. The one used last comes first |
+
+**What waits:** distance to the number before `var` (for the first one, the number itself), author
+`u8`, to whom `u8`, state `u8`, seconds since the one before `var` as in messages, length of the
+packet `u8`, receipt `u32`. In the state, 1 means that the other radio has confirmed it, and 2
+that the app of the sender has asked about it. The date is when the board heard it. If the
+receipt is 0, nobody told the board.
+
+**The receipt** is the number that a radio gives the app when it sends (`expected_ack`, in
+`RESP_CODE_SENT`). The app of the recipient calculates it: the first 4 bytes of SHA-256 of the
+date `u32`, the number of the try modulo 4 `u8`, the text, and the key of the sender.
+
+What an app does:
+
+1. **Send** as usual, with a few tries. All of them have the same date and text, and the number of
+   the try is different. If there is a receipt: "On Anna's radio".
+2. **No receipt:** ask with Hand in, before the next message to the same person. 0 means
+   "Waiting for Anna". For 7, send it once more by flood and ask again.
+3. **When it syncs,** ask for the queue if Hello lists it. Whatever is in there for me and in the
+   phone too goes into Have. What is confirmed but not in the phone was lost in the radio: ask for
+   it with 8. It comes from the radio like any message.
+4. **What I sent** and was in the queue the last time, but isn't any more, is delivered, unless
+   it is older than 30 or 90 days.
+5. **Sort** by the date inside the message, and never show the same sender, date and text twice.
+   If the receipt is 0, compare sender, time and length. If in doubt, ask for it again.
+6. The other radio needs mine as a contact, and the other way round: Radios has the keys. A
+   message is locked for one radio, so send to the one that was used last.
+
+If a radio that stayed on has lost a message, it ignores the same packet until it has heard about
+160 others. Then a new try helps, with the same date and text.
+
 ### Leaving, and telling those in charge
 
 | | Question | Answer |
@@ -280,7 +345,7 @@ as a repetition.
 
 Results: 0 kept, 1 too fast, 2 mailbox full, 3 not allowed, 4 no such room or
 person, 5 the flash chip doesn't work, 6 older than the last one from this radio (a
-recording, or its clock was set back).
+recording, or its clock was set back). For Hand in also 7, see the queue.
 
 ### Several radios, one account
 

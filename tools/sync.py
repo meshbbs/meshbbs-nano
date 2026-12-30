@@ -16,11 +16,13 @@ Python package "meshcore", but not for the class App, which works with any way t
 """
 import argparse, asyncio, hashlib, json, os, random, re, struct, sys, time
 
-HELLO, MISSING, REST, WRITE, READ, WHO, DAYS, SKETCH, KEY, HAND_IN, HAVE, LEAVE = range(1, 13)
+HELLO, MISSING, REST, WRITE, READ, WHO, DAYS, SKETCH, KEY, HAND_IN, HAVE, LEAVE, RADIOS = range(1, 14)
 LATER, NO = 0, 255
 NEWEST, TEXTS, PRINTS, PICK = 1, 2, 4, 8
-PRIVATE, LOG, LETTERS = 1, 2, 4
-RESULTS = ["kept", "too fast", "mailbox full", "not allowed", "no such room or person", "the chip doesn't work", "too old"]
+PRIVATE, LOG, LETTERS, WAITING = 1, 2, 4, 8
+QUEUE = 200
+ON_RADIO, ASKED_FOR = 1, 2
+RESULTS = ["kept", "too fast", "mailbox full", "not allowed", "no such room or person", "the chip doesn't work", "too old", "send it again"]
 MOST = 143
 A_MINUTE = 20
 DIFFERENCES = 38
@@ -217,8 +219,10 @@ class Refused(Exception):
 class App:
     """`ask` sends one question and returns the answer, or None if nothing came."""
 
-    def __init__(self, ask, have=None, sleep=asyncio.sleep, now=time.time):
+    def __init__(self, ask, have=None, sleep=asyncio.sleep, now=time.time, queue=False):
         self.ask, self.sleep, self.now = ask, sleep, now
+        # Whether this app says which private messages it has: see have_these
+        self.queue = queue
         # Files from before there was more than one channel start again
         have = have if have and "logs" in have else {}
         # By number: room, from, to, date, text. For each channel by fingerprint: date, text
@@ -272,7 +276,7 @@ class App:
     async def hello(self):
         rooms, first = {}, 0
         while True:
-            a = await self.question(HELLO, bytes([first]))
+            a = await self.question(HELLO, bytes([first, self.queue]))
             if a.u8() != 1:
                 raise Refused("this board speaks a newer language")
             self.level, self.me, self.date, names, first = a.u8(), a.u8(), a.u32(), a.u16(), a.u8()
@@ -448,7 +452,7 @@ class App:
         """All that is new, private messages first."""
         rooms = await self.hello()
         count = 0
-        for room in sorted(rooms, key=lambda r: (not rooms[r]["kind"] & LETTERS, not rooms[r]["kind"] & PRIVATE)):
+        for room in sorted((r for r in rooms if r != QUEUE), key=lambda r: (not rooms[r]["kind"] & LETTERS, not rooms[r]["kind"] & PRIVATE)):
             count += await (self.fetch_log if rooms[room]["kind"] & LOG else self.fetch)(room)
             if rooms[room]["kind"] & LOG:
                 await self.hand_in(room)
@@ -489,6 +493,48 @@ class App:
             if last >= 0 and asked[-1] == last:
                 todo = [t for t in todo if t not in asked]
         return first
+
+    # Private messages from radio to radio, of which the board only has the locked packet
+
+    async def waiting(self):
+        """What the board keeps for me or from me: number, from, to, state, time, receipt."""
+        found, to = [], 0
+        while True:
+            a = await self.question(MISSING, bytes([QUEUE, 0]) + var(to))
+            more = a.u8()
+            number = date = 0
+            while a.more():
+                step = a.var()
+                number = number - step if number else step
+                author, reader, state = a.u8(), a.u8(), a.u8()
+                date = (date + a.signed()) & 0xFFFFFFFF
+                a.u8()   # how long the packet is
+                found.append((number, author, reader, state, date, a.u32()))
+            if not more:
+                return found
+            to = number - 1
+
+    async def have_these(self, numbers):
+        """The phone has them, so the board can delete them."""
+        numbers, done = list(numbers), 0
+        while numbers:
+            some, numbers = numbers[:25], numbers[25:]
+            done += (await self.question(HAVE, bytes([len(some)]) + b"".join(var(n) for n in some))).u8()
+        return done
+
+    async def send_again(self, numbers):
+        """My radio lost these before the phone had them. They come as usual, from the radio."""
+        await self.question(MISSING, bytes([QUEUE, PICK, 0, len(numbers)]) + b"".join(struct.pack("<I", n) for n in numbers))
+
+    async def was_heard(self, to, receipt, tries=1):
+        """There was no receipt for a message to this account."""
+        a = await self.question(HAND_IN, struct.pack("<BBIB", QUEUE, to, receipt, tries))
+        return RESULTS[a.u8()]
+
+    async def radios(self, account):
+        """The keys of somebody's radios, the one used last first."""
+        a = await self.question(RADIOS, bytes([account]))
+        return [a.bytes(32) for _ in range(a.u8())]
 
     async def leave(self, name):
         """Deletes the account with all its posts and mail. The board doesn't know this radio
@@ -600,7 +646,7 @@ async def main():
         await app.who({m[1] for m in app.messages.values()} | {m[2] for m in app.messages.values() if m[2] < 250})
         name = lambda i: app.people.get(i, {}).get("name", f"account {i}")
         for r, x in rooms.items():
-            print(f"{r} {x['name']}: {['', 'private', 'channel', 'private channel', 'private messages'][x['kind']]}")
+            print(f"{r} {x['name']}: {['', 'private', 'channel', 'private channel', 'private messages', '', '', '', 'waiting'][x['kind']]}")
             all = [(d, t) for d, t in app.logs.get(r, {}).values()] if x["kind"] & LOG else \
                   [(d, f"#{i} {name(f)}{' to ' + name(t) if x['kind'] & LETTERS else ''}: {text}") for i, (room, f, t, d, text) in app.messages.items() if room == r]
             for date, text in sorted(all)[-10:]:

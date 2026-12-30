@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tries sync.py with the real board, without a radio: python3 tools/sync_test.py"""
 import asyncio, ctypes, os, random, struct, subprocess, sys, tempfile, unittest
-from sync import DAY, HAND_IN, LOG, App, Refused, clean, differences, fingerprint, sketch, times
+from sync import ASKED_FOR, DAY, HAND_IN, LOG, ON_RADIO, QUEUE, App, Refused, clean, differences, fingerprint, sketch, times
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DISK = """
@@ -30,7 +30,7 @@ def build():
         f.write(DISK)
     lib = os.path.abspath(board + "/target/release/libglue.a")
     # Only what is used here, and whatever that needs
-    used = ["bbs_start", "bbs_tick", "bbs_input", "bbs_output", "bbs_ask"]
+    used = ["bbs_start", "bbs_tick", "bbs_input", "bbs_output", "bbs_ask", "bbs_overheard"]
     under = "_" if sys.platform == "darwin" else ""
     subprocess.run(["cc", "-shared", "-fPIC", "-o", out + "/board.so", out + "/disk.c", *[f"-Wl,-u,{under}{f}" for f in used], lib], check=True)
     return ctypes.CDLL(out + "/board.so")
@@ -75,6 +75,12 @@ class Board:
 
     def now(self):
         return self.NOW + self.ms // 1000
+
+    def overhear(self, to, by, packet, receipt=0, what=0):
+        """A private message between two radios, as it is on the air."""
+        data = struct.pack("<I", receipt) + bytes([to + 1, by + 1]) + packet
+        ctypes.memmove(self.lib.bbs_input(), data, len(data))
+        return self.lib.bbs_overheard(len(data), what, ctypes.c_uint64(self.ms), self.now())
 
     def pass_time(self, seconds):
         for _ in range(int(seconds) or 1):
@@ -232,6 +238,35 @@ class Tests(unittest.TestCase):
         for _ in range(300):
             found = differences(sketch(random.sample(range(1, 1 << 32), random.randrange(6, 30)), 5))
             self.assertTrue(found is None or len(found) == 5)
+
+    def test_the_queue(self):
+        for lose, most in ((0, 156), (0.3, 156), (0.3, 96)):
+            board = Board(self.lib)
+            alice, bob, carol = [board.app(i, None, lose, most) for i in range(3)]
+            for app in (alice, bob, carol):
+                app.queue = True
+                asyncio.run(app.hello())
+            # Thirty from Alice to Bob: each one his radio has, but his app only every other
+            for i in range(30):
+                self.assertEqual(board.overhear(1, 0, os.urandom(2 + 16 * (2 + i % 9)), 1000 + i, ON_RADIO), 1)
+            waits = asyncio.run(bob.waiting())
+            self.assertEqual([(w[1], w[2], w[3], w[5]) for w in waits], [(0, 1, ON_RADIO, 1029 - i) for i in range(30)])
+            self.assertEqual(asyncio.run(alice.waiting()), waits)
+            self.assertEqual(asyncio.run(carol.waiting()), [])
+            self.assertIn(QUEUE, asyncio.run(bob.hello()))
+            asyncio.run(bob.have_these(w[0] for w in waits[::2]))
+            left = asyncio.run(bob.waiting())
+            self.assertEqual(left, waits[1::2])
+            asyncio.run(bob.send_again([left[0][0]]))
+            self.assertEqual([w[3] for w in asyncio.run(bob.waiting())[:2]], [0, ON_RADIO])
+            asyncio.run(bob.have_these(w[0] for w in left))
+            self.assertNotIn(QUEUE, asyncio.run(alice.hello()))
+            # The board heard one, and another it didn't
+            self.assertEqual(board.overhear(2, 0, os.urandom(18)), 1)
+            self.assertEqual(asyncio.run(alice.was_heard(2, 77)), "kept")
+            self.assertEqual(asyncio.run(alice.was_heard(2, 78)), "send it again")
+            self.assertEqual([w[3:4] + w[5:] for w in asyncio.run(alice.waiting())], [(ASKED_FOR, 77)])
+            self.assertEqual(asyncio.run(alice.radios(1)), [bytes([2]) * 32])
 
     def test_leaving_and_reporting(self):
         board = Board(self.lib, [(0, 1, 255, Board.NOW, b"by Bob"), (0, 2, 255, Board.NOW, b"by Carol"), (1, 1, 0, Board.NOW, b"Bob to Alice")])

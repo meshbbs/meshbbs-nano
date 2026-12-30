@@ -28,7 +28,9 @@ const DAYS: u8 = 7;
 const SKETCH: u8 = 8;
 const KEY: u8 = 9;
 const HAND_IN: u8 = 10;
+const HAVE: u8 = 11;
 const LEAVE: u8 = 12;
+const RADIOS: u8 = 13;
 /// Answers that aren't what was asked for.
 const LATER: u8 = 0;
 const NO: u8 = 255;
@@ -47,11 +49,13 @@ const FORBIDDEN: u8 = 3;
 const NOWHERE: u8 = 4;
 const BROKEN: u8 = 5;
 const OLD: u8 = 6;
+const AGAIN: u8 = 7;
 
 /// What kind of room.
 const PRIVATE: u8 = 1;
 const LOG: u8 = 2;
 const LETTERS: u8 = 4;
+const WAITING: u8 = 8;
 
 /// In the length of a text: only the beginning, and how much of it.
 const CUT: u8 = 255;
@@ -205,7 +209,11 @@ impl Node {
         }
         let mut q = Reader(question);
         let done = match q.u8() {
-            Some(HELLO) => self.hello(u, q, most, now, out),
+            Some(HELLO) => {
+                self.has_app(account, byte(q.0, 1) & 1 > 0, disk);
+                self.hello(u, q, most, now, out)
+            }
+            Some(MISSING) if crate::is_locked(byte(q.0, 0)) => self.waiting_for(u, q, most, disk, out),
             Some(MISSING) => self.missing(u, q, most, disk, out),
             Some(REST) => self.rest(u, q, most, disk, out),
             Some(WRITE) => self.written(u, q, sent, now, disk, out),
@@ -214,7 +222,10 @@ impl Node {
             Some(DAYS) => self.days(u, q, most, disk, out),
             Some(SKETCH) => self.sketch(u, q, most, disk, out),
             Some(KEY) => self.key(u, q, out),
+            Some(HAND_IN) if crate::is_locked(byte(q.0, 0)) => self.was_heard(u, q, now, disk, out),
             Some(HAND_IN) => self.hand_in(u, q, now, disk, out),
+            Some(HAVE) => self.have(u, q, disk, out),
+            Some(RADIOS) => self.radios_of(q, most, out),
             Some(LEAVE) => self.farewell(u, q, sent, now, disk, out),
             _ => None,
         };
@@ -257,9 +268,22 @@ impl Node {
             one.put(name);
             if out.n + one.n > most {
                 *out.b.get_mut(next)? = r;
-                break;
+                return Some(());
             }
             out.put(one.get());
+        }
+        // Only if something is waiting, and after all the others
+        let me = self.main(u);
+        let mut mine = self.all().filter(|m| crate::is_locked(m.room) && (m.to == me || m.from == me)).map(|m| m.id);
+        if let Some(oldest) = mine.next() {
+            let mut one = Buf::<48>::new();
+            one.put(&[crate::QUEUE_ROOM, WAITING]);
+            one.var(oldest);
+            one.var(mine.next_back().unwrap_or(oldest));
+            one.put(b"\0\x05Queue");
+            if out.n + one.n > most || !out.put(one.get()) {
+                *out.b.get_mut(next)? = crate::QUEUE_ROOM;
+            }
         }
         Some(())
     }
@@ -338,12 +362,12 @@ impl Node {
     fn visible(&self, u: u8, id: u32) -> Option<&Message> {
         let m = self.numbered(id)?;
         let me = self.main(u);
-        (self.may_see(u, m.room) && (m.room != MAIL || m.to == me || m.from == me)).then_some(m)
+        (self.may_see(u, m.room) && (!crate::is_letter(m.room) || m.to == me || m.from == me)).then_some(m)
     }
 
     fn rest(&self, u: u8, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (id, from) = (q.var()?, q.u8()?);
-        let kept = Kept::read(self.visible(u, id)?, disk)?;
+        let kept = Kept::read(self.visible(u, id).filter(|m| !crate::is_locked(m.room))?, disk)?;
         let text = kept.text().get(from as usize..)?;
         out.put(&[REST, kept.text().len() as u8]);
         out.put(text.get(..text.len().min(most.saturating_sub(2)))?);
@@ -482,7 +506,7 @@ impl Node {
     fn may_know(&self, u: u8, other: u8) -> bool {
         let admin = self.users.get(u as usize).is_some_and(|x| x.level >= ADMIN);
         let member = self.users.get(other as usize).is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE));
-        let seen = || self.all().any(|m| (m.from == other || (m.room == MAIL && m.to == other)) && self.visible(u, m.id).is_some());
+        let seen = || self.all().any(|m| (m.from == other || (crate::is_letter(m.room) && m.to == other)) && self.visible(u, m.id).is_some());
         admin || member || seen()
     }
 
@@ -662,6 +686,142 @@ impl Node {
             BROKEN
         };
         out.put(&[LEAVE, result]);
+        Some(())
+    }
+}
+
+// Locked private messages, which the board only overheard
+
+impl Node {
+    fn has_app(&mut self, account: u8, app: bool, disk: &mut impl Disk) {
+        if let Some(x) = self.users.get(account as usize).copied().filter(|x| crate::LINKS && x.is(crate::APP) != app) {
+            self.save(disk, b'F', &[&[account, x.flags ^ crate::APP]]);
+        }
+    }
+
+    /// What is waiting for me or from me, the newest first. Or with a list of numbers: send
+    /// me those again.
+    fn waiting_for(&mut self, u: u8, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (_, how, to) = (q.u8()?, q.u8()?, q.var()?);
+        let me = self.main(u);
+        out.put(&[MISSING, 0]);
+        if how & PICK != 0 {
+            let count = q.u8()? as usize;
+            for id in q.0.get(..count * 4)?.as_chunks::<4>().0 {
+                let id = u32::from_le_bytes(*id);
+                let mine = self.numbered(id).copied().filter(|m| crate::is_locked(m.room) && m.to == me && m.room & crate::ON_RADIO > 0);
+                if let Some(m) = mine {
+                    self.save(disk, b'H', &[&id.to_le_bytes(), &[m.room & !crate::ON_RADIO]]);
+                }
+            }
+            self.arrive(u);
+            return Some(());
+        }
+        let to = if to == 0 { u32::MAX } else { to };
+        let (mut id_before, mut date_before) = (0u32, 0u32);
+        for m in self.all().rev().filter(|m| m.id <= to && crate::is_locked(m.room) && (m.to == me || m.from == me)) {
+            let mut body = [0u8; crate::LOCKED];
+            disk.read(m.at + 3, &mut body);
+            let date = crate::u32at(&body, 7);
+            let mut one = Buf::<32>::new();
+            one.var(m.id.abs_diff(id_before));
+            one.put(&[m.from, m.to, m.room - crate::QUEUE_ROOM]);
+            one.signed(date.wrapping_sub(date_before) as i32);
+            one.put(&[(m.len as usize).saturating_sub(crate::LOCKED) as u8]);
+            one.put(body.get(11..)?);
+            if out.n + one.n > most {
+                *out.b.get_mut(1)? = 1;
+                break;
+            }
+            out.put(one.get());
+            (id_before, date_before) = (m.id, date);
+        }
+        Some(())
+    }
+
+    /// The app of the sender had no receipt from the other radio, and asks if the board heard
+    /// the message at least. It also says how often it was sent: of a short one the board has
+    /// each try, and doesn't know that they are the same.
+    fn was_heard(&mut self, u: u8, mut q: Reader, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (_, to, receipt) = (q.u8()?, q.u8()?, q.u32()?);
+        let tries = q.u8().unwrap_or(1);
+        let me = self.main(u);
+        let mut newest = None;
+        for m in self.all().rev().filter(|m| crate::is_locked(m.room) && (m.from, m.to) == (me, to)) {
+            let mut rec = [0u8; 260];
+            disk.read(m.at, &mut rec);
+            let body = rec.get(3..)?;
+            let (date, number) = (crate::u32at(body, 7), crate::u32at(body, 11));
+            // The latest one of which nobody knew the number has to be it
+            if number == receipt || (number == 0 && newest.is_none() && now.unix.saturating_sub(date) < 600) {
+                newest = Some((*m, number, rec));
+            }
+            if number == receipt {
+                break;
+            }
+        }
+        let result = match newest {
+            Some((m, number, mut rec)) => {
+                for _ in 1..tries.min(8) {
+                    let early = |x: &&Message| x.id < m.id && crate::is_locked(x.room) && x.room & crate::ASKED_FOR == 0 && (x.from, x.to, x.len) == (m.from, m.to, m.len);
+                    let Some(x) = self.all().rev().find(early).copied().filter(|x| number != receipt && x.len as usize == crate::LOCKED + 20) else { break };
+                    self.erase(&x, disk);
+                }
+                let room = m.room | crate::ASKED_FOR;
+                let done = if number == receipt {
+                    room == m.room || self.save(disk, b'H', &[&m.id.to_le_bytes(), &[room]])
+                } else {
+                    // The number is in the middle of the record, so once more with it
+                    let id = self.last_id + 1;
+                    copy(rec.get_mut(3..7)?, &id.to_le_bytes());
+                    copy(rec.get_mut(7..8)?, &[room]);
+                    copy(rec.get_mut(14..18)?, &receipt.to_le_bytes());
+                    self.save(disk, b'P', &[rec.get(3..3 + m.len as usize)?]) && self.erase(&m, disk)
+                };
+                if done { KEPT } else { BROKEN }
+            }
+            None if !self.is_member(to) || self.main(to) != to || to == me => NOWHERE,
+            None if self.mail_full(me, to).is_some() => FULL,
+            None => AGAIN,
+        };
+        out.put(&[HAND_IN, result]);
+        Some(())
+    }
+
+    /// The app has these now, so nobody needs them here any more.
+    fn have(&mut self, u: u8, mut q: Reader, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (count, me) = (q.u8()?, self.main(u));
+        let mut done = 0;
+        for _ in 0..count {
+            let id = q.var()?;
+            let mine = self.numbered(id).copied().filter(|m| crate::is_locked(m.room) && m.to == me);
+            done += mine.is_some_and(|m| self.erase(&m, disk)) as u8;
+        }
+        out.put(&[HAVE, done]);
+        Some(())
+    }
+
+    /// The keys of somebody's radios, the one used last first. An app needs them as contacts.
+    fn radios_of(&self, mut q: Reader, most: usize, out: &mut Buf<ANSWER>) -> Option<()> {
+        let account = q.u8()?;
+        if !self.is_member(account) || self.main(account) != account {
+            return None;
+        }
+        out.put(&[RADIOS, 0]);
+        // Quarters of days since it was used, from few to many
+        let ago = |r: u8| {
+            let here = self.here.get(r as usize).copied().unwrap_or(0);
+            (self.users.get(r as usize).map_or(u16::MAX, |x| self.quarter.wrapping_sub(x.used)), u32::MAX - here, r)
+        };
+        let mut last = None;
+        while let Some(next) = self.radios(account).map(ago).filter(|a| last.is_none_or(|l| *a > l)).min() {
+            if out.n + 32 > most {
+                break;
+            }
+            out.put(&self.users.get(next.2 as usize)?.key);
+            *out.b.get_mut(1)? += 1;
+            last = Some(next);
+        }
         Some(())
     }
 }

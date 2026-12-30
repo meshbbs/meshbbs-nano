@@ -134,6 +134,8 @@ struct World {
     sent: Vec<(u64, u8, u8, String)>,
     /// Which of those began with the board's own sign.
     signs: Vec<bool>,
+    /// (time, recipient, packet) of everything locked that was sent on.
+    passed: Vec<(u64, u8, Vec<u8>)>,
     /// The date on the last of them.
     when: u32,
     acks: u32,
@@ -159,6 +161,7 @@ impl World {
             dead: false,
             sent: vec![],
             signs: vec![],
+            passed: vec![],
             when: 0,
             acks: 0,
             clock: 0,
@@ -267,6 +270,23 @@ impl World {
                 self.resets += 1;
                 self.flood = 1;
                 vec![vec![0]]
+            }
+            2 if c[1] == AS_IT_IS => {
+                // Something locked goes out as it is, or it's gone by now
+                let mut packet = Buf::new();
+                assert!(c.len() == 13 && self.n.locked(u32at(c, 3), &mut self.disk, &mut packet));
+                let known = u32at(packet.get(), 0);
+                self.passed.push((self.now.ms, c[7], packet.get()[4..].to_vec()));
+                self.acks += 1;
+                let number = if known > 0 { known } else { 0x4000_0000 + self.acks };
+                let mut f = vec![6, 0];
+                f.extend(number.to_le_bytes());
+                f.extend(4000u32.to_le_bytes());
+                let mut v = vec![f];
+                if !self.unreachable.contains(&c[7]) {
+                    v.push([&[0x82][..], &number.to_le_bytes(), &[0; 4]].concat());
+                }
+                v
             }
             2 => {
                 // Posts say whose they are: "1>" and the text
@@ -2418,11 +2438,13 @@ fn strange_questions_do_no_harm() {
         (x >> 16) as u8
     };
     assert!(w.n.set_log(true, &mut w.disk) && w.hears(5, b"Zoe: hello", w.now));
+    assert!(w.n.overheard(&locked(2, 1, 3, 1), 0, false, true, w.now, &mut w.disk));
+    let queued = w.n.last_id;
     let (last, users) = (w.n.last_id, w.n.user_count);
     for i in 0..60_000 {
         let mut q: Vec<u8> = (0..byte() % 40).map(|_| if byte() < 90 { byte() % 6 } else { byte() }).collect();
         if let Some(first) = q.first_mut().filter(|_| i % 3 > 0) {
-            *first = [1, 2, 3, 5, 6, 7, 8][i % 7];
+            *first = [1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13][i % 11];
         }
         w.n.air = HALL_AIR_MAX;
         w.n.asked = [0; USERS];
@@ -2433,8 +2455,9 @@ fn strange_questions_do_no_harm() {
         assert_eq!(there, who == 3);
         assert!(out.get().len() <= 96 + (i % 2) * 60);
         let has = |t: &[u8]| out.get().windows(t.len()).any(|x| x == t);
-        assert!(!has(b"only") && !has(b"Casa"), "{q:?}");
+        assert!(!has(b"only") && !has(b"Casa") && !has(b"Queue"), "{q:?}");
     }
+    assert!(w.n.numbered(queued).is_some_and(|m| m.room == QUEUE_ROOM | ASKED_FOR), "not theirs");
     let posts = (last + 1..=w.n.last_id).count();
     assert!(w.n.user_count == users && posts < 200, "{posts}");
     assert!(w.dm(1, "R").contains("for Casa only"));
@@ -3173,7 +3196,7 @@ fn shortcuts(n: &Node) {
             let wanted = |r: u8| only.is_none_or(|o| o == r);
             let slow = n.messages[..n.message_count as usize].iter().find(|m| {
                 let theirs = m.from != NOBODY && m.from != me && m.from != HEARD && (m.room != MAIL || m.to == me);
-                theirs && m.id > marks[m.room as usize] && wanted(m.room) && n.may_see(u, m.room)
+                theirs && !is_locked(m.room) && m.id > marks[m.room as usize] && wanted(m.room) && n.may_see(u, m.room)
             });
             assert_eq!(n.next_in(u, wanted).map(|m| m.id), slow.map(|m| m.id), "{u} {only:?}");
         }
@@ -3768,7 +3791,9 @@ fn how_large() {
 
 /// What the app asks about rooms: number, kind, oldest, newest, name.
 fn rooms(w: &mut World, who: u8) -> Vec<(u8, u8, String)> {
-    let mut b = asks(w, who, &[1, 0], 156);
+    // As whatever app this person has
+    let app = w.n.users.iter().any(|u| u.key[0] == who && u.is(APP)) as u8;
+    let mut b = asks(w, who, &[1, 0, app], 156);
     b.take(11);
     let mut all = vec![];
     while b.0.len() > 5 {
@@ -4361,4 +4386,264 @@ fn a_recorded_goodbye_throws_nobody_out() {
     assert_eq!((ask(&mut w, today + 1, today), ask(&mut w, 0, today), ask(&mut w, u32::MAX, today)), (old.clone(), old.clone(), old));
     // But the real one works, also from a radio that is years behind
     assert_eq!(ask(&mut w, today - 3_000, 5), yes);
+}
+
+/// A private message as it is on the air: to whom, from whom, and the rest is locked.
+fn locked(to: u8, from: u8, blocks: usize, what: u8) -> Vec<u8> {
+    // Tries of the same message are the same after the first block
+    let mut p = vec![to, from];
+    p.extend((0..2 + 16 * blocks).map(|i| if i < 18 { what.wrapping_mul(37) ^ i as u8 } else { (what & 0xF0).wrapping_add((i as u8).wrapping_mul(3)) }));
+    p
+}
+
+fn waiting(w: &mut World, who: u8) -> Vec<(u32, u8, u8, u8, u32)> {
+    let mut a = asks(w, who, &[&[2, 200, 0][..], &var(0)].concat(), 156);
+    assert_eq!((a.u8(), a.u8()), (2, 0));
+    let (mut all, mut id) = (vec![], 0);
+    while !a.0.is_empty() {
+        let step = a.var();
+        id = if id > 0 { id - step } else { step };
+        let (from, to, state) = (a.u8(), a.u8(), a.u8());
+        a.var();
+        a.u8();
+        all.push((id, from, to, state, u32::from_le_bytes(a.take(4).try_into().unwrap())));
+    }
+    all
+}
+
+fn has_app(w: &mut World, who: u8) {
+    asks(w, who, &[1, 0, 1], 156);
+}
+
+/// Private messages go from radio to radio. The board only keeps what wasn't confirmed, and
+/// can't open it. Luca, 2026-12-30: "it should JUST WORK".
+#[test]
+fn a_locked_message_waits_for_the_radio() {
+    let mut w = casa();
+    w.pass(3 * HOUR);
+    let (one, now) = (locked(2, 1, 3, 0x10), w.now);
+    // Confirmed, and no app that could say more: nothing to do
+    let end = w.n.log_end;
+    assert!(w.n.overheard(&one, 0, true, false, now, &mut w.disk) && w.n.log_end == end);
+    // Not confirmed. Bob's radio was tried just now, so not at once
+    assert!(w.n.overheard(&one, 0, false, false, now, &mut w.disk));
+    w.pass(50 * 60_000);
+    assert!(w.passed.is_empty());
+    w.pass(20 * 60_000);
+    assert_eq!(w.passed.iter().map(|p| (p.1, &p.2)).collect::<Vec<_>>(), [(2, &one)]);
+    // Bob has no app that says what it has, so that was all
+    w.pass(5 * HOUR);
+    assert!(w.passed.len() == 1 && !w.n.all().any(|m| is_locked(m.room)));
+    // The next try of the same message takes the place of the one before, also after a restart
+    for what in 0x20..0x24 {
+        assert!(w.n.overheard(&locked(2, 1, 3, what), 0, false, false, w.now, &mut w.disk));
+        assert!(w.n.overheard(&locked(2, 1, 3, what), 0, false, false, w.now, &mut w.disk), "the same once more");
+        *w.n = Node::new();
+        w.n.boot(&mut w.disk, 7);
+        w.n.hall = true;
+    }
+    assert_eq!(w.n.all().filter(|m| is_locked(m.room)).count(), 1);
+    // Short ones can't be told apart, so all of them stay
+    for what in 0x30..0x33 {
+        assert!(w.n.overheard(&locked(2, 1, 1, what), 0, false, false, w.now, &mut w.disk));
+    }
+    // A sign of life, and they come at once
+    w.passed.clear();
+    w.dm(2, "PING");
+    w.pass(120_000);
+    let mut got: Vec<_> = w.passed.iter().map(|p| p.2.clone()).collect();
+    got.sort();
+    let mut all = vec![locked(2, 1, 3, 0x23), locked(2, 1, 1, 0x30), locked(2, 1, 1, 0x31), locked(2, 1, 1, 0x32)];
+    all.sort();
+    assert_eq!(got, all);
+    // What isn't between two people here is nobody's business
+    for (to, from) in [(2, 9), (9, 1), (9, 9), (2, 2), (0, 0)] {
+        assert!(!w.n.overheard(&locked(to, from, 3, 1), 0, false, false, w.now, &mut w.disk));
+    }
+    for n in [0, 1, 4, 19, 185, 250] {
+        assert!(!w.n.overheard(&[&[2, 1][..], &vec![7; n]].concat()[..n], 0, false, false, w.now, &mut w.disk));
+    }
+    sound(&mut w);
+}
+
+/// The radio has it, but goes off before the phone comes.
+#[test]
+fn a_locked_message_waits_for_the_app() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    has_app(&mut w, 2);
+    let (one, two) = (locked(2, 1, 4, 0x10), locked(2, 1, 4, 0x50));
+    assert!(w.n.overheard(&one, 0xAABB_CCDD, true, false, w.now, &mut w.disk) && w.n.overheard(&two, 0, false, true, w.now, &mut w.disk));
+    let both = waiting(&mut w, 2);
+    assert_eq!(both.iter().map(|m| (m.1, m.2, m.3, m.4)).collect::<Vec<_>>(), [(0, 1, 2, 0), (0, 1, 1, 0xAABB_CCDD)]);
+    assert_eq!(waiting(&mut w, 1), both, "whoever wrote them sees the same");
+    assert!(rooms(&mut w, 2).contains(&(200, 8, "Queue".into())) && rooms(&mut w, 1).contains(&(200, 8, "Queue".into())));
+    // Nobody else hears about it, in any way
+    assert!(waiting(&mut w, 3).is_empty() && !rooms(&mut w, 3).iter().any(|r| r.0 == 200));
+    for (id, ..) in &both {
+        assert_eq!(asks(&mut w, 3, &[&[3][..], &var(*id), &[0]].concat(), 156).u8(), 255);
+        assert_eq!(asks(&mut w, 2, &[&[3][..], &var(*id), &[0]].concat(), 156).u8(), 255, "it isn't a text");
+        assert_eq!(asks(&mut w, 3, &[&[11, 1][..], &var(*id)].concat(), 156).take(2), [11, 0]);
+        assert_eq!(asks(&mut w, 1, &[&[11, 1][..], &var(*id)].concat(), 156).take(2), [11, 0], "nor may the sender");
+        assert!(!w.dm(3, &format!("D {id}")).contains("Deleted"));
+    }
+    for text in ["R", "R 1", "R 9999", "M", "K", "C 200", "C Queue", "USERS"] {
+        for who in 1..=3 {
+            let all = w.dm(who, text);
+            assert!(!all.contains("Queue") && !all.contains('\u{fffd}') && !all.contains(&format!("#{}", both[0].0)), "{text}: {all}");
+        }
+    }
+    // Not even the sysop deletes what is between two others
+    assert!(w.n.overheard(&locked(2, 3, 2, 9), 0, true, false, w.now, &mut w.disk));
+    let between = w.n.last_id;
+    assert!(!w.dm(1, &format!("D {between}")).contains("Deleted") && w.dm(3, &format!("D {between}")).contains("Deleted"));
+    w.passed.clear();
+    w.pass(4 * HOUR);
+    assert!(w.passed.len() <= 1, "the one on the radio is not sent again");
+    // A restart and tidying keep what is known about them
+    for tidy in [false, true] {
+        let before = waiting(&mut w, 2);
+        if tidy {
+            let mut new = Mem::default();
+            assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+            w.disk = new;
+        }
+        w = World::room(w.disk);
+        assert_eq!(waiting(&mut w, 2), before);
+        assert!(before.iter().all(|m| m.3 & 1 == 1), "{before:?}");
+    }
+    // Bob's phone never got the first one from the radio, and asks for it
+    let first = both[1].0;
+    asks(&mut w, 2, &[&[2, 200, 8][..], &var(0), &[1], &first.to_le_bytes()].concat(), 156);
+    w.pass(60_000);
+    assert_eq!(w.passed.iter().map(|p| (p.1, &p.2)).collect::<Vec<_>>(), [(2, &one)]);
+    // Now it has both. Nothing is left, also not on the chip
+    let ids = [&[11, 3][..], &var(both[0].0), &var(first), &var(777)].concat();
+    assert_eq!(asks(&mut w, 2, &ids, 156).take(2), [11, 2]);
+    assert!(waiting(&mut w, 1).is_empty() && !rooms(&mut w, 2).iter().any(|r| r.0 == 200));
+    let mut all = vec![0; w.n.log_end as usize];
+    w.disk.read(0, &mut all);
+    assert!(!all.windows(30).any(|x| one[4..34] == *x || two[4..34] == *x));
+    // Somebody goes back to an app that doesn't know about this
+    asks(&mut w, 2, &[1, 0], 156);
+    let end = w.n.all().count();
+    assert!(w.n.overheard(&one, 5, true, false, w.now, &mut w.disk) && w.n.all().count() == end);
+    sound(&mut w);
+}
+
+/// The app that wrote it knows the number of the receipt, and asks if the board heard it.
+#[test]
+fn did_you_hear_my_message() {
+    let mut w = casa();
+    let ask = |w: &mut World, who: u8, to: u8, receipt: u32, tries: u8| {
+        let mut a = asks(w, who, &[&[10, 200, to][..], &receipt.to_le_bytes(), &[tries]].concat(), 156);
+        (a.u8(), a.u8())
+    };
+    assert_eq!(ask(&mut w, 1, 1, 500, 1), (10, 7), "send it again");
+    for what in 0x31..0x35 {
+        assert!(w.n.overheard(&locked(2, 1, 1, what), 0, false, false, w.now, &mut w.disk));
+    }
+    // Four tries of a message that is so short that the board can't know that
+    assert_eq!((waiting(&mut w, 1).len(), ask(&mut w, 1, 1, 501, 4)), (4, (10, 0)));
+    let left = waiting(&mut w, 1);
+    assert_eq!(left.iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(2, 501)]);
+    // The answer got lost, and the next message has a number of its own
+    assert_eq!((ask(&mut w, 1, 1, 501, 4), waiting(&mut w, 1)), ((10, 0), left.clone()));
+    assert_eq!(ask(&mut w, 1, 1, 502, 1), (10, 7));
+    assert!(w.n.overheard(&locked(2, 1, 1, 0x40), 0, false, false, w.now, &mut w.disk));
+    assert_eq!((ask(&mut w, 1, 1, 502, 1), waiting(&mut w, 1).len()), ((10, 0), 2));
+    // It goes out as it came, whatever number it has now
+    w.passed.clear();
+    w.pass(3 * HOUR);
+    assert_eq!(w.passed.iter().map(|p| p.2.clone()).collect::<Vec<_>>(), [locked(2, 1, 1, 0x34), locked(2, 1, 1, 0x40)]);
+    // Not for somebody who isn't here, nor in the name of somebody else
+    assert!(w.n.overheard(&locked(2, 1, 2, 0x60), 0, false, false, w.now, &mut w.disk));
+    assert_eq!((ask(&mut w, 1, 9, 1, 1), ask(&mut w, 1, 0, 1, 1), ask(&mut w, 3, 1, 1, 1)), ((10, 4), (10, 4), (10, 7)));
+    // Which radios somebody has, as contacts for the other radio
+    let mut a = asks(&mut w, 1, &[13, 1], 156);
+    assert_eq!((a.u8(), a.u8(), a.take(32)), (13, 1, vec![2; 32]));
+    assert_eq!(asks(&mut w, 1, &[13, 9], 156).u8(), 255);
+}
+
+/// Anybody can make up a packet that looks as if it were from Alice.
+#[test]
+fn rubbish_does_not_block_what_is_real() {
+    let mut w = casa();
+    has_app(&mut w, 2);
+    w.unreachable.insert(2);
+    let mut x = 5u8;
+    let mut made_up = |w: &mut World| {
+        x = x.wrapping_mul(13).wrapping_add(7);
+        let mut p = locked(2, 1, 4, x);
+        p[30] = x;
+        p[31] = (w.n.last_id & 0xFF) as u8;
+        let now = w.now;
+        w.n.overheard(&p, 0, false, false, now, &mut w.disk)
+    };
+    assert_eq!((0..200).filter(|_| made_up(&mut w)).count(), FAVOURS);
+    let confirmed = (0..200u8).filter(|i| {
+        let mut p = locked(2, 1, 6, 0);
+        p[40] = *i;
+        w.n.overheard(&p, 0, true, false, w.now, &mut w.disk)
+    });
+    assert_eq!(confirmed.count(), FAVOURS_ON_RADIO);
+    // What an app asked for isn't counted there, and is always the first to go
+    let real = locked(2, 1, 5, 0x77);
+    assert!(w.n.overheard(&real, 9, false, true, w.now, &mut w.disk));
+    w.pass(2 * HOUR);
+    assert!(!w.passed.is_empty() && w.passed.iter().all(|p| p.2 == real));
+    // The others take turns once that one is through, and use little airtime
+    w.unreachable.clear();
+    w.passed.clear();
+    w.pass(5 * HOUR);
+    assert_eq!(w.passed[0].2, real);
+    w.unreachable.insert(2);
+    let had = w.passed.len();
+    let before = w.passed.iter().map(|p| p.2.clone()).collect::<std::collections::HashSet<_>>().len();
+    assert!(before > 1 && had < 2 * FAVOURS, "{before} {had}");
+    // The limits of the mailbox count for all of them together
+    let mut kept = 0;
+    for i in 0..MAILBOX as u32 + 50 {
+        let mut p = locked(2, 1, 3, 0);
+        p[25..29].copy_from_slice(&i.to_le_bytes());
+        kept += w.n.overheard(&p, 1_000 + i, false, true, w.now, &mut w.disk) as usize;
+    }
+    assert!(kept <= MAILBOX && w.n.mails_to(1) <= MAILBOX && kept > MAILBOX / 5, "{kept}");
+    assert!(w.dm(1, "M bob hello").contains("Not sent"));
+    sound(&mut w);
+}
+
+/// Nobody picks it up, or somebody leaves.
+#[test]
+fn locked_messages_do_not_stay_for_good() {
+    let mut w = casa();
+    has_app(&mut w, 2);
+    let start = w.now.unix;
+    for (what, on_radio) in [(0x10, true), (0x40, false)] {
+        assert!(w.n.overheard(&locked(2, 1, 4, what), 7, on_radio, true, w.now, &mut w.disk));
+    }
+    let after = |w: &World, days: u32| {
+        let (mut n, mut disk, mut new) = (Box::new(Node::new()), w.disk.clone(), Mem::default());
+        n.boot(&mut disk, 7);
+        // Somebody writes now and then, so the board knows what day it is
+        for d in (0..=days).step_by(20) {
+            assert!(n.save(&mut disk, b'P', &[&(n.last_id + 1).to_le_bytes(), &[LOBBY, 0, NOBODY], &(start + d * 86_400).to_le_bytes(), b"day"]));
+        }
+        assert!(n.save(&mut disk, b'P', &[&(n.last_id + 1).to_le_bytes(), &[LOBBY, 0, NOBODY], &(start + days * 86_400).to_le_bytes(), b"today"]));
+        assert!(n.compact(&mut disk, &mut new, u32::MAX));
+        let mut n = Box::new(Node::new());
+        n.boot(&mut new, 7);
+        n.all().filter(|m| is_locked(m.room)).map(|m| m.room & ON_RADIO).collect::<Vec<_>>()
+    };
+    assert_eq!((after(&w, 29), after(&w, 31), after(&w, 89), after(&w, 91)), (vec![1, 0], vec![0], vec![0], vec![]));
+    // Whoever leaves takes along what waits for them, and what they sent
+    for who in [2u8, 1] {
+        let mut x = World::room(w.disk.clone());
+        x.now.unix += 60;
+        let name: &[u8] = if who == 1 { b"alice" } else { b"bob" };
+        let date = x.now.unix.to_le_bytes();
+        assert_eq!(asks(&mut x, who, &[&[12][..], &date, name].concat(), 156).take(2), [12, 0]);
+        x.pass(20_000);
+        assert!(!x.n.all().any(|m| is_locked(m.room)), "{who}");
+    }
 }

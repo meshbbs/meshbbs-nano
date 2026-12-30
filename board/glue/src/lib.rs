@@ -181,6 +181,32 @@ pub extern "C" fn bbs_heard(room: u32, len: u32, ms: u64, unix: u32) -> u32 {
     node().heard(room as u8, u32::from_le_bytes(*date), text, Now { ms, unix }, disk()) as u32
 }
 
+/// Whether a private message to somebody whose key begins with `to`, from somebody whose key
+/// begins with `from`, could be between two people here. Then the board wants it.
+#[no_mangle]
+pub extern "C" fn bbs_between(to: u32, from: u32) -> u32 {
+    node().between(to as u8, from as u8) as u32
+}
+
+/// The radio overheard such a message: in `bbs_input` the number of its receipt, 4 bytes, or
+/// 0 if nobody knows it, and then the packet without its header and path. `what` is 1 if
+/// the other radio confirmed it, plus 2 if the app of the sender asked for it. The board
+/// can't open it, but sends it again. Returns 1 if that is taken care of.
+#[no_mangle]
+pub extern "C" fn bbs_overheard(len: u32, what: u32, ms: u64, unix: u32) -> u32 {
+    let Some((receipt, packet)) = the!(IN).get(..len as usize).and_then(|b| b.split_first_chunk::<4>()) else { return 0 };
+    node().overheard(packet, u32::from_le_bytes(*receipt), what & 1 > 0, what & 2 > 0, Now { ms, unix }, disk()) as u32
+}
+
+/// The command to send something with type 127 has only the number of a message instead of a
+/// text: a packet to be sent as it is. This puts it in `bbs_output`, after the number of its
+/// receipt or 0. Returns the length of both, or 0 if it is gone.
+#[no_mangle]
+pub extern "C" fn bbs_locked(id: u32) -> u32 {
+    let out = the!(OUT);
+    if node().locked(id, disk(), out) { out.get().len() as u32 } else { 0 }
+}
+
 /// Random bytes in `bbs_input`, 64 at most, for the codes that link another radio to an
 /// account. Call this after every start.
 #[no_mangle]
