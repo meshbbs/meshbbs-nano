@@ -62,6 +62,13 @@ pub extern "C" fn bbs_open(seed: u32) -> u32 {
     1
 }
 
+/// Clean a little more of the half that the log has left: 4 KB, which takes 50 ms
+/// or so. 1 if there is more to do. Call it often after `bbs_open`, until it is 0.
+#[no_mangle]
+pub extern "C" fn bbs_sweep() -> u32 {
+    disk().sweep() as u32
+}
+
 /// Tidy up at the next `bbs_open`, also if it isn't time yet.
 #[no_mangle]
 pub extern "C" fn bbs_tidy() {

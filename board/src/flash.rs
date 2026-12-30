@@ -5,7 +5,9 @@
 //! log, which only grows, and nothing is erased until it is nearly full. Then
 //! what is still needed goes to the other half. Its first bytes are written
 //! last, so a power failure at any moment leaves one good half. The old half is
-//! erased at once: messages that are deleted later must not live on there.
+//! erased right after that: messages that are deleted later must not live on
+//! there. Erasing takes long, and the radio has other things to do, so `sweep`
+//! does it in small steps.
 use crate::{copy, u32at, Disk, Node};
 use core::cell::RefCell;
 
@@ -44,6 +46,10 @@ pub struct Flash<C> {
     /// The position after the start of what is in the cache, or 0.
     cached: u32,
     failed: bool,
+    /// How many sectors of the other half may not be blank yet, from its start.
+    dirty: u32,
+    /// All of them were looked at, and nothing was written there since.
+    swept: bool,
 }
 
 /// One half as a disk.
@@ -80,6 +86,8 @@ impl<C: Chip> Flash<C> {
             cache: Aligned([0; CACHE]),
             cached: 0,
             failed: false,
+            dirty: 0,
+            swept: false,
         }
     }
 
@@ -95,18 +103,16 @@ impl<C: Chip> Flash<C> {
         self.number = a.max(b);
         if self.number == 0 {
             self.number = 1;
-            if !self.clear(0) || !self.clear(1) || !self.sign(0, 1) {
+            if !self.clear(0) || !self.sign(0, 1) {
                 return false;
             }
         }
-        // The power failed while moving, or before the old half was erased.
-        // Both leave something at the start
-        let other = 1 - self.half.min(1);
-        let first = self.start(other) - SECTOR;
-        let finished = self.blank(first) && self.blank(first + SECTOR);
-        if !finished && !self.clear(other) {
-            return false;
+        // The log may have left the other half just now, or the power failed
+        // while it was moving there
+        if !self.swept {
+            self.dirty = self.room() / SECTOR + 1;
         }
+        self.set_end(1 - self.half.min(1), 0);
         // The log has no gaps, so its end can be found by halving
         let (mut low, mut high) = (0, self.room() / CACHE as u32);
         while low < high {
@@ -129,13 +135,32 @@ impl<C: Chip> Flash<C> {
         self.failed || node.log_size() > self.room() / 4 * 3 || self.end_of(self.half) > node.log_size()
     }
 
+    /// Look at one more sector of the other half, and erase it if it isn't blank.
+    /// False once there is nothing left to do, or if the chip is broken: then
+    /// `tidy` will notice.
+    pub fn sweep(&mut self) -> bool {
+        let Some(i) = self.dirty.checked_sub(1) else { return false };
+        // The start goes last. Until then it shows which half is the older one
+        let ok = self.clean(self.start(1 - self.half.min(1)) - SECTOR + i * SECTOR);
+        if ok {
+            self.dirty = i;
+            self.swept = i == 0;
+        }
+        ok && i > 0
+    }
+
     /// Move what is still needed to the other half. Afterwards the board has to
-    /// `boot` again, also if this fails: then the old half still counts.
+    /// `open` this and `boot` again, also if it fails: then the old half still
+    /// counts. Takes much longer if `sweep` hasn't finished.
     pub fn tidy(&mut self, node: &mut Node) -> bool {
         let (old, new) = (self.half, 1 - self.half.min(1));
-        if !self.clear(new) {
-            return false;
+        while self.dirty > 0 {
+            if !self.sweep() && self.dirty > 0 {
+                return false;
+            }
         }
+        // Whatever happens next, `open` has to start over
+        self.swept = false;
         self.failed = false;
         let (most, number) = (self.room() / 2, self.number + 1);
         let this = RefCell::new(&mut *self);
@@ -144,8 +169,6 @@ impl<C: Chip> Flash<C> {
             return false;
         }
         (self.half, self.number) = (new, number);
-        // If this fails, `open` tries again
-        self.clear(old);
         true
     }
 
@@ -242,15 +265,19 @@ impl<C: Chip> Flash<C> {
         let first = self.start(half) - SECTOR;
         self.set_end(half, 0);
         for i in (0..self.room() / SECTOR + 1).rev() {
-            let sector = first + i * SECTOR;
-            if !self.blank(sector) {
-                self.cached = 0;
-                if !self.chip.erase(sector) || !self.blank(sector) {
-                    return false;
-                }
+            if !self.clean(first + i * SECTOR) {
+                return false;
             }
         }
         true
+    }
+
+    fn clean(&mut self, sector: u32) -> bool {
+        if self.blank(sector) {
+            return true;
+        }
+        self.cached = 0;
+        self.chip.erase(sector) && self.blank(sector)
     }
 
     fn blank(&mut self, sector: u32) -> bool {

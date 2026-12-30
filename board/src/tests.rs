@@ -886,6 +886,7 @@ fn a_bare_flash_chip_works_like_a_file() {
         }
         assert!(w.dm(1, "R").contains(&format!("round {round} post 399")));
     }
+    while w.disk.flash.as_mut().unwrap().sweep() {}
     let chip = w.disk.flash.as_mut().map(|f| f.chip().clone()).unwrap();
     assert!(!chip.data.windows(10).any(|x| x == b"secret two"));
     assert!(chip.erased.iter().all(|n| (1..=13).contains(n)), "{:?}", chip.erased);
@@ -914,7 +915,11 @@ fn a_deleted_message_is_gone_from_the_chip_at_once() {
         f.chip().power = None;
         let mut w = World::on(disk);
         assert!(has(&mut w, b"remember this"));
+        // Whether the message goes first or the old half
+        let sweep = |w: &mut World, n| (0..n).take_while(|_| w.disk.flash.as_mut().unwrap().sweep()).count();
+        sweep(&mut w, power % 5);
         assert!(w.dm(1, "D 1").contains("eleted"));
+        assert!(sweep(&mut w, 100) < 100);
         assert!(!has(&mut w, b"remember this"), "{power}");
     }
 }
@@ -964,6 +969,40 @@ fn a_broken_chip_is_noticed() {
     let mut f = w.disk.flash.take().unwrap();
     assert!(f.untidy(&w.n) && !f.tidy(&mut w.n));
     assert!(!Flash::new(Sim { data: vec![0; 8192], power: None, erased: vec![0; 2] }).open(), "too small");
+}
+
+/// The radio waits while the board tidies up, so what can happen before or after does.
+#[test]
+fn tidying_a_swept_chip_is_quick() {
+    let mut w = World::members(Mem::chip(64));
+    for i in 0..20 {
+        post(&mut w, &format!("post {i}"));
+    }
+    let f = w.disk.flash.as_mut().unwrap();
+    let steps = (0..1000).take_while(|_| f.sweep()).count();
+    assert_eq!(steps, 31);   // one step for each sector of a half, and the last says that it is done
+    let before = f.chip().erased.clone();
+    // As the radio does it: open, tidy, open
+    let mut node = Box::new(Node::new());
+    assert!(f.open() && !f.sweep());
+    node.boot(f, 7);
+    assert!(f.tidy(&mut node) && f.chip().erased == before);
+    *node = Node::new();
+    assert!(f.open());
+    node.boot(f, 7);
+    assert_eq!(node.last_id, 20);
+    let mut most = 0;
+    loop {
+        let before: u32 = f.chip().erased.iter().sum();
+        let more = f.sweep();
+        most = most.max(f.chip().erased.iter().sum::<u32>() - before);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(most, 1);
+    // The log left the first half. There is nothing on it any more
+    assert!(f.chip().data[..32 * 4096].iter().all(|b| *b == 0xFF));
 }
 
 #[test]
