@@ -104,6 +104,14 @@ pub extern "C" fn bbs_login(key: *const u8, role: u32) {
     node().login(key, role, disk());
 }
 
+/// Call this after `bbs_login` for somebody who got in with a password that is
+/// wrong, to tell them. `late` is 1 if there were too many for it to be compared.
+#[no_mangle]
+pub extern "C" fn bbs_wrong(key: *const u8, late: u32) {
+    // SAFETY: the host passes a whole key.
+    node().wrong(unsafe { &*(key as *const [u8; 32]) }, late != 0);
+}
+
 /// How many accounts there are, for `bbs_account`.
 #[no_mangle]
 pub extern "C" fn bbs_accounts() -> u32 {

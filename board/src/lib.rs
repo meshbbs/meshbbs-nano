@@ -1346,6 +1346,20 @@ impl Node {
         }
     }
 
+    /// Somebody got in although the password they gave was wrong, because the door
+    /// is open. Otherwise they wonder why they aren't who they wanted to be. `late`
+    /// if it was one too many, and not even compared. Call this after `login`.
+    pub fn wrong(&mut self, key: &[u8; 32], late: bool) {
+        let u = self.who(key).unwrap_or(NOBODY);
+        let guest = !self.users.get(u as usize).is_some_and(|u| u.trusted());
+        let text: &[u8] = match (late, guest) {
+            (true, _) => b"Too many wrong passwords. Try again in an hour.",
+            (_, true) => b"You're in as a guest. That password was wrong.",
+            _ => b"You're in, but that password was wrong.",
+        };
+        self.reply(key, text, About { user: u, ..ANSWER });
+    }
+
     /// The app of somebody who logged in still has the room open. Apps say so
     /// every minute or two. Strangers get nothing for it.
     pub fn stay(&mut self, key: &[u8; 32]) {

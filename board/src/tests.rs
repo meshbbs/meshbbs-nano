@@ -1309,6 +1309,25 @@ fn newcomers_get_the_sysops_own_words() {
 }
 
 #[test]
+fn a_wrong_password_is_no_secret() {
+    let mut w = casa();
+    w.dm(4, "REGISTER dora");
+    let mut hear = |who: u8, late| {
+        w.sent.clear();
+        w.n.wrong(&[who; 32], late);
+        w.pass(40_000);
+        to(&w, who).join("|")
+    };
+    // A stranger, somebody waiting, a guest: none of them is who they wanted to be
+    for who in [9, 4, 3] {
+        assert_eq!(hear(who, false), "You're in as a guest. That password was wrong.");
+    }
+    // A user stays one
+    assert_eq!(hear(2, false), "You're in, but that password was wrong.");
+    assert_eq!(hear(2, true), "Too many wrong passwords. Try again in an hour.");
+}
+
+#[test]
 fn logging_in_again_is_no_reason_for_another_welcome() {
     let mut w = World::hall();
     assert_eq!(w.login(9).len(), 1);
