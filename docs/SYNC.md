@@ -221,7 +221,8 @@ An admin sets them up on the board's admin page, four at most:
 - `set channel #krakow` listens to a hashtag channel, whose key comes from its name. For
   these, the same is written down as for #Public.
 - `get channels`, `get channel boat` for the link, and `del channel boat` to stop. What is
-  there stays until it is too old: 90 days for a private one, 7 for the others.
+  there stays until it is too old: 90 days for a private one, 7 for the others. The room goes
+  with the last message.
 
 A busy #Public can't push out what was said on a private one: that counts as a room.
 

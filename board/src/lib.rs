@@ -1086,7 +1086,9 @@ impl Node {
         }
         for i in 2..ROOMS as u8 {
             let Some(name) = self.rooms.get(i as usize).copied() else { break };
-            if byte(&name, 0) != 0 {
+            // A channel that nobody listens to any more goes with its last message
+            let over = self.logs.get(i as usize) == Some(&LOG_OFF) && !self.all().any(|m| m.room == i);
+            if byte(&name, 0) != 0 && !over {
                 if self.is_closed(i) || self.is_log(i) {
                     let log = self.logs.get(i as usize).copied().unwrap_or(0);
                     let kind = if log > 0 { log | if self.is_closed(i) { LOG_PRIVATE } else { 0 } } else { 1 };
@@ -2019,7 +2021,8 @@ impl Node {
     /// Where somebody starts, and what they write goes: for users the first of
     /// the private rooms.
     fn home(&self, u: u8) -> u8 {
-        let private = |r: &u8| self.is_closed(*r) && !self.room_name(*r).is_empty();
+        // Not a channel: nobody can write there
+        let private = |r: &u8| self.is_closed(*r) && !self.is_log(*r) && !self.room_name(*r).is_empty();
         (0..ROOMS as u8).find(private).filter(|_| self.trusted(u)).unwrap_or(LOBBY)
     }
 

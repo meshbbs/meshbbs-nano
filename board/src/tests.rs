@@ -4024,3 +4024,51 @@ fn the_board_has_a_sign_of_its_own() {
     let asked: Vec<_> = (from..w.sent.len()).filter(|i| w.sent[*i].3.contains("ADD dora")).collect();
     assert!(!asked.is_empty() && asked.iter().all(|i| w.signs[*i]), "{:?}", &w.sent[from..]);
 }
+
+/// A channel isn't a place to be: whoever writes to the board writes to a room.
+#[test]
+fn nobody_lives_in_a_channel() {
+    let mut w = World::hall();
+    w.login(1);
+    assert!(w.n.set_channel(b"boat", Some(&[7; 16]), true, &mut w.disk));
+    join(&mut w, 2);
+    w.dm(1, "Is anybody there?");
+    w = World::room(w.disk);
+    w.dm(2, "Yes, me");
+    let boat = w.n.channel(1).unwrap().0;
+    assert_eq!((texts(&mut w, LOBBY), texts(&mut w, boat).len()), (vec!["Is anybody there?".into(), "Yes, me".into()], 0));
+    // Also not after a private room is there
+    assert!(w.dm(1, "NEWROOM Casa private").contains("Casa"));
+    assert_eq!((w.n.home(0), w.n.home(1)), (boat + 1, boat + 1));
+}
+
+/// Nothing of an old channel stays behind, but only once all of it is gone.
+#[test]
+fn a_channel_goes_with_its_last_message() {
+    let mut w = casa();
+    let tidy = |w: World| {
+        let (mut w, mut new) = (w, Mem::default());
+        assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+        World::room(new)
+    };
+    assert!(w.n.set_channel(b"boat", Some(&[7; 16]), true, &mut w.disk) && w.n.set_channel(b"#krakow", Some(&[8; 16]), false, &mut w.disk));
+    let (boat, now) = (w.n.channel(1).unwrap().0, w.now);
+    assert!(w.n.heard(boat, now.unix, b"Bob: hello", now, &mut w.disk));
+    // An empty one that is still listened to stays
+    w = tidy(w);
+    assert!(w.n.channel(1).is_some() && w.n.channel(2).is_some());
+    for name in [&b"boat"[..], b"#krakow"] {
+        assert!(w.n.set_channel(name, None, false, &mut w.disk));
+    }
+    w = tidy(w);
+    assert_eq!((w.n.room_name(boat), w.n.room_name(boat + 1)), (&b"boat"[..], &b""[..]));
+    let m = *w.n.all().find(|m| m.room == boat).unwrap();
+    assert!(w.n.erase(&m, &mut w.disk));
+    w = tidy(w);
+    assert!(w.n.room_name(boat).is_empty() && !w.n.is_closed(boat) && !w.n.is_log(boat));
+    // The place is free again, and what comes there is an open room
+    w.login(1);
+    assert!(w.dm(1, "NEWROOM Garden").contains("Garden"));
+    assert_eq!((w.n.room_name(boat), w.n.is_closed(boat), w.n.is_log(boat)), (&b"Garden"[..], false, false));
+    sound(&mut w);
+}
