@@ -1,0 +1,203 @@
+# How an app gets its messages from the board
+
+Agreed on 2026-12-30, being built. The mailbox (part 1) came first.
+
+## In plain words
+
+The app always says what it already has, and the board sends only the rest:
+
+> "In Casa I have everything up to 118, and also 121 to 124. What am I missing?"
+>
+> "119, 120 and 125. Here they are."
+
+- **The app says it every time, and the board remembers nothing about it.** If a
+  packet gets lost, the app asks the same again. Nothing can come twice, nothing
+  can be forgotten, and the board may restart in the middle.
+- **A new phone, or the app installed again,** says "I have nothing". Private
+  messages come first, then your rooms, the newest first. Older ones come when
+  you scroll up.
+- **What arrived by itself isn't sent again.** The board only sends a short
+  fingerprint for it. If the app doesn't know that one, it asks for the text.
+- **#Public** goes day by day. Your own radio hears most of it, so the app asks for
+  the gaps only, and never again about a day that is complete.
+- **It works with any radio that has MeshCore's normal firmware,** because the
+  radio only passes these packets on.
+
+What it costs, at SF8 / 62.5 kHz, in direct reach (calculated, not measured):
+
+| | On the air |
+|---|---|
+| "Anything new?" "No." | about 1 second |
+| A normal day: 10 new messages | about 10 seconds |
+| New phone: the newest 50 | about 45 seconds |
+| After that, because the board keeps to 1% | about 50 messages an hour |
+
+## Decided by Luca on 2026-12-30
+
+1. **Private messages** never expire. There is space for 300 for each account and
+   1,000 on the whole board. When it is full, the sender hears "mailbox full", and
+   nothing is dropped silently.
+2. **Rooms** keep their messages for 90 days, and a log of #Public for 7, each
+   within its own share of the chip.
+3. **A lost radio:** the sysop moves its account to a new one, or its owner does
+   that from a second radio. There is no extra password for this.
+
+---
+
+## Details
+
+### Packets
+
+A question is MeshCore's request packet (`PAYLOAD_TYPE_REQ`), encrypted between
+the radio of whoever asks and the board. Apps send it with `CMD_SEND_BINARY_REQ`
+(50) and get the answer as `PUSH_CODE_BINARY_RESPONSE` (0x8C). There is one
+answer for each question, matched by its tag, so the app asks for the next part
+when it has the last one.
+
+- The first byte is `0x42`, which MeshCore doesn't use. Other room servers don't
+  answer it. That is how an app finds out that this isn't a MeshBBS.
+- The second byte says what is asked, see below.
+- A question has at most 143 bytes, and an answer 156. More would not fit in the
+  frame from the radio to the phone. If the question came by flood, the answer
+  also carries the path, and has at most 96.
+- Packets are filled up with zeros, so everything says how long it is.
+- Numbers: `u8`, `u16`, `u32` with the lowest byte first. `var` is 7 bits per
+  byte, lowest first, and the highest bit means that more follows.
+
+### Questions
+
+| | Question | Answer |
+|---|---|---|
+| 1 | **Hello**: first room `u8` | version `u8`, my level `u8`, my account `u8`, date `u32`, fingerprint of all names `u16`, then rooms |
+| 2 | **Missing**: room `u8`, how `u8`, up to `var`, ranges | more `u8`, then messages |
+| 3 | **Rest**: number `var`, from byte `u8` | the text from there on |
+| 4 | **Write**: room `u8`, to `u8`, own number `u32`, text | result `u8`, number `var`, date `u32` |
+| 5 | **Read**: room `u8`, up to `var` | the same, as the board has it now |
+| 6 | **Who**: accounts, `u8` each | account `u8`, first 4 bytes of the key, name |
+
+**Rooms** in the answer to Hello: number `u8`, what kind `u8` (1 private, 2 only
+for reading, 4 mail), oldest and newest message `var`, read up to `var`, name.
+Rooms that somebody may not see are left out. If they don't all fit, the app asks
+again with the next number.
+
+**Ranges** in Missing: how many `u8`, and for each the gap since the last one and
+the length, both `var`. More than ten are not needed: then the app leaves out the
+smallest and gets those few again.
+
+**How** in Missing: 1 newest first, 2 "I have nothing, send texts", 4 "only
+fingerprints".
+
+**Messages**: distance to the number before `var`, author `u8`, seconds since the
+one before `var`, length `u8`, text. For private ones also to whom, `u8`. Length 0
+means that four bytes of fingerprint follow instead of a text, and 255 that it
+was cut and Rest has more.
+
+### Fingerprints
+
+The first 4 bytes of SHA-256 of the date `u32` and the text. For #Public, that is
+the date and text as they were sent on the channel, so every radio that heard
+them gets the same. About 30 fit into one answer. Taking one message for another
+happens about once in 8,000 times that somebody compares a whole week.
+
+### Proposal: #Public day by day
+
+Luca's idea of 2026-12-30: ask about each day once. A day that is over doesn't
+change any more. As soon as the app has all of it, it never asks about that day
+again, so normally it only asks about today.
+
+1. **Which days differ?** The app asks about all days that aren't settled yet, in
+   one question. The board answers with 5 or 6 bytes for each: how many messages,
+   and a check of 4 bytes. If both are the same in the app, the day is settled.
+2. **What is missing?** Only for days that differ, the newest first, the app asks
+   for a sketch: 152 bytes, whatever the number of messages. Combined with its
+   own, it gives exactly the fingerprints that differ, up to 38 of them.
+3. **The texts** of those the app doesn't know. Then this day is settled too, also
+   if the app has messages that the board never heard.
+
+The sketch is what Bitcoin's developers use for the same problem:
+[Minisketch](https://github.com/bitcoin-core/minisketch) (MIT license). The check
+in step 1 is all fingerprints of the day XORed, which is also how a sketch starts.
+So if just one message is missing, the check already says which, and step 2 isn't
+needed.
+
+| A week of #Public, 700 messages | List of fingerprints | Day by day |
+|---|---|---|
+| Nothing missing | 19 answers, 30 seconds | 1 short answer, under 1 second |
+| 30 missing, on two of the days | 19 answers, 30 seconds | 3 answers, 4 seconds |
+| The next time | the same again | only today |
+
+(Calculated for direct reach, without questions and texts.)
+
+- **Days** go from midnight to midnight UTC, by the date inside the message, so
+  both sides mean the same ones. A day can be settled from one hour after it
+  ended. If somebody with a wrong clock adds something to it later, that is
+  missed.
+- **A new phone,** or one that was off for a day, sees from the number of messages
+  that nearly all of them are missing, and asks for all of that day instead.
+- **More than 38 differences:** nothing comes out of the sketch. The app asks for
+  each half of the day.
+- The board only makes sketches: 39 multiplications for each message, which
+  should take 10 to 20 ms for 100 messages on the P1 Pro. To be measured. The
+  difficult half is on the phone, with their library.
+- Nobody can have a fingerprint of 0: that counts as 1.
+- Private messages and rooms don't need this. They have numbers, and ranges of
+  numbers are shorter still.
+
+This adds two questions:
+
+| | Question | Answer |
+|---|---|---|
+| 7 | **Days**: room `u8`, first day `u16`, which of the 16 from there `u16` | for each: how many messages `var`, check `u32` |
+| 8 | **Sketch**: room `u8`, from and to `u32` | how many messages `var`, then 38 times `u32` |
+
+Days are counted from 1970. Missing then also takes a list of fingerprints
+instead of ranges.
+
+### When does the board send a fingerprint instead of a text?
+
+- In a log of a channel: when the app asks for it.
+- Elsewhere: if this radio already confirmed the message. After "I have nothing"
+  never.
+
+### Writing
+
+The app makes up a number for each message and repeats the question until there is
+an answer. The board remembers the last 32 with their results, so a repeated one
+gets the same answer and isn't posted twice. After a restart it compares with the
+last messages of the same author instead: the same text within ten minutes counts
+as a repetition.
+
+Results: 0 kept, 1 too fast, 2 mailbox full, 3 not allowed, 4 no such room or
+person, 5 the flash chip doesn't work.
+
+### Several radios, one account
+
+- `LINK` on a radio with an account answers with a code of six digits, good for
+  ten minutes and one use. Three wrong tries end it.
+- `LINK anna 482177` on the other radio adds it to that account, eight at most.
+- `UNLINK` ends it for the radio that says so. The sysop can link and unlink too.
+- What was read counts for the account. What was delivered counts for each radio.
+
+### What the board stores
+
+Each message once, as today. New: how far each account has read, which accounts
+belong together, and which room is a log. All of these are added to the end of the
+log, like everything else, and older versions skip them.
+
+Private messages, rooms and logs each get a share of the chip and of the list in
+memory: about 40%, 40% and 20%. What is too old, or too much for its share, goes
+at the next tidying. If the clock may be wrong, nothing goes because of its age.
+
+### Limits
+
+- Answers count towards the 1% of airtime. When it is used up, the answer is
+  "later" with the number of seconds, once a minute at most.
+- Ten questions a minute for each radio, twenty while an app loads something.
+- Only accounts get answers. Strangers and those still waiting get none.
+
+### Before there is an app
+
+1. The board and the protocol, with a simulation that loses 30% of all packets and
+   restarts the board in between. Afterwards the app has to have everything, once.
+2. The same with random questions, as for everything else that comes from the air.
+3. A small program on the Mac that uses the dongle, for real radios.
