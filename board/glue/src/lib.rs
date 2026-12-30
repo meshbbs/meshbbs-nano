@@ -133,9 +133,9 @@ fn found(account: Option<(&[u8; 32], bool)>, to: *mut u8) -> u32 {
     1 + user as u32
 }
 
-/// The date on the last message of this account that changed something, by its
-/// sender's own clock, or 0. Refuse whatever is older after a restart, or somebody
-/// could record a command and use it again. `key` has 32 bytes.
+/// The date on the last message from this key, by its sender's own clock, or 0.
+/// Refuse whatever is older after a restart, or somebody could record a command and
+/// use it again. `key` has 32 bytes.
 #[no_mangle]
 pub extern "C" fn bbs_last_sent(key: *const u8) -> u32 {
     // SAFETY: the host passes a whole key.

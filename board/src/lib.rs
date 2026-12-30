@@ -304,8 +304,8 @@ struct User {
     /// The quarter in which they last did something, and what the log says.
     used: u16,
     noted: u16,
-    /// The date, by their own clock, on the last message that changed something.
-    /// Whatever is older was recorded and sent again.
+    /// The date on their last message, by their own clock. Whatever is older was
+    /// recorded and sent again.
     sent: u32,
 }
 
@@ -605,10 +605,12 @@ impl Node {
             b'U' => {
                 if let Some(u) = self.users.get_mut(x as usize) {
                     u.level = y.min(ADMIN);
+                    // Somebody who comes back is still the same person
+                    let sent = if u.key == key_at(b, 2) { u.sent } else { 0 };
                     u.key = key_at(b, 2);
                     u.name = [0; 12];
                     copy(&mut u.name, b.get(34..).unwrap_or(&[]));
-                    (u.flags, u.used, u.noted, u.sent) = (0, self.quarter, self.quarter, 0);
+                    (u.flags, u.used, u.noted, u.sent) = (0, self.quarter, self.quarter, sent);
                     self.user_count = self.user_count.max(x.saturating_add(1));
                 }
                 // Somebody else may have had this place before
@@ -1441,11 +1443,12 @@ impl Node {
         self.account(self.who(key)?).filter(|(k, _)| k.starts_with(key))
     }
 
-    /// The date on their last message that changed something, by their own clock,
-    /// or 0. After a restart the radio has to refuse whatever is older: a command
-    /// that somebody recorded must not work a second time.
+    /// The date on their last message, by their own clock, or 0. After a restart the
+    /// radio has to refuse whatever is older: what somebody recorded must not work a
+    /// second time. Also for accounts that were deleted.
     pub fn last_sent(&self, key: &[u8; 32]) -> u32 {
-        self.who(key).and_then(|u| self.users.get(u as usize)).filter(|u| u.key == *key).map_or(0, |u| u.sent)
+        let all = self.users.iter().take(self.user_count as usize);
+        all.filter(|u| u.key == *key).map(|u| u.sent).max().unwrap_or(0)
     }
 
     /// The sysop's own words for newcomers, 100 bytes at most. A new board has
@@ -1528,7 +1531,6 @@ impl Node {
         }
 
         let theirs = u32at(m, 8);
-        let before = self.log_end;
         let owner = who.and_then(|u| self.users.get(u as usize)).is_some_and(|u| u.level == SYSOP);
         if owner && theirs > now.unix.saturating_add(120) {
             self.clock = theirs;
@@ -1552,7 +1554,9 @@ impl Node {
         } else {
             self.welcome(key);
         }
-        if let Some(u) = who.or_else(|| self.who(key)).filter(|_| self.log_end != before) {
+        // Every one, not only those that visibly change something: "C Lobby" decides
+        // who can read what comes next. Strangers don't get to write anything
+        if let Some(u) = member.or_else(|| self.who(key).filter(|_| who.is_none())) {
             self.save(disk, b'W', &[&[u], &theirs.to_le_bytes()]);
         }
         if let Some(u) = who {

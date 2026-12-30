@@ -1680,28 +1680,23 @@ fn strangers_cannot_use_up_the_airtime() {
 }
 
 #[test]
-fn the_board_knows_the_last_thing_each_of_them_changed() {
+fn the_board_knows_when_each_of_them_last_wrote() {
     let mut w = casa();
     w.dm(1, ".A carol");
-    let start = w.n.last_sent(&[3; 32]);
-    // Nothing changed, so sending it again would do no harm
-    for c in ["K", "PING", "W", "V nobody", "R"] {
+    // Every message counts, whatever it does
+    for c in ["BAN bob", "V bob", "hello", "M alice psst", "D 1", "C Lobby", "PING", "V nobody", "BAN bob"] {
         w.dm(3, c);
-    }
-    assert_eq!(w.n.last_sent(&[3; 32]), start);
-    // Every command that does something counts, not only posts
-    for c in ["BAN bob", "V bob", "hello", "M alice psst", "D 1", "BAN bob"] {
-        let before = w.n.last_sent(&[3; 32]);
-        w.dm(3, c);
-        assert!(w.n.last_sent(&[3; 32]) == w.clock && w.clock > before, "{c}");
+        assert_eq!(w.n.last_sent(&[3; 32]), w.clock, "{c}");
     }
     let last = w.clock;
-    for c in [".C Net", ".P Net", ".S carol", ".U carol"] {
-        w.dm(1, c);
-        assert_eq!(w.n.last_sent(&[1; 32]) == w.clock, c != ".S carol", "{c}");
-    }
+    // Strangers, and whom nobody approved, don't get to write to the chip
     w.dm(6, "REGISTER fay");
     assert_eq!(w.n.last_sent(&[6; 32]), w.clock);
+    let size = w.n.log_size();
+    for i in 0..20 {
+        w.dm(6 + i % 2, ["PING", "N", "hello", "K"][i as usize % 4]);
+    }
+    assert_eq!(w.n.log_size(), size);
     // Also after a restart, and after tidying up
     let mut new = Mem::default();
     assert!(w.restart().n.last_sent(&[3; 32]) == last);
@@ -1713,4 +1708,12 @@ fn the_board_knows_the_last_thing_each_of_them_changed() {
     w.disk = new;
     let w = w.restart();
     assert_eq!((w.n.last_sent(&[3; 32]), w.n.last_sent(&[9; 32])), (last, 0));
+    // An account that was deleted and made again is still the same person
+    let mut w = w;
+    days(&mut w, 61);
+    assert!(!w.dm(1, "U").contains("carol") && w.n.last_sent(&[3; 32]) == last);
+    let mut w = w.restart();
+    assert_eq!(w.n.last_sent(&[3; 32]), last);
+    w.n.save(&mut w.disk, b'U', &[&[2, WAITING], &[3; 32], b"carol"]);
+    assert_eq!((w.n.last_sent(&[3; 32]), w.restart().n.last_sent(&[3; 32])), (last, last));
 }
