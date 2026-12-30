@@ -7,7 +7,8 @@
 //! last, so a power failure at any moment leaves one good half. The old half is
 //! erased right after that: messages that are deleted later must not live on
 //! there. Erasing takes long, and the radio has other things to do, so `sweep`
-//! does it in small steps.
+//! does it in small steps. Only if somebody deletes a message before that is
+//! done, the rest is erased at once.
 use crate::{copy, u32at, Disk, Node};
 use core::cell::RefCell;
 
@@ -71,6 +72,14 @@ impl<C: Chip> Disk for Flash<C> {
     }
     fn write(&mut self, at: u32, data: &[u8]) -> bool {
         self.write_half(self.half, at, data)
+    }
+    fn forget(&mut self) -> bool {
+        while self.dirty > 0 {
+            if !self.sweep() && self.dirty > 0 {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -154,10 +163,8 @@ impl<C: Chip> Flash<C> {
     /// counts. Takes much longer if `sweep` hasn't finished.
     pub fn tidy(&mut self, node: &mut Node) -> bool {
         let (old, new) = (self.half, 1 - self.half.min(1));
-        while self.dirty > 0 {
-            if !self.sweep() && self.dirty > 0 {
-                return false;
-            }
+        if !self.forget() {
+            return false;
         }
         // Whatever happens next, `open` has to start over
         self.swept = false;

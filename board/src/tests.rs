@@ -98,6 +98,9 @@ impl Disk for Mem {
         self.data[at as usize..end].copy_from_slice(&data[..n]);
         n == data.len()
     }
+    fn forget(&mut self) -> bool {
+        self.flash.as_mut().is_none_or(|f| f.forget())
+    }
 }
 
 struct World {
@@ -915,11 +918,10 @@ fn a_deleted_message_is_gone_from_the_chip_at_once() {
         f.chip().power = None;
         let mut w = World::on(disk);
         assert!(has(&mut w, b"remember this"));
-        // Whether the message goes first or the old half
-        let sweep = |w: &mut World, n| (0..n).take_while(|_| w.disk.flash.as_mut().unwrap().sweep()).count();
-        sweep(&mut w, power % 5);
+        for _ in 0..power % 20 {
+            w.disk.flash.as_mut().unwrap().sweep();
+        }
         assert!(w.dm(1, "D 1").contains("eleted"));
-        assert!(sweep(&mut w, 100) < 100);
         assert!(!has(&mut w, b"remember this"), "{power}");
     }
 }

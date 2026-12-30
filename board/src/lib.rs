@@ -130,6 +130,10 @@ pub struct Now {
 pub trait Disk {
     fn read(&mut self, at: u32, buf: &mut [u8]) -> usize;
     fn write(&mut self, at: u32, data: &[u8]) -> bool;
+    /// Something was deleted: no older copy of the log may be left either.
+    fn forget(&mut self) -> bool {
+        true
+    }
 }
 
 // Fixed-size text
@@ -2032,7 +2036,7 @@ impl Node {
     /// Overwrites the text in the log, so deleted means gone, unless a file system
     /// below keeps old bytes.
     fn erase(&mut self, m: &Message, disk: &mut impl Disk) -> bool {
-        self.save(disk, b'X', &[&m.id.to_le_bytes()]) && wipe(disk, m.at)
+        self.save(disk, b'X', &[&m.id.to_le_bytes()]) && wipe(disk, m.at) && disk.forget()
     }
 
     // Network statistics: adverts from repeaters and room servers only

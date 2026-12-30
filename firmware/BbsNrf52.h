@@ -10,6 +10,7 @@
 extern "C" {
 uint32_t bbs_open(uint32_t seed);
 uint32_t bbs_untidy();
+uint32_t bbs_sweep();
 uint32_t bbs_chip_size();
 uint32_t bbs_chip_read(uint32_t at, uint8_t *to, uint32_t len);
 uint32_t bbs_chip_write(uint32_t at, const uint8_t *from, uint32_t len);
@@ -103,5 +104,15 @@ public:
 
   static void restart() { NVIC_SystemReset(); }
   void works() {}
-  void loop() {}
+
+  // Erase what the log has left behind, a little at a time
+  void loop() {
+    if (!_sweeping || millis() - _swept < 200) return;
+    _swept = millis();
+    _sweeping = bbs_sweep() == 1;
+  }
+
+private:
+  bool _sweeping = true;
+  uint32_t _swept = 0;
 };
