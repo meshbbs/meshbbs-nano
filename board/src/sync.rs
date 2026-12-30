@@ -2,7 +2,7 @@
 //!
 //! It says every time what it has, and the board remembers nothing about it. So a
 //! packet that gets lost costs nothing but the same question again.
-use crate::{airtime, byte, clean, copy, crc, u32at, Buf, Disk, Message, Node, Now, ADMIN, HALL_AIR_MAX, MAIL, MEMBER, NOBODY, ROOMS, USERS};
+use crate::{airtime, byte, clean, copy, crc, u32at, Buf, Disk, Message, Node, Now, ADMIN, HALL_AIR_MAX, HEARD, MAIL, MEMBER, NOBODY, ROOMS, USERS};
 
 /// What fits in the frame from a radio to its phone.
 pub const ANSWER: usize = 156;
@@ -22,6 +22,8 @@ const REST: u8 = 3;
 const WRITE: u8 = 4;
 const READ: u8 = 5;
 const WHO: u8 = 6;
+const DAYS: u8 = 7;
+const SKETCH: u8 = 8;
 /// Answers that aren't what was asked for.
 const LATER: u8 = 0;
 const NO: u8 = 255;
@@ -30,6 +32,7 @@ const NO: u8 = 255;
 const NEWEST: u8 = 1;
 const TEXTS: u8 = 2;
 const PRINTS: u8 = 4;
+const PICK: u8 = 8;
 
 /// The result of Write.
 const KEPT: u8 = 0;
@@ -42,10 +45,15 @@ const OLD: u8 = 6;
 
 /// What kind of room.
 const PRIVATE: u8 = 1;
+const LOG: u8 = 2;
 const LETTERS: u8 = 4;
 
 /// In the length of a text: only the beginning, and how much of it.
 const CUT: u8 = 255;
+
+/// So many differences can be found with one sketch, if the answer has space for it.
+pub const DIFFERENCES: usize = 38;
+const DAY: u32 = 86_400;
 
 /// Whatever came over the air, read piece by piece. None once it ends too early.
 struct Reader<'a>(&'a [u8]);
@@ -196,6 +204,8 @@ impl Node {
             Some(WRITE) => self.written(u, q, sent, now, disk, out),
             Some(READ) => self.read_to(u, q, disk, out),
             Some(WHO) => self.people(u, q, most, out),
+            Some(DAYS) => self.days(q, most, disk, out),
+            Some(SKETCH) => self.sketch(q, most, disk, out),
             _ => None,
         };
         if done.is_none() {
@@ -225,7 +235,7 @@ impl Node {
                 continue;
             }
             let mut one = Buf::<48>::new();
-            one.put(&[r, if r == MAIL { LETTERS } else if self.is_closed(r) { PRIVATE } else { 0 }]);
+            one.put(&[r, if r == MAIL { LETTERS } else if self.is_log(r) { LOG } else if self.is_closed(r) { PRIVATE } else { 0 }]);
             one.var(self.in_room(u, r).next().map_or(0, |m| m.id));
             one.var(self.in_room(u, r).last().map_or(0, |m| m.id));
             one.var(self.marks.get(u as usize).and_then(|m| m.get(r as usize)).copied().unwrap_or(0));
@@ -244,7 +254,15 @@ impl Node {
     /// All in a room that the app doesn't have.
     fn missing(&self, u: u8, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (room, how, to) = (q.u8()?, q.u8()?, q.var()?);
-        let had = Had::read(&mut q)?;
+        // Either the numbers it has, or the fingerprints of those it wants
+        let mut had = Had([(1, 0); 11]);
+        let mut picks: &[u8] = &[];
+        if how & PICK == 0 {
+            had = Had::read(&mut q)?;
+        } else {
+            let count = q.u8()? as usize;
+            picks = q.0.get(..count * 4)?;
+        }
         if self.room_name(room).is_empty() || !self.may_see(u, room) {
             return None;
         }
@@ -262,6 +280,12 @@ impl Node {
                 continue;
             }
             let Some(kept) = Kept::read(m, disk) else { continue };
+            if how & PICK != 0 {
+                let print = fingerprint(kept.date(), kept.text());
+                if !picks.as_chunks::<4>().0.contains(&print) {
+                    continue;
+                }
+            }
             let mut one = Buf::<ANSWER>::new();
             one.var(id.abs_diff(id_before));
             one.put(&[m.from]);
@@ -270,7 +294,8 @@ impl Node {
             }
             one.signed(kept.date().wrapping_sub(date_before) as i32);
             // This radio said that it has these. If the app does too, that's enough
-            let print = how & PRINTS != 0 || (how & TEXTS == 0 && id <= mark && m.from != u);
+            let heard = how & (TEXTS | PICK) == 0 && id <= mark && m.from != u && m.from != HEARD;
+            let print = how & PRINTS != 0 || heard;
             let text = kept.text();
             let space = most.saturating_sub(out.n + one.n + 1);
             if print {
@@ -358,6 +383,9 @@ impl Node {
         if self.room_name(room).is_empty() || !self.may_see(u, room) {
             return (NOWHERE, 0);
         }
+        if self.is_log(room) {
+            return (FORBIDDEN, 0);
+        }
         let reader = self.users.get(..self.user_count as usize).and_then(|all| all.get(to as usize));
         if room == MAIL && !reader.is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE)) {
             return (NOWHERE, 0);
@@ -441,6 +469,91 @@ impl Node {
         }
         Some(())
     }
+}
+
+// The log of a channel. Radios hear most of it by themselves, so an app first finds out
+// which days differ, and then what is missing there, with few bytes.
+
+impl Node {
+    /// Calls `f` with the date and the fingerprint of everything in this log.
+    fn logged(&self, room: u8, disk: &mut impl Disk, mut f: impl FnMut(u32, u32)) -> Option<()> {
+        if !self.is_log(room) {
+            return None;
+        }
+        for m in self.all().filter(|m| m.room == room) {
+            if let Some(kept) = Kept::read(m, disk) {
+                f(kept.date(), u32::from_le_bytes(fingerprint(kept.date(), kept.text())));
+            }
+        }
+        Some(())
+    }
+
+    /// For each day, how many messages there are and all their fingerprints XORed.
+    fn days(&self, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let room = q.u8()?;
+        let first = u16::from_le_bytes([q.u8()?, q.u8()?]) as u32;
+        let which = u16::from_le_bytes([q.u8()?, q.u8()?]);
+        let mut all = [(0u32, 0u32); 16];
+        self.logged(room, disk, |date, print| {
+            let day = (date / DAY).checked_sub(first).and_then(|d| all.get_mut(d as usize));
+            if let Some((count, check)) = day {
+                (*count, *check) = (*count + 1, *check ^ print);
+            }
+        })?;
+        let mut done = 0u16;
+        let mut rest = Buf::<ANSWER>::new();
+        for (i, (count, check)) in all.iter().enumerate().filter(|(i, _)| which & (1 << i) != 0) {
+            let mut one = Buf::<12>::new();
+            one.var(*count);
+            one.put(&check.to_le_bytes());
+            if 3 + rest.n + one.n > most {
+                break;
+            }
+            rest.put(one.get());
+            done |= 1 << i;
+        }
+        out.put(&[DAYS]);
+        out.put(&done.to_le_bytes());
+        out.put(rest.get());
+        Some(())
+    }
+
+    /// The same sketch as by Bitcoin's Minisketch with 32 bits: the sums of all odd
+    /// powers of the fingerprints. Together with the sketch of somebody who has nearly
+    /// the same, that gives exactly those that only one of the two has.
+    fn sketch(&self, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (room, from, to) = (q.u8()?, q.u32()?, q.u32()?);
+        let mut sums = [0u32; DIFFERENCES];
+        let mut count = 0;
+        self.logged(room, disk, |date, print| {
+            if (from..to).contains(&date) {
+                count += 1;
+                let square = times(print, print);
+                let mut power = print;
+                for s in sums.iter_mut() {
+                    *s ^= power;
+                    power = times(power, square);
+                }
+            }
+        })?;
+        out.put(&[SKETCH]);
+        out.var(count);
+        for s in sums {
+            if out.n + 4 > most {
+                break;
+            }
+            out.put(&s.to_le_bytes());
+        }
+        Some(())
+    }
+}
+
+/// Multiplication in the field with 2^32 elements, modulo x^32 + x^7 + x^3 + x^2 + 1.
+pub fn times(a: u32, b: u32) -> u32 {
+    (0..32).rev().fold(0, |all: u32, i| {
+        let twice = (all << 1) ^ if all >> 31 == 1 { 0x8D } else { 0 };
+        twice ^ if b >> i & 1 == 1 { a } else { 0 }
+    })
 }
 
 const _: () = assert!(USERS <= 250 && ADMIN < 16);

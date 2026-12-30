@@ -2386,11 +2386,12 @@ fn strange_questions_do_no_harm() {
         x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         (x >> 16) as u8
     };
+    assert!(w.n.set_log(true, &mut w.disk) && w.n.heard(5, b"Zoe: hello", w.now, &mut w.disk));
     let (last, users) = (w.n.last_id, w.n.user_count);
     for i in 0..60_000 {
         let mut q: Vec<u8> = (0..byte() % 40).map(|_| if byte() < 90 { byte() % 6 } else { byte() }).collect();
         if let Some(first) = q.first_mut().filter(|_| i % 3 > 0) {
-            *first = [1, 2, 3, 5, 6][i % 5];
+            *first = [1, 2, 3, 5, 6, 7, 8][i % 7];
         }
         w.n.air = HALL_AIR_MAX;
         w.n.asked = [0; USERS];
@@ -2773,4 +2774,306 @@ fn tidying_a_full_list_loses_nothing() {
         assert!(all.iter().rev().zip((1..=MESSAGES).rev()).all(|(a, b)| *a == b));
         assert!(all.len() == MESSAGES || (most == 15_000 && all.len() > 400), "{} {most}", all.len());
     }
+}
+
+// The log of #Public
+
+/// The numbers that only one of two sketches has. The app needs Minisketch for this, which
+/// finds them without knowing any candidates. The rest is the same: Berlekamp and Massey.
+fn differences(sketch: &[u32], all: &[u32]) -> Option<Vec<u32>> {
+    let times = crate::sync::times;
+    let inverse = |a: u32| {
+        let (mut r, mut p) = (1, a);
+        for _ in 1..32 {
+            p = times(p, p);
+            r = times(r, p);
+        }
+        r
+    };
+    let mut sums = vec![0u32; sketch.len() * 2 + 1];
+    for i in 1..sums.len() {
+        sums[i] = if i % 2 == 1 { sketch[i / 2] } else { times(sums[i / 2], sums[i / 2]) };
+    }
+    let s = &sums[1..];
+    let (mut c, mut b, mut l, mut m, mut last) = (vec![1u32], vec![1u32], 0usize, 1usize, 1u32);
+    for n in 0..s.len() {
+        let d = (0..=l).fold(0, |d, i| d ^ times(c.get(i).copied().unwrap_or(0), s[n - i]));
+        if d == 0 {
+            m += 1;
+            continue;
+        }
+        let (old, k) = (c.clone(), times(d, inverse(last)));
+        c.resize(c.len().max(b.len() + m), 0);
+        for (i, x) in b.iter().enumerate() {
+            c[i + m] ^= times(k, *x);
+        }
+        if 2 * l <= n {
+            (l, b, last, m) = (n + 1 - l, old, d, 1);
+        } else {
+            m += 1;
+        }
+    }
+    // Its roots are the inverses
+    let root = |x: u32| c.iter().rev().fold(0, |v, k| times(v, inverse(x)) ^ k) == 0;
+    let found: Vec<_> = all.iter().copied().filter(|x| root(*x)).collect();
+    (found.len() == l && l <= sketch.len()).then_some(found)
+}
+
+#[test]
+fn multiplication_in_the_field() {
+    let times = crate::sync::times;
+    let mut x = 5u32;
+    let mut dice = || { x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); x ^ x >> 15 };
+    // x^31 times x is what is left of x^32
+    assert_eq!((times(0x8000_0000, 2), times(1, 77), times(0, 77)), (0x8D, 77, 0));
+    for _ in 0..200 {
+        let (a, b, c) = (dice(), dice(), dice());
+        assert_eq!((times(a, b), times(a, b ^ c)), (times(b, a), times(a, b) ^ times(a, c)));
+        assert_eq!(times(times(a, b), c), times(a, times(b, c)));
+        // As in every field of this size
+        assert_eq!((0..32).fold(a, |p, _| times(p, p)), a);
+    }
+}
+
+fn asks(w: &mut World, who: u8, q: &[u8], most: usize) -> Bytes {
+    let mut out = Buf::new();
+    (w.n.air, w.n.asked) = (HALL_AIR_MAX, [0; USERS]);
+    assert!(w.n.ask(&[who; 32], &crate::sync::Question { text: q, sent: w.now.unix, most }, w.now, &mut w.disk, &mut out));
+    assert!(out.get().len() <= most);
+    Bytes(out.get().to_vec().into())
+}
+
+#[test]
+fn a_channel_is_logged_and_never_pushed() {
+    let mut w = casa();
+    let now = w.now;
+    let (date, users) = (w.n.date, w.n.user_count);
+    // Off until somebody wants it
+    assert!(!w.n.logs() && !w.n.heard(now.unix, b"Zoe: hello", now, &mut w.disk) && !w.dm(1, "K").contains("#Public"));
+    assert!(w.n.set_log(false, &mut w.disk) && w.n.set_log(true, &mut w.disk) && w.n.logs());
+    assert!(w.n.heard(now.unix, b"Zoe: hello\neverybody", now, &mut w.disk));
+    // Clocks of strangers can be anything, and ours doesn't follow them
+    assert!(w.n.heard(4_000_000_000, b"Max: from the future", now, &mut w.disk));
+    assert!(w.n.date < 2_000_000_000 && w.n.date >= date);
+    // The same packet again, as after a restart
+    assert!(!w.n.heard(now.unix, b"Zoe: hello\neverybody", now, &mut w.disk));
+    assert!(!w.n.heard(now.unix, b" \n ", now, &mut w.disk));
+    let sent = w.sent.len();
+    w.login(3);
+    w.pass(3 * HOUR);
+    assert!(w.sent[sent..].iter().all(|s| !s.3.contains("hello") && !s.3.contains("future")), "nobody asked for it");
+    let mut w = w.restart();
+    assert!(!w.n.heard(now.unix, b"Zoe: hello\neverybody", now, &mut w.disk) && w.n.date < 2_000_000_000);
+    for who in [1, 2, 3] {
+        assert!(w.dm(who, "K").contains("#Public\n"), "and no number of new ones");
+        assert!(w.dm(who, "C #public").contains("To read it: R"));
+        let log = w.dm(who, "R");
+        assert!(log.contains(": Zoe: hello everybody") && log.contains(": Max: from the future"), "{log}");
+        assert!(w.dm(who, "I want to write here").contains("only for reading"));
+        w.dm(who, "C 1");
+    }
+    // Neither an app nor another room changes what it is
+    let room = (0..ROOMS as u8).find(|i| w.n.is_log(*i)).unwrap();
+    assert_eq!(asks(&mut w, 1, &[4, room, 0, 1, 0, 0, 0, b'x'], 156).take(2), [4, 3]);
+    assert!(w.dm(1, "NEWROOM #public private").contains("already") && w.dm(1, ".P #public").contains(".P <name>"));
+    let mut new = Mem::default();
+    assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+    let mut w = World::room(new);
+    assert!(w.n.logs() && w.n.is_log(room) && !w.n.is_closed(room) && w.n.user_count == users);
+    assert_eq!(w.n.in_room(0, room).count(), 2);
+    // Switched off, it stays as it is, and goes on when it is switched on again
+    assert!(w.n.set_log(false, &mut w.disk) && !w.n.heard(1, b"Zoe: hi", now, &mut w.disk));
+    let mut new = Mem::default();
+    assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+    let mut w = World::room(new);
+    assert!(!w.n.logs() && w.n.is_log(room) && w.n.in_room(0, room).count() == 2);
+    assert!(w.n.set_log(true, &mut w.disk) && w.n.heard(1, b"Zoe: hi", now, &mut w.disk));
+    assert_eq!(w.n.in_room(0, room).count(), 3);
+    // Cut the power after every byte: a log is never a room to write in, or the reverse
+    for power in 0..30 {
+        let mut w = World::room(Mem { data: casa().disk.data, power: Some(power), flash: None });
+        w.n.set_log(true, &mut w.disk);
+        w.disk.power = None;
+        let mut w = w.restart();
+        let there = (2..ROOMS as u8).find(|i| w.n.room_name(*i) == LOG_NAME);
+        assert_eq!(there.is_some(), w.n.logs(), "{power}");
+        assert!(there.is_none_or(|i| w.n.is_log(i)));
+        assert!(w.n.open(b"Garden", &mut w.disk));
+        let garden = (2..ROOMS as u8).find(|i| w.n.room_name(*i) == b"Garden").unwrap();
+        assert!(!w.n.is_log(garden) && !w.n.is_closed(garden));
+    }
+}
+
+#[test]
+fn a_busy_channel_leaves_space_for_the_rest() {
+    let mut w = casa();
+    let start = w.now;
+    let at = |i: u32| Now { ms: start.ms + i as u64 * 40_000, unix: start.unix + i * 40 };
+    assert!(w.n.set_log(true, &mut w.disk));
+    for i in 0..100 {
+        w.n.keep(0, LOBBY, NOBODY, format!("post {i}").as_bytes(), at(i), &mut w.disk).unwrap();
+    }
+    for i in 100..MESSAGES as u32 * 2 {
+        assert!(w.n.heard(at(i).unix, format!("Zoe: number {i}").as_bytes(), at(i), &mut w.disk));
+    }
+    let count = |n: &Node, log: bool| n.all().filter(|m| (m.from == HEARD) == log).count();
+    assert_eq!(count(&w.n, false), 100);
+    // After tidying: a week, and at most a fifth of the space
+    for (most, posts) in [(u32::MAX, 100), (20_000, 100)] {
+        let (mut disk, mut new) = (w.disk.clone(), Mem::default());
+        let mut n = Box::new(Node::new());
+        n.boot(&mut disk, 7);
+        assert!(n.compact(&mut disk, &mut new, most));
+        *n = Node::new();
+        n.boot(&mut new, 7);
+        assert_eq!(count(&n, false), posts);
+        let bytes: u32 = n.all().filter(|m| m.from == HEARD).map(|m| m.len as u32 + 5).sum();
+        assert!(bytes > 3_000 && bytes <= most / 5, "{bytes}");
+        let newest = at(MESSAGES as u32 * 2 - 1).unix;
+        let oldest = n.all().find(|m| m.from == HEARD).map(|m| {
+            let mut rec = [0; 20];
+            new.read(m.at, &mut rec);
+            u32at(&rec, 10)
+        });
+        assert!(oldest.unwrap() + 8 * 86_400 >= newest);
+    }
+    // Somebody who writes all the time gets a hundred an hour
+    let mut w = casa();
+    assert!(w.n.set_log(true, &mut w.disk));
+    let kept = (0..500).filter(|i| w.n.heard(5, format!("Zoe: {i}").as_bytes(), Now { ms: 1000 + i, unix: 9 }, &mut w.disk)).count();
+    assert_eq!(kept, 100);
+}
+
+/// Two radios next to each other hear nearly the same. The rest takes few questions.
+#[test]
+fn an_app_gets_what_its_radio_missed_day_by_day() {
+    let mut x = 3u32;
+    let mut dice = move |n: u32| {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (x >> 16) % n
+    };
+    let print = |date: u32, text: &str| u32::from_le_bytes(crate::sync::fingerprint(date, text.as_bytes()));
+    let mut w = casa();
+    assert!(w.n.set_log(true, &mut w.disk));
+    let midnight = w.now.unix / 86_400 * 86_400;
+    let first = midnight / 86_400;
+    let (mut board, mut app) = (HashMap::new(), HashMap::new());
+    let all = if MESSAGES > 2000 { 700 } else { 180 };
+    for i in 0..all {
+        let date = midnight + i * (7 * 86_400 / all) + dice(300);
+        let text = format!("Zoe: message {i} {}", "la ".repeat(dice(20) as usize));
+        // On two of the days one of them hears less
+        let bad = matches!((date - midnight) / 86_400, 2 | 5);
+        if !bad || dice(100) < 85 {
+            app.insert(print(date, text.trim_end()), text.trim_end().to_string());
+        }
+        if !bad || dice(100) < 97 {
+            let now = Now { ms: w.now.ms + (date - midnight) as u64 * 1000, unix: date };
+            assert!(w.n.heard(date, text.trim_end().as_bytes(), now, &mut w.disk));
+            board.insert(print(date, text.trim_end()), text.trim_end().to_string());
+        }
+    }
+    let room = (0..ROOMS as u8).find(|i| w.n.is_log(*i)).unwrap();
+    let dates: HashMap<u32, u32> = w.n.all().filter(|m| m.from == HEARD).copied().collect::<Vec<_>>().iter().map(|m| {
+        let mut rec = [0; 260];
+        w.disk.read(m.at, &mut rec);
+        (print(u32at(&rec, 10), core::str::from_utf8(&rec[14..3 + rec[1] as usize]).unwrap()), u32at(&rec, 10))
+    }).collect();
+    let missing: HashSet<u32> = board.keys().filter(|k| !app.contains_key(k)).copied().collect();
+    let extra: HashSet<u32> = app.keys().filter(|k| !board.contains_key(k)).copied().collect();
+    assert!(missing.len() > 3 && !extra.is_empty());
+    let day = |k: &u32, dates: &HashMap<u32, u32>| dates.get(k).map(|d| (d - midnight) / 86_400);
+    let mut questions = 1;
+    // Which days differ? By flood, the answer has space for fewer of them
+    let q = [&[7, room][..], &(first as u16).to_le_bytes(), &0x7Fu16.to_le_bytes()].concat();
+    let mut few = asks(&mut w, 3, &q, 20);
+    assert_eq!((few.u8(), few.take(2)), (7, vec![0b111, 0]));
+    let mut b = asks(&mut w, 3, &q, 96);
+    assert_eq!((b.u8(), b.take(2)), (7, vec![0x7F, 0]));
+    // The dates of what only the app has
+    let own: HashMap<u32, u32> = extra.iter().map(|k| (*k, 0)).collect();
+    let mut wanted = vec![];
+    for d in 0..7u32 {
+        let (count, check) = (b.var() as usize, u32at(&b.take(4), 0));
+        let there: Vec<u32> = board.keys().filter(|k| day(k, &dates) == Some(d)).copied().collect();
+        assert_eq!((count, check), (there.len(), there.iter().fold(0, |a, k| a ^ k)));
+        let mine: Vec<u32> = there.iter().filter(|k| app.contains_key(k)).copied().collect();
+        if mine.len() == count {
+            continue;
+        }
+        questions += 1;
+        let q = [&[8, room][..], &(midnight + d * 86_400).to_le_bytes(), &(midnight + (d + 1) * 86_400).to_le_bytes()].concat();
+        let mut s = asks(&mut w, 3, &q, 156);
+        assert_eq!((s.u8(), s.var() as usize, s.0.len()), (8, count, 38 * 4));
+        let mut sums: Vec<u32> = (0..38).map(|_| u32at(&s.take(4), 0)).collect();
+        // With what the app has of that day, also what the board never heard
+        let mine = mine.iter().chain(own.keys());
+        for k in mine.clone() {
+            let mut power = *k;
+            for s in &mut sums {
+                *s ^= power;
+                power = crate::sync::times(power, crate::sync::times(*k, *k));
+            }
+        }
+        let universe: Vec<u32> = there.iter().chain(own.keys()).copied().collect();
+        let found = differences(&sums, &universe).expect("fewer than 38");
+        let news: HashSet<u32> = found.iter().filter(|k| !own.contains_key(k)).copied().collect();
+        assert_eq!(news, there.iter().filter(|k| missing.contains(k)).copied().collect());
+        assert_eq!(found.len() - news.len(), own.len());
+        wanted.extend(news);
+    }
+    // And only their texts
+    while !wanted.is_empty() {
+        questions += 1;
+        let some = &wanted[..wanted.len().min(33)];
+        let mut q = vec![2, room, 1 | 8, 0, some.len() as u8];
+        q.extend(some.iter().flat_map(|k| k.to_le_bytes()));
+        assert!(q.len() <= 143);
+        let mut b = asks(&mut w, 3, &q, 156);
+        b.take(2);
+        let mut date = 0u32;
+        while !b.0.is_empty() {
+            b.var();
+            assert_eq!(b.u8(), HEARD);
+            let z = b.var();
+            date = date.wrapping_add(((z >> 1) as i32 ^ -((z & 1) as i32)) as u32);
+            let n = b.u8() as usize;
+            let text = String::from_utf8(b.take(n)).unwrap();
+            let k = print(date, &text);
+            assert!(wanted.contains(&k));
+            wanted.retain(|x| *x != k);
+            app.insert(k, text);
+        }
+    }
+    assert!(board.iter().all(|(k, t)| app.get(k) == Some(t)) && app.len() == board.len() + extra.len());
+    println!("{} on the board, {} missing, {questions} questions", board.len(), missing.len());
+    assert!(questions < 25);
+    // Only for logs
+    assert_eq!(asks(&mut w, 1, &[7, MAIL, 0, 0, 1, 0], 156).u8(), 255);
+    assert_eq!(asks(&mut w, 1, &[8, LOBBY, 0, 0, 0, 0, 9, 9, 9, 9], 156).u8(), 255);
+}
+
+#[test]
+fn a_log_goes_after_a_week() {
+    let mut w = casa();
+    assert!(w.n.set_log(true, &mut w.disk));
+    let start = w.now;
+    for day in 0..=20u32 {
+        let now = Now { ms: start.ms + day as u64 * 86_400_000, unix: start.unix + day * 86_400 };
+        // Somebody's clock is years behind, somebody else's ahead
+        let date = [now.unix, 1_000_000_000 + day, 3_000_000_000 + day][if day < 19 { 0 } else { day as usize - 18 }];
+        assert!(w.n.heard(date, format!("Zoe: day {day}").as_bytes(), now, &mut w.disk));
+    }
+    let mut new = Mem::default();
+    assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+    let mut w = World::room(new);
+    let room = w.n.log_room().unwrap();
+    let mut left = vec![];
+    for m in w.n.all().filter(|m| m.room == room) {
+        let mut rec = [0; 260];
+        w.disk.read(m.at, &mut rec);
+        left.push(String::from_utf8(rec[14..3 + rec[1] as usize].to_vec()).unwrap());
+    }
+    let days: Vec<_> = (13..=18).chain([20]).map(|d| format!("Zoe: day {d}")).collect();
+    assert_eq!(left, days);
 }

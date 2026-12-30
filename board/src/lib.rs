@@ -111,6 +111,14 @@ const GUEST_MAILS: usize = 50;
 /// before that stay.
 const KEPT: u32 = 90 * 86_400;
 const JUMP: u32 = 30 * 86_400;
+/// The log of a channel is only a copy of what everybody could hear, so it stays for a
+/// week, in a fifth of the space, and takes this many messages an hour.
+const LOG_KEPT: u32 = 7 * 86_400;
+const LOG_SHARE: usize = 5;
+const LOG_HOUR: u8 = 100;
+const LOG_NAME: &[u8] = b"#Public";
+const LOG_ON: u8 = 2;
+const LOG_OFF: u8 = 3;
 /// New radio keys cost nothing, so strangers can't take every place.
 const MOST_WAITING: usize = 20;
 
@@ -121,6 +129,8 @@ const UPDATES: bool = cfg!(any(test, feature = "updates"));
 const MARK: u8 = 0xFF;
 
 const NOBODY: u8 = 255;
+/// Whoever wrote what the radio heard on a channel. The name is in the text.
+const HEARD: u8 = 254;
 /// MeshCore's kind of message that starts with a part of its author's key.
 const SIGNED: u8 = 2;
 /// What a radio that people log in to says it is.
@@ -496,6 +506,11 @@ pub struct Node {
     retry: [u32; USERS],
     /// Private rooms: guests don't get to know about them.
     closed: [bool; ROOMS],
+    /// Logs of a channel, only for reading: `LOG_ON`, `LOG_OFF`, or 0 for other rooms. How
+    /// much was written in which hour.
+    logs: [u8; ROOMS],
+    log_hour: u32,
+    log_count: u8,
     /// Quarters of a day so far, and when the last one began.
     quarter: u16,
     quarter_at: u64,
@@ -592,6 +607,9 @@ impl Node {
             failed: [0; USERS],
             retry: [0; USERS],
             closed: [false; ROOMS],
+            logs: [0; ROOMS],
+            log_hour: 0,
+            log_count: 0,
             quarter: 0,
             quarter_at: 0,
             joined: [0; JOINERS],
@@ -731,8 +749,8 @@ impl Node {
                 self.later(u32at(b, 2));
             }
             b'K' if x > MAIL => {
-                if let Some(c) = self.closed.get_mut(x as usize) {
-                    *c = y == 1;
+                if let (Some(c), Some(l)) = (self.closed.get_mut(x as usize), self.logs.get_mut(x as usize)) {
+                    (*c, *l) = (y == 1, if matches!(y, LOG_ON | LOG_OFF) { y } else { 0 });
                 }
             }
             b'R' => {
@@ -751,7 +769,10 @@ impl Node {
                 self.last_id = self.last_id.max(id);
                 if kind == b'P' {
                     self.place(Message { id, at, room: byte(b, 4), from: byte(b, 5), to: byte(b, 6), len: b.len() as u8 });
-                    self.later(u32at(b, 7));
+                    // On a channel, everybody's clock says something else
+                    if byte(b, 5) != HEARD {
+                        self.later(u32at(b, 7));
+                    }
                 } else if kind == b'X' {
                     self.drop_message(id);
                 }
@@ -803,9 +824,11 @@ impl Node {
         self.message_count = (count + 1).min(MESSAGES) as u16;
     }
 
-    /// Forget the deleted messages and some of the oldest posts. Several at once,
-    /// because the others have to move up. Private ones stay: there are never that many.
+    /// Forget the deleted messages and some of the oldest posts, or of the log if that
+    /// has more than its share. Several at once, because the others have to move up.
+    /// Private ones stay: there are never that many.
     fn make_room(&mut self) {
+        let log = self.all().filter(|m| m.from == HEARD).count() > MESSAGES / LOG_SHARE;
         let mut posts = MESSAGES / 64;
         let mut count = 0;
         for i in 0..self.message_count as usize {
@@ -813,7 +836,7 @@ impl Node {
             if m.from == NOBODY {
                 continue;
             }
-            if posts > 0 && m.room != MAIL {
+            if posts > 0 && m.room != MAIL && (m.from == HEARD) == log {
                 posts -= 1;
                 continue;
             }
@@ -889,8 +912,9 @@ impl Node {
         for i in 2..ROOMS as u8 {
             let Some(name) = self.rooms.get(i as usize).copied() else { break };
             if byte(&name, 0) != 0 {
-                if self.is_closed(i) {
-                    ok &= self.save(new, b'K', &[&[i, 1]]);
+                if self.is_closed(i) || self.is_log(i) {
+                    let log = self.logs.get(i as usize).copied().unwrap_or(0);
+                    ok &= self.save(new, b'K', &[&[i, log.max(1)]]);
                 }
                 ok &= self.save(new, b'R', &[&[i], &name]);
             }
@@ -899,18 +923,31 @@ impl Node {
         ok &= self.save(new, b'N', &[&self.last_id.to_le_bytes()]);
         let mail: u32 = self.all().filter(|m| m.room == MAIL).map(|m| m.len as u32 + 5).sum();
         let mut left = most.saturating_sub(self.log_end.saturating_add(mail));
+        let mut log_left = most / LOG_SHARE as u32;
         let (mut newer, mut sure) = (self.date, true);
         for i in (0..self.message_count as usize).rev() {
             let Some(m) = self.messages.get(i).copied().filter(|m| m.from != NOBODY) else { continue };
             let mut head = [0u8; 14];
             old.read(m.at, &mut head);
             let date = u32at(&head, 10);
+            let size = m.len as u32 + 5;
+            if m.from == HEARD {
+                let old = sure && self.date.saturating_sub(date) > LOG_KEPT;
+                if size > left.min(log_left) {
+                    log_left = 0;
+                }
+                if old || log_left == 0 {
+                    self.drop_message(m.id);
+                } else {
+                    (left, log_left) = (left - size, log_left - size);
+                }
+                continue;
+            }
             sure &= newer.saturating_sub(date) < JUMP;
             newer = date;
             if m.room == MAIL {
                 continue;
             }
-            let size = m.len as u32 + 5;
             if size > left || (sure && self.date.saturating_sub(date) > KEPT) {
                 // Everything before this one goes too
                 left = 0;
@@ -1356,7 +1393,7 @@ impl Node {
     fn next_in(&self, u: u8, wanted: impl Fn(u8) -> bool) -> Option<Message> {
         let marks = self.marks.get(u as usize)?;
         let mark = |r: u8| marks.get(r as usize).copied().unwrap_or(0);
-        let theirs = |m: &Message| m.from != u && (m.room != MAIL || m.to == u);
+        let theirs = |m: &Message| m.from != u && m.from != HEARD && (m.room != MAIL || m.to == u);
         self.all().find(|m| theirs(m) && m.id > mark(m.room) && wanted(m.room) && self.may_see(u, m.room)).copied()
     }
 
@@ -1627,6 +1664,9 @@ impl Node {
     /// Make a private room, or turn this one into one.
     fn close(&mut self, room: Option<u8>, name: &[u8], disk: &mut impl Disk) -> bool {
         let free = (MAIL + 1..ROOMS as u8).find(|i| self.room_name(*i).is_empty());
+        if room.is_some_and(|i| self.is_log(i)) {
+            return false;
+        }
         // First that it is private: a power failure must not leave it open
         let done = match (room, free) {
             (Some(i), _) if i > MAIL => self.save(disk, b'K', &[&[i, 1]]),
@@ -1640,6 +1680,61 @@ impl Node {
             }
         }
         done
+    }
+
+    fn is_log(&self, room: u8) -> bool {
+        self.logs.get(room as usize).is_some_and(|c| *c != 0)
+    }
+
+    fn log_room(&self) -> Option<u8> {
+        (MAIL + 1..ROOMS as u8).find(|i| self.is_log(*i) && !self.room_name(*i).is_empty())
+    }
+
+    /// Whether the radio should tell what it hears on the channel that everybody has.
+    pub fn logs(&self) -> bool {
+        self.log_room().is_some_and(|i| self.logs.get(i as usize) == Some(&LOG_ON))
+    }
+
+    /// Start a log of that channel, or stop writing to it. The first time, this makes a
+    /// room for it. What is in there stays until it is too old.
+    pub fn set_log(&mut self, on: bool, disk: &mut impl Disk) -> bool {
+        if on == self.logs() {
+            return true;
+        }
+        let there = self.log_room();
+        let free = (MAIL + 1..ROOMS as u8).find(|i| self.room_name(*i).is_empty());
+        let Some(i) = there.or(free) else { return false };
+        self.save(disk, b'K', &[&[i, if on { LOG_ON } else { LOG_OFF }]]) && (there.is_some() || self.save(disk, b'R', &[&[i], LOG_NAME]))
+    }
+
+    /// The radio heard this on the channel. Returns whether it was written down.
+    pub fn heard(&mut self, date: u32, text: &[u8], now: Now, disk: &mut impl Disk) -> bool {
+        let (text, now) = (clean(text), self.dated(now));
+        let hour = (now.ms / 3_600_000) as u32;
+        if hour != self.log_hour {
+            (self.log_hour, self.log_count) = (hour, 0);
+        }
+        if text.get().trim_ascii().is_empty() || self.log_count >= LOG_HOUR {
+            return false;
+        }
+        let Some(room) = self.log_room().filter(|_| self.logs()) else { return false };
+        // After a restart, the radio doesn't know any more what it heard already
+        let len = text.n + 11;
+        for m in self.all().rev().filter(|m| m.from == HEARD).take(50).filter(|m| m.len as usize == len) {
+            let mut rec = [0u8; 260];
+            disk.read(m.at, &mut rec);
+            let body = rec.get(3..3 + len).unwrap_or(&[]);
+            if u32at(body, 7) == date && body.get(11..) == Some(text.get()) {
+                return false;
+            }
+        }
+        self.log_count += 1;
+        // The dates in there don't count, so note once a day how late it is
+        if now.unix / 86_400 > self.date / 86_400 {
+            self.save(disk, b'T', &[&self.quarter.to_le_bytes(), &now.unix.to_le_bytes()]);
+        }
+        let id = self.last_id + 1;
+        self.save(disk, b'P', &[&id.to_le_bytes(), &[room, HEARD, NOBODY], &date.to_le_bytes(), text.get()])
     }
 
     fn is_closed(&self, room: u8) -> bool {
@@ -1944,7 +2039,7 @@ impl Node {
 
     fn unread(&self, u: u8, room: u8) -> impl Iterator<Item = &Message> {
         let mark = self.marks.get(u as usize).and_then(|m| m.get(room as usize)).copied().unwrap_or(0);
-        self.in_room(u, room).filter(move |m| m.id > mark && m.from != u)
+        self.in_room(u, room).filter(move |m| m.id > mark && m.from != u && m.from != HEARD)
     }
 
     /// Messages this user may see in this room, oldest first.
@@ -1971,8 +2066,10 @@ impl Node {
         line.put(b"#");
         line.num(m.id);
         line.put(b" ");
-        line.put(self.name(m.from));
-        line.put(b" ");
+        if m.from != HEARD {
+            line.put(self.name(m.from));
+            line.put(b" ");
+        }
         line.ago(now.unix.saturating_sub(u32at(body, 7)));
         line.put(b": ");
         line.put(body.get(11..).unwrap_or(&[]));
@@ -2046,9 +2143,13 @@ impl Node {
                 Some(i) => {
                     self.enter(u, i);
                     r.put(self.room_name(i));
-                    r.put(b": ");
-                    r.num(self.unread(u, i).count() as u32);
-                    r.put(b" new");
+                    if self.is_log(i) {
+                        r.put(b": what the radio heard. To read it: R");
+                    } else {
+                        r.put(b": ");
+                        r.num(self.unread(u, i).count() as u32);
+                        r.put(b" new");
+                    }
                 }
                 None => {
                     r.put(b"There is no such room.");
@@ -2156,6 +2257,8 @@ impl Node {
                     r.put(b", .UP update");
                 }
             }
+        } else if self.is_log(room) {
+            r.put(b"Not sent: this room is only for reading. K lists the others.");
         } else if let Some(id) = self.keep(u, room, NOBODY, text, now, disk) {
             // Where people log in, the app shows that it arrived. That will do
             if !self.hall() {
@@ -2295,7 +2398,7 @@ impl Node {
             r.put(b"Write NEWROOM and a name, like NEWROOM garden. For a room that only users see: NEWROOM garden private");
         } else if name.len() > 15 {
             r.put(b"That name is too long: at most 15 letters.");
-        } else if there.is_some_and(|i| i <= MAIL || private.is_none() || self.is_closed(i)) {
+        } else if there.is_some_and(|i| i <= MAIL || private.is_none() || self.is_closed(i) || self.is_log(i)) {
             r.put(b"There is a room with that name already.");
         } else if if private.is_some() { self.close(there, name, disk) } else { self.open(name, disk) } {
             r.put(b"Room ");
@@ -2310,7 +2413,7 @@ impl Node {
     fn open(&mut self, name: &[u8], disk: &mut impl Disk) -> bool {
         let Some(i) = (MAIL + 1..ROOMS as u8).find(|i| self.room_name(*i).is_empty()) else { return false };
         // The power may have failed while this one was becoming private
-        (!self.is_closed(i) || self.save(disk, b'K', &[&[i, 0]])) && self.save(disk, b'R', &[&[i], name])
+        (!(self.is_closed(i) || self.is_log(i)) || self.save(disk, b'K', &[&[i, 0]])) && self.save(disk, b'R', &[&[i], name])
     }
 
     /// Who is waiting, and then everybody else, from this number on and as many as

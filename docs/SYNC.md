@@ -97,7 +97,8 @@ the length, both `var`. More than ten are not needed: then the app leaves out th
 smallest and gets those few again.
 
 **How** in Missing: 1 newest first, 2 "I have nothing, send texts", 4 "only
-fingerprints".
+fingerprints", 8 "these": then a list of fingerprints follows instead of ranges, how
+many `u8` and 4 bytes each, 33 at most, and the answer has only those messages.
 
 **Messages**: distance to the number before `var` (for the first one, the number
 itself), author `u8`, for private ones to whom `u8`, seconds since the one before
@@ -113,7 +114,18 @@ the date and text as they were sent on the channel, so every radio that heard
 them gets the same. About 30 fit into one answer. Taking one message for another
 happens about once in 8,000 times that somebody compares a whole week.
 
-### Proposal: #Public day by day
+What was heard on a channel can contain anything. So before it is stored, and before
+an app calculates the fingerprint of what its own radio heard, it is cleaned in the
+same way. The text ends at the first zero. A space takes the place of every byte below
+32, of 127 and 255, and of each of these characters: U+0080 to U+009F, U+061C, U+200E,
+U+200F, U+2028 to U+202E and U+2066 to U+2069. Then it is cut after 160 bytes.
+
+### #Public day by day
+
+There is no log until an admin writes `set public.log on` on the board's admin page.
+Then the board has a room called #Public, which is only for reading. Nobody gets those
+messages without asking. Their author is 254, because the name is in the text, and the
+date is what the sender's radio said. At most 100 messages an hour are written down.
 
 Luca's idea of 2026-12-30: ask about each day once. A day that is over doesn't
 change any more. As soon as the app has all of it, it never asks about that day
@@ -157,15 +169,20 @@ needed.
 - Private messages and rooms don't need this. They have numbers, and ranges of
   numbers are shorter still.
 
-This adds two questions:
+This adds two questions, which only work for logs:
 
 | | Question | Answer |
 |---|---|---|
-| 7 | **Days**: room `u8`, first day `u16`, which of the 16 from there `u16` | for each: how many messages `var`, check `u32` |
-| 8 | **Sketch**: room `u8`, from and to `u32` | how many messages `var`, then 38 times `u32` |
+| 7 | **Days**: room `u8`, first day `u16`, which of the 16 from there `u16` | which of them follow `u16`, then for each: how many messages `var`, check `u32` |
+| 8 | **Sketch**: room `u8`, from `u32`, up to but without `u32` | how many messages `var`, then up to 38 times `u32` |
 
-Days are counted from 1970. Missing then also takes a list of fingerprints
-instead of ranges.
+Days are counted from 1970. The lowest bit of "which" is the first day. If they don't
+all fit, the app asks for the others again. If the question came by flood, a sketch has
+only 23 numbers, which find up to 23 differences.
+
+The numbers of a sketch are what Minisketch writes with 32 bits (`bits = 32`,
+implementation 0): the sums of the 1st, 3rd, 5th... power of all fingerprints, in the
+field modulo x^32 + x^7 + x^3 + x^2 + 1, each with the lowest byte first.
 
 ### When does the board send a fingerprint instead of a text?
 

@@ -131,6 +131,26 @@ pub extern "C" fn bbs_ask(key: *const u8, len: u32, sent: u32, most: u32, ms: u6
     out.get().len() as u32
 }
 
+/// Whether there is a log of the channel that everybody has, for `bbs_heard`.
+#[no_mangle]
+pub extern "C" fn bbs_logs() -> u32 {
+    node().logs() as u32
+}
+
+/// Start that log with 1, or stop writing to it with 0. Returns 1 if that worked.
+#[no_mangle]
+pub extern "C" fn bbs_set_log(on: u32) -> u32 {
+    node().set_log(on == 1, disk()) as u32
+}
+
+/// The radio heard a message on that channel: its date and the text, as they were sent,
+/// in `bbs_input`. Returns 1 if it was written down.
+#[no_mangle]
+pub extern "C" fn bbs_heard(len: u32, ms: u64, unix: u32) -> u32 {
+    let Some((date, text)) = the!(IN).get(..len as usize).and_then(|b| b.split_first_chunk::<4>()) else { return 0 };
+    node().heard(u32::from_le_bytes(*date), text, Now { ms, unix }, disk()) as u32
+}
+
 /// How many accounts there are, for `bbs_account`.
 #[no_mangle]
 pub extern "C" fn bbs_accounts() -> u32 {
