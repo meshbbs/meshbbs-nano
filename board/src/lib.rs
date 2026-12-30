@@ -2461,7 +2461,12 @@ impl Node {
         } else if level >= SYSOP && is(b".C") {
             let done = named.is_none() && (1..=15).contains(&arg.len()) && self.open(arg, disk);
             r.put(if done { b"Done." } else { b".C <name>: new, 1-15 letters" });
-        } else if (alone && (is(b"H") || is(b"HELP") || is(b"?") || is(b"!") || is(b"E") || is(b"P") || is(b"U") || is(b"USERS") || is(b"NEWROOM") || is(b".AD") || is(b".UP")))
+        } else if let Some(who) = self.not_for(level, verb, arg) {
+            // Not a post either. After a restart, this may well be the sysop
+            r.put(b"Only ");
+            r.put(who);
+            r.put(b" can do that. If that's you, log in with the admin password first.");
+        } else if (alone && (is(b"H") || is(b"HELP") || is(b"?") || is(b"!") || is(b"E") || is(b"P") || is(b"U") || is(b"USERS") || is(b"NEWROOM") || is(b".AD") || is(b".UP") || is(b"ADD") || is(b"BAN") || is(b"UNBAN")))
             || (one && (is(b"V") || is(b"BAN") || is(b"UNBAN") || is(b".A") || is(b".S") || is(b".U") || is(b"REGISTER")))
             || is(b".C")
             || is(b".P")
@@ -2493,6 +2498,26 @@ impl Node {
             r.put(b"That could not be kept. Please try again later.");
         }
         (0, 0)
+    }
+
+    /// Who may do this, if it looks like a command for somebody with more rights. "Add"
+    /// and "link" are also words that people write, so then the name has to be one.
+    fn not_for(&self, level: u8, verb: &[u8], arg: &[u8]) -> Option<&'static [u8]> {
+        let is = |w: &[u8]| verb.eq_ignore_ascii_case(w);
+        let one = !arg.is_empty() && !arg.contains(&b' ');
+        let somebody = one && self.find(arg).is_some();
+        if !self.hall() {
+            None
+        } else if level < ADMIN && ((is(b"ADD") && (somebody || self.is_level(arg) || self.has_name(arg)))
+            || (one && (is(b"BAN") || is(b"UNBAN")))
+            || (is(b"USERS") && (arg.is_empty() || number(arg).is_some())))
+        {
+            Some(b"an admin")
+        } else if level < SYSOP && ((is(b"NEWROOM") && (one || word(arg).1.eq_ignore_ascii_case(b"private"))) || (is(b"LINK") && somebody)) {
+            Some(b"the sysop")
+        } else {
+            None
+        }
     }
 
     /// Where messages come by themselves there isn't much to know.

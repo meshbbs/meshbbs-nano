@@ -1516,13 +1516,25 @@ fn people_become_what_the_sysop_says() {
     }
     let done = w.dm(3, "ADD emil guest");
     assert!(done.contains("is a guest now"), "{done}");
-    assert_eq!(w.dm(3, "NEWROOM x"), "");
-    // For everybody else these are ordinary words
+    // Nobody else reads it when somebody may not do that, or has not logged in since a restart
+    let posts = w.n.last_id;
+    for (who, no, may) in [
+        (3, "NEWROOM x", "the sysop"), (3, "newroom x private", "the sysop"), (3, "LINK dora", "the sysop"), (2, "LINK dora", "the sysop"),
+        (2, "ADD dora", "an admin"), (2, "add bob user", "an admin"), (2, "ADD dora usr", "an admin"), (2, "BAN dora", "an admin"),
+        (2, "UNBAN dora", "an admin"), (2, "USERS", "an admin"), (2, "users 20", "an admin"), (2, "NEWROOM x", "the sysop"),
+    ] {
+        assert_eq!(w.dm(who, no), format!("Only {may} can do that. If that's you, log in with the admin password first."), "{no}");
+    }
+    for unfinished in ["ADD", "BAN", "UNBAN", "NEWROOM"] {
+        assert!(w.dm(2, unfinished).starts_with("Available cmds"), "{unfinished}");
+    }
+    assert_eq!(w.n.last_id, posts);
+    // But for everybody else these are ordinary words too
     let before = w.n.last_id;
-    for post in ["Add milk", "add milk please", "ADD dora", "add bob user", "newroom for the baby", "users of the car: call me"] {
+    for post in ["Add milk", "add milk please", "link my radio", "newroom for the baby", "users of the car: call me"] {
         assert_eq!(w.dm(2, post), "", "{post}");
     }
-    assert_eq!(w.n.last_id, before + 6);
+    assert_eq!(w.n.last_id, before + 5);
     // Somebody who hasn't been here for long isn't deleted for becoming a guest
     days(&mut w, 62);
     w.dm(1, "ADD bob guest");
@@ -3336,7 +3348,7 @@ fn a_lost_radio_loses_the_account() {
     // The only one is lost: the sysop gives a code for the new one
     let mut w = casa();
     w.dm(2, "Bob was here");
-    assert!(w.dm(3, "LINK bob").is_empty() && w.n.last_id == 2, "for anybody else that is a post");
+    assert!(w.dm(3, "LINK bob").contains("Only the sysop") && w.n.last_id == 1, "for nobody else, and not a post");
     let bobs = code(&w.dm(1, "LINK bob"));
     w.login(8);
     assert!(w.dm(8, &format!("LINK {bobs}")).contains("belongs to Bob"));
