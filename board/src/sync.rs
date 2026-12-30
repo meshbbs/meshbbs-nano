@@ -2,7 +2,7 @@
 //!
 //! It says every time what it has, and the board remembers nothing about it. So a
 //! packet that gets lost costs nothing but the same question again.
-use crate::{airtime, byte, clean, copy, crc, u32at, Buf, Disk, Message, Node, Now, ADMIN, HALL_AIR_MAX, MAIL, MEMBER, MESSAGES, NOBODY, ROOMS, USERS};
+use crate::{airtime, byte, clean, copy, crc, u32at, Buf, Disk, Message, Node, Now, ADMIN, HALL_AIR_MAX, MAIL, MEMBER, NOBODY, ROOMS, USERS};
 
 /// What fits in the frame from a radio to its phone.
 pub const ANSWER: usize = 156;
@@ -34,6 +34,7 @@ const PRINTS: u8 = 4;
 /// The result of Write.
 const KEPT: u8 = 0;
 const FAST: u8 = 1;
+const FULL: u8 = 2;
 const FORBIDDEN: u8 = 3;
 const NOWHERE: u8 = 4;
 const BROKEN: u8 = 5;
@@ -252,12 +253,11 @@ impl Node {
         out.put(&[0]);
         let to = if to == 0 { u32::MAX } else { to };
         let mark = self.marks.get(u as usize).and_then(|m| m.get(room as usize)).copied().unwrap_or(0);
-        let oldest = self.last_id.saturating_sub(MESSAGES as u32) + 1;
         let (mut id_before, mut date_before) = (0u32, 0u32);
         let mut n = 0;
-        for i in 0..self.last_id + 1 - oldest {
-            let id = if how & NEWEST != 0 { self.last_id - i } else { oldest + i };
-            let Some(m) = self.messages.get(id as usize % MESSAGES).filter(|m| m.id == id && m.room == room && m.from != NOBODY) else { continue };
+        let mut all = self.all().filter(|m| m.room == room);
+        while let Some(m) = if how & NEWEST != 0 { all.next_back() } else { all.next() } {
+            let id = m.id;
             if id > to || had.has(id) || (room == MAIL && m.to != u && m.from != u) {
                 continue;
             }
@@ -297,7 +297,7 @@ impl Node {
 
     /// The message with this number, if it is any of their business.
     fn visible(&self, u: u8, id: u32) -> Option<&Message> {
-        let m = self.messages.get(id as usize % MESSAGES).filter(|m| id > 0 && m.id == id && m.from != NOBODY)?;
+        let m = self.numbered(id)?;
         (self.may_see(u, m.room) && (m.room != MAIL || m.to == u || m.from == u)).then_some(m)
     }
 
@@ -338,10 +338,8 @@ impl Node {
         // After a restart the board doesn't remember that number any more. Then it is the
         // same if they wrote the same at the same time, by either clock. That also stops
         // somebody who has recorded it, whenever they send it again
-        let first = self.last_id.saturating_sub(MESSAGES as u32) + 1;
         let theirs = |m: &&Message| (m.from, m.room) == (d.from, d.room) && (d.room != MAIL || m.to == d.to);
-        let all = (first..self.last_id + 1).rev().filter_map(|id| self.messages.get(id as usize % MESSAGES).filter(|m| m.id == id));
-        for m in all.filter(theirs).take(LOOK_BACK) {
+        for m in self.all().rev().filter(theirs).take(LOOK_BACK) {
             let Some(kept) = Kept::read(m, disk) else { continue };
             let date = kept.date();
             if date.saturating_add(SAME) < d.sent.min(now.unix) {
@@ -366,6 +364,9 @@ impl Node {
         }
         if core::str::from_utf8(text).is_err() {
             return (FORBIDDEN, 0);
+        }
+        if room == MAIL && self.mail_full(u, to).is_some() {
+            return (FULL, 0);
         }
         let Some(calls) = self.calls.get_mut(u as usize) else { return (FORBIDDEN, 0) };
         if *calls >= crate::CALLS {
@@ -408,7 +409,7 @@ impl Node {
     fn may_know(&self, u: u8, other: u8) -> bool {
         let admin = self.users.get(u as usize).is_some_and(|x| x.level >= ADMIN);
         let member = self.users.get(other as usize).is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE));
-        let seen = || self.messages.iter().any(|m| (m.from == other || (m.room == MAIL && m.to == other)) && self.visible(u, m.id).is_some());
+        let seen = || self.all().any(|m| (m.from == other || (m.room == MAIL && m.to == other)) && self.visible(u, m.id).is_some());
         admin || member || seen()
     }
 
@@ -416,8 +417,8 @@ impl Node {
     /// or 0. It says nothing about messages from anybody else.
     fn on_its_way(&self, u: u8, other: u8) -> u32 {
         let mark = self.marks.get(other as usize).and_then(|m| m.get(MAIL as usize)).copied().unwrap_or(0);
-        let waiting = self.messages.iter().filter(|m| m.id > mark && (m.room, m.from, m.to) == (MAIL, u, other) && u != other);
-        waiting.map(|m| m.id).min().unwrap_or(0)
+        let waiting = self.all().filter(|m| m.id > mark && (m.room, m.from, m.to) == (MAIL, u, other) && u != other);
+        waiting.map(|m| m.id).next().unwrap_or(0)
     }
 
     fn people(&self, u: u8, mut q: Reader, most: usize, out: &mut Buf<ANSWER>) -> Option<()> {

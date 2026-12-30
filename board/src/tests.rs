@@ -715,9 +715,11 @@ fn old_messages_make_room_for_new_ones() {
         w.n.keep(1, LOBBY, NOBODY, text.as_bytes(), w.now, &mut w.disk);
     }
     assert!(w.dm(2, "R 1").contains("No messages"));
-    assert!(w.dm(3, "N").starts_with("#101 Bob"));
+    let kept = w.n.unread(2, LOBBY).count();
+    assert!((MESSAGES - MESSAGES / 64..=MESSAGES).contains(&kept), "{kept}");
+    assert!(w.dm(3, "N").starts_with(&format!("#{} Bob", MESSAGES + 101 - kept)));
     let left = w.n.unread(2, LOBBY).count();
-    assert!(left > MESSAGES - 30 && w.dm(3, "K").contains(&format!("+{left}")));
+    assert!(left > kept - 30 && w.dm(3, "K").contains(&format!("+{left}")));
     let mut new = Mem::default();
     assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
     assert!(!new.data.windows(9).any(|x| x == b"post 0099"));
@@ -2575,4 +2577,167 @@ fn the_sender_learns_what_was_delivered() {
     let mut out = Buf::new();
     assert!(w.n.ask(&[2; 32], &crate::sync::Question { text: &q, sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out));
     assert_eq!(first(&mut w, 1, bob), 0);
+}
+
+// How long messages stay
+
+/// Private messages are like email: whatever happens in the rooms, they stay.
+#[test]
+fn posts_never_push_out_private_messages() {
+    let mut x = 99u32;
+    let mut dice = move |n: u32| {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (x >> 16) % n
+    };
+    let mut w = casa();
+    let (mut mails, mut posts) = (vec![], vec![]);
+    for i in 0..MESSAGES as u32 * 5 / 2 {
+        let mail = mails.len() < MAILS && dice(6) == 0;
+        let (room, to) = if mail { (MAIL, dice(3) as u8) } else { (dice(2) as u8 * 2, NOBODY) };
+        let id = w.n.keep(dice(3) as u8, room, to, format!("text {i}").as_bytes(), w.now, &mut w.disk).unwrap();
+        if mail { &mut mails } else { &mut posts }.push(id);
+        if dice(9) == 0 {
+            let of = if dice(2) == 0 && !mails.is_empty() { &mut mails } else { &mut posts };
+            if of.is_empty() {
+                continue;
+            }
+            // One of the latest, which are surely still there
+            let at = of.len() - 1 - dice(of.len().min(20) as u32) as usize;
+            let m = *w.n.numbered(of.remove(at)).unwrap();
+            assert!(w.n.erase(&m, &mut w.disk) && w.n.numbered(m.id).is_none());
+        }
+    }
+    let list = |n: &Node| n.all().map(|m| (m.id, m.room, m.from, m.to, m.len)).collect::<Vec<_>>();
+    let check = |n: &Node, most: usize| {
+        let all = list(n);
+        assert!(all.windows(2).all(|p| p[0].0 < p[1].0) && all.len() <= MESSAGES);
+        let of = |mail: bool| all.iter().filter(|m| (m.1 == MAIL) == mail).map(|m| m.0).collect::<Vec<_>>();
+        assert_eq!(of(true), mails);
+        // The newest posts, without a gap
+        assert!(of(false).len() >= most && posts.ends_with(&of(false)), "{}", of(false).len());
+        assert!(all.iter().all(|m| n.numbered(m.0).is_some_and(|x| x.id == m.0)));
+    };
+    check(&w.n, MESSAGES - MAILS - MESSAGES / 5);
+    // After a restart a few older posts can be back, because what was deleted needs no
+    // space then. Nothing else changes
+    let before = list(&w.n);
+    let mut again = Box::new(Node::new());
+    again.boot(&mut w.disk, 7);
+    check(&again, before.len() - mails.len());
+    assert!(before.iter().all(|m| list(&again).contains(m)));
+    // Also if there is hardly any space left
+    for most in [u32::MAX, 60_000, 0] {
+        let mut disk = w.disk.clone();
+        let mut node = Box::new(Node::new());
+        node.boot(&mut disk, 7);
+        let mut new = Mem::default();
+        assert!(node.compact(&mut disk, &mut new, most));
+        let mut node = Box::new(Node::new());
+        node.boot(&mut new, 7);
+        check(&node, 0);
+    }
+}
+
+#[test]
+fn a_full_mailbox_is_never_silent() {
+    let mut w = casa();
+    let [alice, bob, carol] = [1, 2, 3].map(|n| w.n.who(&[n; 6]).unwrap());
+    // As if it had been delivered already, so that the answers come alone
+    let fill = |w: &mut World, from: u8, to: u8, count: usize| {
+        for i in 0..count {
+            assert!(w.n.keep(from, MAIL, to, format!("letter {i}").as_bytes(), w.now, &mut w.disk).is_some());
+        }
+        w.n.marks[to as usize][MAIL as usize] = w.n.last_id;
+    };
+    let app = |w: &mut World, who: u8, to: u8, own: u8| {
+        let mut out = Buf::new();
+        w.n.air = HALL_AIR_MAX;
+        w.now.unix += 1;
+        let q = [&[4, MAIL, to, own, 0, 0, 0][..], format!("from the app {own}").as_bytes()].concat();
+        assert!(w.n.ask(&[who; 32], &crate::sync::Question { text: &q, sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out));
+        out.get()[1]
+    };
+    fill(&mut w, alice, bob, MAILBOX - 1);
+    assert_eq!(app(&mut w, 1, bob, 1), 0);
+    w.n.marks[bob as usize][MAIL as usize] = w.n.last_id;
+    let last = w.n.last_id;
+    assert_eq!(w.dm(1, "M bob one too many"), "Not sent: mailbox full.");
+    assert_eq!((app(&mut w, 1, bob, 2), w.n.last_id), (2, last));
+    // Others still get theirs, and Bob hears why he gets nothing
+    assert!(w.dm(1, "M carol hello").contains("Kept for carol"));
+    assert!(w.dm(2, "M").starts_with("Mailbox nearly full: 300 of 300"));
+    assert_eq!(w.dm(2, &format!("D {last}")), "Deleted.");
+    assert!(w.dm(1, "M bob now it fits").contains("Kept for"));
+
+    // One guest can't fill it for everybody else
+    let mut w = casa();
+    fill(&mut w, carol, alice, GUEST_MAILS);
+    assert!(w.dm(3, "M alice one more").starts_with("Not sent: too many private messages from you"));
+    assert_eq!(app(&mut w, 3, bob, 3), 2);
+    assert!(w.dm(2, "M alice hello").contains("Kept for"));
+    // Somebody who wants to join is announced also when it is full
+    fill(&mut w, bob, alice, MAILBOX);
+    w.dm(4, "REGISTER dora");
+    assert!(w.n.all().next_back().is_some_and(|m| (m.room, m.to, m.from) == (MAIL, alice, 3)));
+
+    // The whole board
+    let mut w = casa();
+    for i in 0..MAILS {
+        fill(&mut w, alice, 100 + (i / MAILBOX) as u8, 1);
+    }
+    assert_eq!(w.dm(1, "M bob hello"), "Not sent: mailbox full.");
+    // Or two fifths of the space, on radios that don't have much
+    let mut w = casa();
+    w.n.set_space(5_000);
+    let kept = (0..200).take_while(|_| w.n.mail_full(alice, bob).is_none() && w.n.keep(alice, MAIL, bob, &[b'x'; 84], w.now, &mut w.disk).is_some()).count();
+    assert_eq!(kept, 21);
+}
+
+#[test]
+fn posts_go_after_90_days() {
+    let days_later = |w: &World, days: u32| Now { ms: w.now.ms, unix: w.now.unix + days * 86_400 };
+    let tidy = |w: &mut World| {
+        let mut new = Mem::default();
+        assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+        let mut n = Box::new(Node::new());
+        n.boot(&mut new, 7);
+        n.all().map(|m| m.id).collect::<Vec<_>>()
+    };
+    let mut w = casa();
+    for day in [0, 9, 11, 40, 69, 95, 100] {
+        let now = days_later(&w, day);
+        for (room, to) in [(LOBBY, NOBODY), (MAIL, 1)] {
+            w.n.keep(0, room, to, format!("day {day}").as_bytes(), now, &mut w.disk).unwrap();
+        }
+    }
+    // Odd numbers are posts. Those of the days 0 and 9 are gone
+    assert_eq!(tidy(&mut w), [2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    // A clock that was wrong for a moment costs nothing
+    let mut w = casa();
+    for day in [0, 1, 4000, 4001] {
+        let now = days_later(&w, day);
+        w.n.keep(0, LOBBY, NOBODY, b"hello", now, &mut w.disk).unwrap();
+    }
+    assert_eq!(tidy(&mut w), [1, 2, 3, 4]);
+}
+
+/// Whoever gets the place of a deleted account must not get its messages.
+#[test]
+fn old_posts_never_get_a_new_author() {
+    let mut w = casa();
+    let carol = w.n.who(&[3; 6]).unwrap();
+    w.dm(3, "Carol wrote this");
+    w.dm(1, "M carol only for Carol");
+    w.dm(1, "C 1");
+    w.dm(1, "Alice wrote this");
+    let (last, name) = (w.n.last_id, [b'z'; 12]);
+    let mut again = w.restart();
+    assert_eq!(again.n.all().count(), 3);
+    // The same person again changes nothing
+    assert!(again.n.save(&mut again.disk, b'U', &[&[carol, MEMBER], &[3; 32], &name]));
+    assert_eq!(again.n.all().count(), 3);
+    assert!(again.n.save(&mut again.disk, b'U', &[&[carol, MEMBER], &[9; 32], &name]));
+    for w in [&again.n, &World::on(again.disk.clone()).n] {
+        assert_eq!(w.all().map(|m| m.id).collect::<Vec<_>>(), [last]);
+    }
 }

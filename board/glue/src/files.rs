@@ -36,6 +36,12 @@ pub extern "C" fn bbs_start(seed: u32) {
     node().boot(disk(), seed);
 }
 
+/// After every `bbs_start`: the `most` that `bbs_compact` will get.
+#[no_mangle]
+pub extern "C" fn bbs_space(most: u32) {
+    node().set_space(most);
+}
+
 /// Copy what is still needed from disk 0 to disk 1, `most` bytes of it. The
 /// host then swaps them.
 #[no_mangle]

@@ -186,7 +186,7 @@ impl<C: Chip> Flash<C> {
         // Whatever happens next, `open` has to start over
         self.swept = false;
         self.failed = false;
-        let (most, number) = (self.room() / 2, self.number + 1);
+        let (most, number) = (self.most(), self.number + 1);
         let this = RefCell::new(&mut *self);
         let moved = node.compact(&mut Half(&this, old), &mut Half(&this, new), most);
         // What could not be read is missing there, also if that was before
@@ -195,6 +195,11 @@ impl<C: Chip> Flash<C> {
         }
         (self.half, self.number) = (new, number);
         true
+    }
+
+    /// How large the log may be after tidying up, so that this isn't needed again soon.
+    pub fn most(&self) -> u32 {
+        self.room() / 2
     }
 
     /// Bytes for the log in each half.

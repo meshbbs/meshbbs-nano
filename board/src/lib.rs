@@ -10,13 +10,14 @@ pub mod flash;
 pub mod sync;
 
 /// `large` is for Linux and for radios with extra RAM, `medium` for radios with
-/// 256 KB in all. `MESSAGES` is how many stay readable: older ones fall off the
-/// end.
+/// 256 KB in all. `MESSAGES` is about how many stay readable: when there are more,
+/// the oldest posts go. `MAILS` of them can be private ones, which never do.
 #[cfg(not(any(feature = "large", feature = "medium")))]
 mod size {
     pub const USERS: usize = 128;
     pub const ROOMS: usize = 8;
     pub const MESSAGES: usize = 1024;
+    pub const MAILS: usize = 400;
     pub const BYTES: usize = 36 * 1024;
 }
 #[cfg(all(feature = "medium", not(feature = "large")))]
@@ -24,6 +25,7 @@ mod size {
     pub const USERS: usize = 250;
     pub const ROOMS: usize = 16;
     pub const MESSAGES: usize = 4096;
+    pub const MAILS: usize = 1000;
     pub const BYTES: usize = 88 * 1024;
 }
 #[cfg(feature = "large")]
@@ -31,6 +33,7 @@ mod size {
     pub const USERS: usize = 250;
     pub const ROOMS: usize = 16;
     pub const MESSAGES: usize = 8192;
+    pub const MAILS: usize = 1000;
     pub const BYTES: usize = 160 * 1024;
 }
 pub use size::*;
@@ -97,6 +100,14 @@ const JOINERS: usize = 8;
 const DAY: u32 = 24 * 60;
 /// New members start with a few recent posts, not with the first one ever.
 const RECENT: u32 = 10;
+/// Private messages in one mailbox, and how many of all of them can be from one guest.
+const MAILBOX: usize = 300;
+const GUEST_MAILS: usize = 50;
+/// Posts go after 90 days, in seconds, when the log is tidied up. But if there are more
+/// than 30 days between two messages, the clock may have been wrong. Then the ones
+/// before that stay.
+const KEPT: u32 = 90 * 86_400;
+const JUMP: u32 = 30 * 86_400;
 /// New radio keys cost nothing, so strangers can't take every place.
 const MOST_WAITING: usize = 20;
 
@@ -361,6 +372,7 @@ impl User {
     }
 }
 
+/// All zeros: no message.
 #[derive(Clone, Copy)]
 struct Message {
     id: u32,
@@ -368,6 +380,8 @@ struct Message {
     room: u8,
     from: u8,
     to: u8,
+    /// Of what is in its record.
+    len: u8,
 }
 
 struct Out {
@@ -423,8 +437,13 @@ pub struct Node {
     user_count: u8,
     rooms: [[u8; 16]; ROOMS],
     marks: [[u32; ROOMS]; USERS],
+    /// The first `message_count` are messages, by their numbers. Deleted ones are from
+    /// nobody and stay until the space is needed.
     messages: [Message; MESSAGES],
+    message_count: u16,
     last_id: u32,
+    /// How large the log may be after tidying up, or 0 if that doesn't matter.
+    space: u32,
     log_end: u32,
     seed: u32,
 
@@ -520,7 +539,7 @@ impl Node {
     /// All zeros, so it takes no space in the program file. `boot` does the rest.
     pub const fn new() -> Node {
         const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, used: 0, noted: 0, sent: 0, wrote: 0 };
-        const MESSAGE: Message = Message { id: 0, at: 0, room: 0, from: 0, to: 0 };
+        const MESSAGE: Message = Message { id: 0, at: 0, room: 0, from: 0, to: 0, len: 0 };
         const OUT: Out = Out {
             to: [0; 32], text: Buf::new(), user: 0, room: 0, read: 0, more: false, report: false, from: 0, at: 0,
         };
@@ -530,6 +549,8 @@ impl Node {
             rooms: [[0; 16]; ROOMS],
             marks: [[0; ROOMS]; USERS],
             messages: [MESSAGE; MESSAGES],
+            message_count: 0,
+            space: 0,
             last_id: 0,
             log_end: 0,
             seed: 0,
@@ -644,6 +665,14 @@ impl Node {
         let (x, y) = (byte(b, 0), byte(b, 1));
         match kind {
             b'U' => {
+                // A place only gets somebody new when nothing refers to it. But after a
+                // restart, a few posts may be back that had to make room before
+                if self.users.get(x as usize).is_some_and(|u| u.key != key_at(b, 2)) {
+                    let all = self.messages.iter_mut().take(self.message_count as usize);
+                    for m in all.filter(|m| m.from == x || (m.room == MAIL && m.to == x)) {
+                        m.from = NOBODY;
+                    }
+                }
                 if let Some(u) = self.users.get_mut(x as usize) {
                     u.level = y.min(ADMIN);
                     // Somebody who comes back is still the same person
@@ -717,17 +746,82 @@ impl Node {
             b'P' | b'X' | b'N' => {
                 let id = u32at(b, 0);
                 self.last_id = self.last_id.max(id);
-                match self.messages.get_mut(id as usize % MESSAGES) {
-                    Some(m) if kind == b'P' => {
-                        *m = Message { id, at, room: byte(b, 4), from: byte(b, 5), to: byte(b, 6) };
-                        self.later(u32at(b, 7));
-                    }
-                    Some(m) if kind == b'X' && m.id == id => m.from = NOBODY,
-                    _ => {}
+                if kind == b'P' {
+                    self.place(Message { id, at, room: byte(b, 4), from: byte(b, 5), to: byte(b, 6), len: b.len() as u8 });
+                    self.later(u32at(b, 7));
+                } else if kind == b'X' {
+                    self.drop_message(id);
                 }
             }
             _ => {}
         }
+    }
+
+    /// All messages, the oldest first.
+    fn all(&self) -> impl DoubleEndedIterator<Item = &Message> {
+        self.messages.iter().take(self.message_count as usize).filter(|m| m.from != NOBODY)
+    }
+
+    /// The message with this number, if it is still there.
+    fn numbered(&self, id: u32) -> Option<&Message> {
+        let all = self.messages.get(..self.message_count as usize)?;
+        let at = all.binary_search_by_key(&id, |m| m.id).ok()?;
+        all.get(at).filter(|m| m.from != NOBODY)
+    }
+
+    fn drop_message(&mut self, id: u32) {
+        let all = self.messages.get_mut(..self.message_count as usize).unwrap_or(&mut []);
+        if let Some(m) = all.binary_search_by_key(&id, |m| m.id).ok().and_then(|at| all.get_mut(at)) {
+            m.from = NOBODY;
+        }
+    }
+
+    /// Add a message to the list, nearly always at the end.
+    fn place(&mut self, m: Message) {
+        if m.id == 0 {
+            return;
+        }
+        if self.message_count as usize >= MESSAGES {
+            self.make_room();
+        }
+        let count = self.message_count as usize;
+        let at = self.messages.get(..count).map_or(0, |all| all.partition_point(|x| x.id < m.id));
+        if let Some(same) = self.messages.get_mut(at).filter(|x| x.id == m.id) {
+            *same = m;
+            return;
+        }
+        let mut next = m;
+        for x in self.messages.get_mut(at..=count).unwrap_or(&mut []) {
+            core::mem::swap(x, &mut next);
+        }
+        self.message_count = (count + 1).min(MESSAGES) as u16;
+    }
+
+    /// Forget the deleted messages and some of the oldest posts. Several at once,
+    /// because the others have to move up. Private ones stay: there are never that many.
+    fn make_room(&mut self) {
+        let mut posts = MESSAGES / 64;
+        let mut count = 0;
+        for i in 0..self.message_count as usize {
+            let Some(m) = self.messages.get(i).copied() else { break };
+            if m.from == NOBODY {
+                continue;
+            }
+            if posts > 0 && m.room != MAIL {
+                posts -= 1;
+                continue;
+            }
+            if let Some(x) = self.messages.get_mut(count) {
+                *x = m;
+            }
+            count += 1;
+        }
+        // Only a strange log has nothing but private ones
+        count = count.min(MESSAGES - 1);
+        for x in self.messages.iter_mut().skip(count) {
+            *x = Message { id: 0, at: 0, room: 0, from: 0, to: 0, len: 0 };
+        }
+        self.message_count = count as u16;
     }
 
     fn save(&mut self, disk: &mut impl Disk, kind: u8, parts: &[&[u8]]) -> bool {
@@ -756,8 +850,9 @@ impl Node {
     }
 
     /// Write everything still needed to an empty disk, leaving the past behind.
-    /// The oldest messages go too if the result would be larger than `most`.
-    /// If this fails, start again from the old one.
+    /// So do posts that are too old, and the oldest ones if the result would be larger
+    /// than `most`. Private messages always stay. If this fails, start again from the
+    /// old one.
     pub fn compact(&mut self, old: &mut impl Disk, new: &mut impl Disk, most: u32) -> bool {
         self.log_end = 0;
         // First the time, because new accounts count as used now
@@ -796,23 +891,30 @@ impl Node {
         }
         // Numbers are never used twice, even if the newest message was deleted
         ok &= self.save(new, b'N', &[&self.last_id.to_le_bytes()]);
-        let mut first = self.last_id + 1;
-        let mut size = self.log_end;
-        while first > self.last_id.saturating_sub(MESSAGES as u32) + 1 {
-            let at = self.messages.get((first - 1) as usize % MESSAGES).map_or(0, |m| m.at);
-            let mut head = [0u8; 2];
-            old.read(at, &mut head);
-            size += byte(&head, 1) as u32 + 5;
-            if size > most {
-                break;
-            }
-            first -= 1;
-        }
-        for id in first..self.last_id + 1 {
-            let Some(m) = self.messages.get(id as usize % MESSAGES).copied() else { break };
-            if m.id != id || m.from == NOBODY {
+        let mail: u32 = self.all().filter(|m| m.room == MAIL).map(|m| m.len as u32 + 5).sum();
+        let mut left = most.saturating_sub(self.log_end.saturating_add(mail));
+        let (mut newer, mut sure) = (self.date, true);
+        for i in (0..self.message_count as usize).rev() {
+            let Some(m) = self.messages.get(i).copied().filter(|m| m.from != NOBODY) else { continue };
+            let mut head = [0u8; 14];
+            old.read(m.at, &mut head);
+            let date = u32at(&head, 10);
+            sure &= newer.saturating_sub(date) < JUMP;
+            newer = date;
+            if m.room == MAIL {
                 continue;
             }
+            let size = m.len as u32 + 5;
+            if size > left || (sure && self.date.saturating_sub(date) > KEPT) {
+                // Everything before this one goes too
+                left = 0;
+                self.drop_message(m.id);
+            } else {
+                left -= size;
+            }
+        }
+        for i in 0..self.message_count as usize {
+            let Some(m) = self.messages.get(i).copied().filter(|m| m.from != NOBODY) else { continue };
             let mut rec = [0u8; 260];
             old.read(m.at, &mut rec);
             let len = byte(&rec, 1) as usize;
@@ -823,6 +925,30 @@ impl Node {
 
     pub fn log_size(&self) -> u32 {
         self.log_end
+    }
+
+    /// Call this after `boot` with the `most` that `compact` will get. Private messages
+    /// may take up two fifths of it.
+    pub fn set_space(&mut self, most: u32) {
+        self.space = most;
+    }
+
+    /// Why there is no space for a private message, if so. Nothing is dropped to make
+    /// some, so whoever writes has to know.
+    fn mail_full(&self, from: u8, to: u8) -> Option<&'static [u8]> {
+        let mail = || self.all().filter(|m| m.room == MAIL);
+        let bytes: u32 = mail().map(|m| m.len as u32 + 5).sum();
+        if self.hall() && !self.trusted(from) && mail().filter(|m| m.from == from).count() >= GUEST_MAILS {
+            Some(b"Not sent: too many private messages from you are still here. To delete the last one: D")
+        } else if self.mails_to(to) >= MAILBOX || mail().count() >= MAILS || (self.space > 0 && bytes > self.space / 5 * 2) {
+            Some(b"Not sent: mailbox full.")
+        } else {
+            None
+        }
+    }
+
+    fn mails_to(&self, u: u8) -> usize {
+        self.all().filter(|m| m.room == MAIL && m.to == u).count()
     }
 
     // Updates, for radios that can receive one
@@ -1222,12 +1348,8 @@ impl Node {
     fn next_in(&self, u: u8, wanted: impl Fn(u8) -> bool) -> Option<Message> {
         let marks = self.marks.get(u as usize)?;
         let mark = |r: u8| marks.get(r as usize).copied().unwrap_or(0);
-        let first = self.last_id.saturating_sub(MESSAGES as u32) + 1;
-        (first..self.last_id + 1).find_map(|id| {
-            let m = self.messages.get(id as usize % MESSAGES)?;
-            let theirs = m.from != u && m.from != NOBODY && (m.room != MAIL || m.to == u);
-            (m.id == id && theirs && id > mark(m.room) && wanted(m.room) && self.may_see(u, m.room)).then_some(*m)
-        })
+        let theirs = |m: &Message| m.from != u && (m.room != MAIL || m.to == u);
+        self.all().find(|m| theirs(m) && m.id > mark(m.room) && wanted(m.room) && self.may_see(u, m.room)).copied()
     }
 
     /// Queue one more message for somebody, everybody in turn.
@@ -1819,12 +1941,8 @@ impl Node {
 
     /// Messages this user may see in this room, oldest first.
     fn in_room(&self, u: u8, room: u8) -> impl Iterator<Item = &Message> {
-        let first = self.last_id.saturating_sub(MESSAGES as u32) + 1;
-        (first..self.last_id + 1).filter_map(move |id| {
-            let m = self.messages.get(id as usize % MESSAGES)?;
-            let mine = room != MAIL || m.to == u || m.from == u;
-            (m.id == id && m.room == room && mine && m.from != NOBODY && self.may_see(u, room)).then_some(m)
-        })
+        let mine = move |m: &Message| room != MAIL || m.to == u || m.from == u;
+        self.all().filter(move |m| m.room == room && mine(m) && self.may_see(u, room))
     }
 
     fn name(&self, u: u8) -> &[u8] {
@@ -1943,8 +2061,7 @@ impl Node {
                 }
             }
         } else if let Some(id) = id.filter(|_| is(b"D")) {
-            let m = self.messages.get(id as usize % MESSAGES).copied();
-            let m = m.filter(|m| id > 0 && m.id == id && m.from != NOBODY);
+            let m = self.numbered(id).copied();
             match m.filter(|m| m.from == u || (m.room == MAIL && m.to == u) || (m.room != MAIL && level >= ADMIN)) {
                 Some(m) if self.erase(&m, disk) => r.put(b"Deleted."),
                 _ => r.put(b"You can't delete that."),
@@ -2227,6 +2344,8 @@ impl Node {
         };
         if text.is_empty() {
             r.put(b"Not sent: write M, the name and your text.");
+        } else if let Some(why) = self.mail_full(u, to) {
+            r.put(why);
         } else if self.keep(u, MAIL, to, text, now, disk).is_some() {
             r.put(b"Kept for ");
             r.put(self.name(to));
@@ -2238,6 +2357,14 @@ impl Node {
 
     /// New mail, or if there is none, the latest again.
     fn read_mail(&self, u: u8, now: Now, disk: &mut impl Disk, r: &mut Buf<REPLY>) -> u32 {
+        let count = self.mails_to(u);
+        if count >= MAILBOX - 30 {
+            r.put(b"Mailbox nearly full: ");
+            r.num(count as u32);
+            r.put(b" of ");
+            r.num(MAILBOX as u32);
+            r.put(b". To delete one: D and its number\n");
+        }
         if self.unread(u, MAIL).next().is_some() {
             return self.read_new(u, MAIL, now, disk, r);
         }

@@ -59,6 +59,7 @@ pub extern "C" fn bbs_open(seed: u32) -> u32 {
         }
         node().boot(disk(), seed);
     }
+    node().set_space(disk().most());
     // With a part missing, the board would forget people and let others take their names
     disk().is_whole() as u32
 }

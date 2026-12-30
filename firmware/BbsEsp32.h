@@ -11,6 +11,7 @@ void bbs_place(uint8_t *at);
 void bbs_start(uint32_t seed);
 uint32_t bbs_log_size();
 uint32_t bbs_compact(uint32_t most);
+void bbs_space(uint32_t most);
 uint32_t bbs_disk_read(uint32_t disk, uint32_t at, uint8_t *to, uint32_t len);
 uint32_t bbs_disk_write(uint32_t disk, uint32_t at, const uint8_t *from, uint32_t len);
 }
@@ -75,6 +76,7 @@ public:
     }
     bbs_place((uint8_t *)at);
     bbs_start(esp_random());
+    bbs_space(_space / 5 * 2);
     _update.begin();
     _skip_tidy = bbs_tidy_failed == TIDY_FAILED;
     bbs_tidy_failed = 0;

@@ -199,9 +199,18 @@ Each message once, as today. New: how far each account has read, which accounts
 belong together, and which room is a log. All of these are added to the end of the
 log, like everything else, and older versions skip them.
 
-Private messages, rooms and logs each get a share of the chip and of the list in
-memory: about 40%, 40% and 20%. What is too old, or too much for its share, goes
-at the next tidying. If the clock may be wrong, nothing goes because of its age.
+Private messages, rooms and logs each get a share of what fits on the chip after
+tidying: about 40%, 40% and 20%.
+
+- **Private messages** are never dropped to make room. The sender hears "mailbox full"
+  at 300 for the other person, at 1,000 on the whole board, or when their share is
+  used up. One guest can have 50 at most, so that nobody can fill all mailboxes.
+  Whoever has 270 or more is told so when they read their mail.
+- **Posts** go when they are older than 90 days, or the oldest ones when their share is
+  used up. That happens when the chip is tidied, so they may stay longer. The list in
+  memory holds about 4,000 messages. If there are more, the oldest posts go first.
+- **If the clock may have been wrong,** nothing goes because of its age: when there are
+  more than 30 days between two messages, those before that stay.
 
 ### Limits
 
