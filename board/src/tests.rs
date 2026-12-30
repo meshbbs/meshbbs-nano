@@ -61,7 +61,9 @@ impl Chip for Sim {
             if !self.on() {
                 return false;
             }
-            self.data[at as usize + i] &= b;
+            // Most chips would only clear bits. Those by Puya, as in the XIAO and the
+            // SenseCAP P1 Pro, store what they are told, also ones over zeros
+            self.data[at as usize + i] = *b;
         }
         true
     }
@@ -984,8 +986,8 @@ fn a_broken_chip_is_noticed() {
     assert!(!Flash::new(Sim { data: vec![0; 8192], power: None, erased: vec![0; 2], wrong: None }).open(), "too small");
 }
 
-/// On 2026-12-30 every restart of a real radio cost all accounts and messages. The
-/// first read came back too early, the board took that for an empty chip, and started over.
+/// A read that goes wrong at the start must not look like a chip without a log: the
+/// board would start over, and clean the old one away.
 #[test]
 fn a_log_that_was_misread_is_still_there() {
     for half in 0..2 {
@@ -1070,6 +1072,30 @@ fn tidying_a_swept_chip_is_quick() {
     assert_eq!(most, 1);
     // The log left the first half. There is nothing on it any more
     assert!(f.chip().data[..32 * 4096].iter().all(|b| *b == 0xFF));
+}
+
+/// On 2026-12-30 every restart of a real radio cost all accounts and messages: each
+/// record broke the end of the one before, because both had a part of the same word.
+#[test]
+fn a_record_does_not_touch_its_neighbours() {
+    let mut disk = Mem::chip(16);
+    let f = disk.flash.as_mut().unwrap();
+    assert!(f.open());
+    let mut all = vec![];
+    for n in (1..=9).cycle().take(200) {
+        let record: Vec<u8> = (0..n).map(|i| (n * 16 + i) as u8).collect();
+        assert!(f.write(all.len() as u32, &record));
+        all.extend(record);
+    }
+    // Also when something in the middle is deleted, as with a message
+    for at in [5usize, 254, 511] {
+        assert!(f.write(at as u32, &[0; 7]));
+        all[at..at + 7].fill(0);
+    }
+    let mut found = vec![0; all.len()];
+    assert!(f.read(0, &mut found) == all.len() && found == all);
+    // Where something is already, nothing else can go, and that stays as it is
+    assert!(!f.write(20, &[0xFF; 3]) && f.read(0, &mut found) == all.len() && found == all);
 }
 
 #[test]

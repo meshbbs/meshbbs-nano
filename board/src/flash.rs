@@ -1,7 +1,7 @@
 //! The log on a bare flash chip, without a file system.
 //!
-//! Flash can only turn ones into zeros. Turning them back means erasing 4 KB,
-//! which slowly wears it out. So the chip is split in two halves. One holds the
+//! Flash can't be written twice. To use a place again means erasing 4 KB, which
+//! slowly wears it out. So the chip is split in two halves. One holds the
 //! log, which only grows, and nothing is erased until it is nearly full. Then
 //! what is still needed goes to the other half. Its first bytes are written
 //! last, so a power failure at any moment leaves one good half. The old half is
@@ -266,24 +266,39 @@ impl<C: Chip> Flash<C> {
         let mut rest = data;
         let mut at = start;
         while !rest.is_empty() {
-            // Whole words within one page. Writing ones changes nothing
+            // Whole words within one page
             let lead = at as usize % 4;
             let first = at - lead as u32;
             let space = PAGE - first as usize % PAGE;
             let (now, later) = rest.split_at_checked(space - lead).unwrap_or((rest, &[]));
-            self.page.0 = [0xFF; PAGE];
-            copy(self.page.0.get_mut(lead..).unwrap_or(&mut []), now);
             let whole = (lead + now.len()).next_multiple_of(4);
-            if !self.page.0.get(..whole).is_some_and(|p| self.chip.write(first, p)) {
-                self.cached = 0;
+            if !self.load(first) {
+                return false;
+            }
+            // The words at both ends may hold parts of other records. On most chips
+            // writing ones there changes nothing, but those by Puya, as in the XIAO
+            // and the SenseCAP P1 Pro, store them. So write again what is there
+            let there = self.cache.0.get(first as usize % CACHE..).unwrap_or(&[]);
+            copy(&mut self.page.0, there);
+            for (p, b) in self.page.0.iter_mut().skip(lead).zip(now) {
+                *p &= b;
+            }
+            // If something else is there already, leave it alone
+            let fits = self.page.0.iter().skip(lead).zip(now).all(|(p, b)| p == b);
+            let Some(page) = self.page.0.get(..whole).filter(|_| fits) else { return false };
+            self.cached = 0;
+            if !self.chip.write(first, page) || !self.load(first) {
+                return false;
+            }
+            // Did it really happen, and is the rest as it was?
+            let there = self.cache.0.get(first as usize % CACHE..).unwrap_or(&[]);
+            if !self.page.0.get(..whole).is_some_and(|p| there.starts_with(p)) {
                 return false;
             }
             at += now.len() as u32;
             rest = later;
         }
-        self.cached = 0;
-        // Did it really happen?
-        data.iter().zip(start..).all(|(b, at)| self.load(at) && self.cache.0.get(at as usize % CACHE) == Some(b))
+        true
     }
 
     /// Erase what isn't blank. The start goes last, to show if it was finished.
