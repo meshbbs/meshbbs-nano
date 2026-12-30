@@ -20,8 +20,8 @@ struct Sim {
     data: Vec<u8>,
     power: Option<usize>,
     erased: Vec<u32>,
-    /// After this many reads, one goes wrong: it fails, or brings only this byte.
-    wrong: Option<(usize, Option<u8>)>,
+    /// After this many reads, so many go wrong: they fail, or bring only this byte.
+    wrong: Option<(usize, usize, Option<u8>)>,
 }
 
 impl Sim {
@@ -44,13 +44,13 @@ impl Chip for Sim {
         assert!(whole(at as usize, buf));
         buf.copy_from_slice(&self.data[at as usize..][..buf.len()]);
         match self.wrong {
-            Some((0, how)) => {
-                self.wrong = None;
+            Some((0, 0, _)) | None => {}
+            Some((0, times, how)) => {
+                self.wrong = Some((0, times - 1, how));
                 buf.fill(how.unwrap_or(0));
                 return how.is_some();
             }
-            Some((n, how)) => self.wrong = Some((n - 1, how)),
-            None => {}
+            Some((n, times, how)) => self.wrong = Some((n - 1, times, how)),
         }
         self.power != Some(0)
     }
@@ -988,35 +988,53 @@ fn a_broken_chip_is_noticed() {
 /// first read came back too early, the board took that for an empty chip, and started over.
 #[test]
 fn a_log_that_was_misread_is_still_there() {
-    for halves in 0..2 {
+    for half in 0..2 {
         let mut w = World::members(Mem::chip(16));
-        post(&mut w, "still here");
-        if halves == 1 {
-            // Tidying up puts the log in the other half
-            let f = w.disk.flash.as_mut().unwrap();
-            assert!(f.tidy(&mut w.n));
+        post(&mut w, "the first");
+        // Longer than what is read at once
+        for i in 0..30 {
+            post(&mut w, &format!("{i} {}", "x".repeat(100)));
         }
-        let safe = w.disk.clone();
+        post(&mut w, &format!("the last{}", " ".repeat(100)));
+        let (users, last) = (w.n.user_count, w.n.last_id);
+        if half == 1 {
+            // Tidying up puts the log in the other half
+            assert!(w.disk.flash.as_mut().unwrap().tidy(&mut w.n));
+        }
+        let safe = w.disk;
+        let mut tidied = 0;
         for how in [None, Some(0xFF), Some(0)] {
-            for n in 0..40 {
+            for (n, times) in (0..150).flat_map(|n| [1, 2, 3, 8, 30].map(|t| (n, t))) {
+                // A chip that says it worked but brings nonsense is only noticed at
+                // the start, where it matters most, and if it doesn't go on
+                if how.is_some() && (n > 3 || times > 1) {
+                    continue;
+                }
                 let mut disk = safe.clone();
                 let f = disk.flash.as_mut().unwrap();
-                f.chip().wrong = Some((n, how));
-                // As the radio does it, and all of it with the same bad read
+                f.chip().wrong = Some((n, times, how));
+                // As the radio does it
                 let mut node = Box::new(Node::new());
                 if f.open() {
                     node.boot(f, 7);
                     if f.tidy(&mut node) {
+                        tidied += 1;
                         while f.sweep() {}
                     }
                 }
                 f.chip().wrong = None;
-                let mut w = World::on(disk);
-                if how.is_none() || n < 4 {
-                    assert!(w.dm(2, "R").contains("still here"), "{halves} {how:?} {n}");
-                }
+                assert!(f.open());
+                *node = Node::new();
+                node.boot(f, 7);
+                assert_eq!((node.user_count, node.last_id), (users, last), "{half} {how:?} {n} {times}");
+                let mut log = vec![0; node.log_size() as usize];
+                assert_eq!(f.read(0, &mut log), log.len());
+                let long = [b'x'; 100];
+                let posts = log.windows(100).filter(|x| *x == long || x.starts_with(b"the first") || x.starts_with(b"the last"));
+                assert_eq!(posts.count(), 32, "{half} {how:?} {n} {times}");
             }
         }
+        assert!(tidied > 10, "{tidied}");
     }
 }
 

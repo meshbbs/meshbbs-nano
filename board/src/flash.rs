@@ -180,8 +180,7 @@ impl<C: Chip> Flash<C> {
     /// counts. Takes much longer if `sweep` hasn't finished.
     pub fn tidy(&mut self, node: &mut Node) -> bool {
         let (old, new) = (self.half, 1 - self.half.min(1));
-        // What the board doesn't know about would be lost
-        if self.unread || !self.forget() {
+        if !self.forget() {
             return false;
         }
         // Whatever happens next, `open` has to start over
@@ -190,6 +189,7 @@ impl<C: Chip> Flash<C> {
         let (most, number) = (self.room() / 2, self.number + 1);
         let this = RefCell::new(&mut *self);
         let moved = node.compact(&mut Half(&this, old), &mut Half(&this, new), most);
+        // What could not be read is missing there, also if that was before
         if !moved || self.failed || self.unread || !self.sign(new, number) {
             return false;
         }
