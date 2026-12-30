@@ -1,0 +1,476 @@
+//! An app asks for what it doesn't have yet. See docs/SYNC.md.
+//!
+//! It says every time what it has, and the board remembers nothing about it. So a
+//! packet that gets lost costs nothing but the same question again.
+use crate::{airtime, byte, copy, crc, u32at, Buf, Disk, Message, Node, Now, ADMIN, HALL_AIR_MAX, MAIL, MEMBER, MESSAGES, NOBODY, ROOMS, USERS};
+
+/// What fits in the frame from a radio to its phone.
+pub const ANSWER: usize = 156;
+const VERSION: u8 = 1;
+/// How many questions a minute.
+const QUESTIONS: u8 = 20;
+/// Written messages whose number the board remembers, in case one comes again.
+pub const WRITTEN: usize = 32;
+/// After a restart, the same text by the same person within this many seconds, and how
+/// many of their messages to look at.
+const SAME: u32 = 600;
+const LOOK_BACK: usize = 200;
+
+const HELLO: u8 = 1;
+const MISSING: u8 = 2;
+const REST: u8 = 3;
+const WRITE: u8 = 4;
+const READ: u8 = 5;
+const WHO: u8 = 6;
+/// Answers that aren't what was asked for.
+const LATER: u8 = 0;
+const NO: u8 = 255;
+
+/// How in Missing.
+const NEWEST: u8 = 1;
+const TEXTS: u8 = 2;
+const PRINTS: u8 = 4;
+
+/// The result of Write.
+const KEPT: u8 = 0;
+const FAST: u8 = 1;
+const FORBIDDEN: u8 = 3;
+const NOWHERE: u8 = 4;
+const BROKEN: u8 = 5;
+
+/// What kind of room.
+const PRIVATE: u8 = 1;
+const LETTERS: u8 = 4;
+
+/// In the length of a text: only the beginning, and how much of it.
+const CUT: u8 = 255;
+
+/// Whatever came over the air, read piece by piece. None once it ends too early.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn u8(&mut self) -> Option<u8> {
+        let (first, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(*first)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let (four, rest) = self.0.split_at_checked(4)?;
+        self.0 = rest;
+        Some(u32at(four, 0))
+    }
+    fn var(&mut self) -> Option<u32> {
+        let mut all = 0u32;
+        for i in 0..5 {
+            let b = self.u8()?;
+            all |= ((b & 0x7F) as u32).checked_shl(i * 7)?;
+            if b < 0x80 {
+                return Some(all);
+            }
+        }
+        None
+    }
+}
+
+impl<const N: usize> Buf<N> {
+    /// 7 bits per byte, lowest first. The highest bit means that more follows.
+    fn var(&mut self, mut v: u32) -> bool {
+        let mut all = [0u8; 5];
+        let mut n = 0;
+        for b in all.iter_mut() {
+            *b = (v & 0x7F) as u8 | if v > 0x7F { 0x80 } else { 0 };
+            v >>= 7;
+            n += 1;
+            if v == 0 {
+                break;
+            }
+        }
+        self.put(all.get(..n).unwrap_or(&[]))
+    }
+    /// The same for numbers that may be negative.
+    fn signed(&mut self, v: i32) -> bool {
+        self.var(((v << 1) ^ (v >> 31)) as u32)
+    }
+}
+
+/// What an app asks, after the byte that says that it is one.
+pub struct Question<'a> {
+    pub text: &'a [u8],
+    /// The date in the packet, by the clock of the radio that asks.
+    pub sent: u32,
+    /// How long the answer may be.
+    pub most: usize,
+}
+
+/// A message that an app wants to have written.
+struct Draft<'a> {
+    from: u8,
+    room: u8,
+    to: u8,
+    /// The app's own number for it.
+    own: u32,
+    sent: u32,
+    text: &'a [u8],
+}
+
+/// One message as it is on the disk.
+struct Kept {
+    rec: [u8; 260],
+}
+
+impl Kept {
+    fn read(m: &Message, disk: &mut impl Disk) -> Option<Kept> {
+        let mut k = Kept { rec: [0; 260] };
+        disk.read(m.at, &mut k.rec);
+        // It may have been deleted a moment ago, or can't be read
+        (k.body().len() > 11 && u32at(k.body(), 0) == m.id).then_some(k)
+    }
+    fn body(&self) -> &[u8] {
+        let len = byte(&self.rec, 1) as usize;
+        self.rec.get(3..).and_then(|b| b.get(..len)).unwrap_or(&[])
+    }
+    fn date(&self) -> u32 {
+        u32at(self.body(), 7)
+    }
+    fn text(&self) -> &[u8] {
+        self.body().get(11..).unwrap_or(&[])
+    }
+}
+
+/// The numbers an app has already.
+struct Had([(u32, u32); 11]);
+
+impl Had {
+    /// How many, and for each the gap since the last one and the length.
+    fn read(q: &mut Reader) -> Option<Had> {
+        let mut had = Had([(1, 0); 11]);
+        let count = q.u8()? as usize;
+        let mut at = 0u32;
+        for r in had.0.get_mut(..count)?.iter_mut() {
+            let first = at.checked_add(q.var()?)?;
+            let last = first.checked_add(q.var()?)?.checked_sub(1)?;
+            *r = (first, last);
+            at = last.checked_add(1)?;
+        }
+        Some(had)
+    }
+    fn has(&self, id: u32) -> bool {
+        self.0.iter().any(|(a, b)| (*a..=*b).contains(&id))
+    }
+}
+
+impl Node {
+    /// Somebody's app asks something, in a request packet after its first four bytes,
+    /// which are the date `sent`. Returns if there is an answer, of at most `most` bytes.
+    pub fn ask(&mut self, key: &[u8; 32], question: &Question, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> bool {
+        let Question { text: question, sent, most } = *question;
+        out.clear();
+        let now = self.dated(now);
+        let all = self.users.iter().take(self.user_count as usize);
+        // Strangers, those still waiting and the banned get none
+        let Some(u) = all.enumerate().find(|(_, x)| x.key == *key && x.level >= MEMBER && !x.clash).map(|(i, _)| i as u8) else { return false };
+        let Some(asked) = self.asked.get_mut(u as usize) else { return false };
+        *asked = asked.saturating_add(1);
+        let often = *asked;
+        if often > QUESTIONS {
+            return false;
+        }
+        let most = most.min(ANSWER);
+        let whole = airtime(most, self.sf, self.bw);
+        if self.air < whole {
+            // Once a minute is enough
+            let secs = ((whole - self.air) / 10).clamp(1, HALL_AIR_MAX) as u16;
+            let told = self.later_told.get_mut(u as usize).is_none_or(|t| core::mem::replace(t, true));
+            return !told && out.put(&[LATER]) && out.put(&secs.to_le_bytes());
+        }
+        if let Some(x) = self.users.get_mut(u as usize) {
+            x.used = self.quarter;
+        }
+        let mut q = Reader(question);
+        let done = match q.u8() {
+            Some(HELLO) => self.hello(u, q, most, now, out),
+            Some(MISSING) => self.missing(u, q, most, disk, out),
+            Some(REST) => self.rest(u, q, most, disk, out),
+            Some(WRITE) => self.written(u, q, sent, now, disk, out),
+            Some(READ) => self.read_to(u, q, disk, out),
+            Some(WHO) => self.people(q, most, out),
+            _ => None,
+        };
+        if done.is_none() {
+            out.clear();
+            out.put(&[NO]);
+        }
+        self.air = self.air.saturating_sub(airtime(out.get().len(), self.sf, self.bw));
+        true
+    }
+
+    /// The rooms somebody knows about, and what is in them.
+    fn hello(&self, u: u8, mut q: Reader, most: usize, now: Now, out: &mut Buf<ANSWER>) -> Option<()> {
+        let first = q.u8()?;
+        let me = self.users.get(u as usize)?;
+        // Changes when anybody's name does, so that an app only then asks who is who
+        let names = self.users.iter().take(self.user_count as usize).fold(0u16, |all, x| {
+            all.rotate_left(1) ^ crc(&x.name) ^ crc(x.key.get(..4).unwrap_or(&[]))
+        });
+        out.put(&[HELLO, VERSION, me.level | (self.trusted(u) as u8) << 4, u]);
+        out.put(&now.unix.to_le_bytes());
+        out.put(&names.to_le_bytes());
+        let next = out.n;
+        out.put(&[0]);
+        for r in first..ROOMS as u8 {
+            if self.room_name(r).is_empty() || !self.may_see(u, r) {
+                continue;
+            }
+            let mut one = Buf::<48>::new();
+            one.put(&[r, if r == MAIL { LETTERS } else if self.is_closed(r) { PRIVATE } else { 0 }]);
+            one.var(self.in_room(u, r).next().map_or(0, |m| m.id));
+            one.var(self.in_room(u, r).last().map_or(0, |m| m.id));
+            one.var(self.marks.get(u as usize).and_then(|m| m.get(r as usize)).copied().unwrap_or(0));
+            let name = self.room_name(r);
+            one.put(&[name.len() as u8]);
+            one.put(name);
+            if out.n + one.n > most {
+                *out.b.get_mut(next)? = r;
+                break;
+            }
+            out.put(one.get());
+        }
+        Some(())
+    }
+
+    /// All in a room that the app doesn't have.
+    fn missing(&self, u: u8, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (room, how, to) = (q.u8()?, q.u8()?, q.var()?);
+        let had = Had::read(&mut q)?;
+        if self.room_name(room).is_empty() || !self.may_see(u, room) {
+            return None;
+        }
+        out.put(&[MISSING]);
+        let more = out.n;
+        out.put(&[0]);
+        let to = if to == 0 { u32::MAX } else { to };
+        let mark = self.marks.get(u as usize).and_then(|m| m.get(room as usize)).copied().unwrap_or(0);
+        let oldest = self.last_id.saturating_sub(MESSAGES as u32) + 1;
+        let (mut id_before, mut date_before) = (0u32, 0u32);
+        let mut n = 0;
+        for i in 0..self.last_id + 1 - oldest {
+            let id = if how & NEWEST != 0 { self.last_id - i } else { oldest + i };
+            let Some(m) = self.messages.get(id as usize % MESSAGES).filter(|m| m.id == id && m.room == room && m.from != NOBODY) else { continue };
+            if id > to || had.has(id) || (room == MAIL && m.to != u && m.from != u) {
+                continue;
+            }
+            let Some(kept) = Kept::read(m, disk) else { continue };
+            let mut one = Buf::<ANSWER>::new();
+            one.var(id.abs_diff(id_before));
+            one.put(&[m.from]);
+            if room == MAIL {
+                one.put(&[m.to]);
+            }
+            one.signed(kept.date().wrapping_sub(date_before) as i32);
+            // This radio said that it has these. If the app does too, that's enough
+            let print = how & PRINTS != 0 || (how & TEXTS == 0 && id <= mark && m.from != u);
+            let text = kept.text();
+            let space = most.saturating_sub(out.n + one.n + 1);
+            if print {
+                one.put(&[0]);
+                one.put(&fingerprint(kept.date(), text));
+            } else if text.len() <= space {
+                one.put(&[text.len() as u8]);
+                one.put(text);
+            } else if n == 0 {
+                let part = space.saturating_sub(1).min(text.len());
+                one.put(&[CUT, part as u8]);
+                one.put(text.get(..part)?);
+            }
+            if out.n + one.n > most || (!print && text.len() > space && n > 0) {
+                *out.b.get_mut(more)? = 1;
+                break;
+            }
+            out.put(one.get());
+            (id_before, date_before) = (id, kept.date());
+            n += 1;
+        }
+        Some(())
+    }
+
+    /// The message with this number, if it is any of their business.
+    fn visible(&self, u: u8, id: u32) -> Option<&Message> {
+        let m = self.messages.get(id as usize % MESSAGES).filter(|m| id > 0 && m.id == id && m.from != NOBODY)?;
+        (self.may_see(u, m.room) && (m.room != MAIL || m.to == u || m.from == u)).then_some(m)
+    }
+
+    fn rest(&self, u: u8, mut q: Reader, most: usize, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (id, from) = (q.var()?, q.u8()?);
+        let kept = Kept::read(self.visible(u, id)?, disk)?;
+        let text = kept.text().get(from as usize..)?;
+        out.put(&[REST, kept.text().len() as u8]);
+        out.put(text.get(..text.len().min(most.saturating_sub(2)))?);
+        Some(())
+    }
+
+    fn written(&mut self, u: u8, mut q: Reader, sent: u32, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (room, to, own, text) = (q.u8()?, q.u8()?, q.u32()?, q.0);
+        // Packets are filled up with zeros
+        let end = text.iter().rposition(|b| *b != 0).map_or(0, |p| p + 1);
+        let text = text.get(..end).filter(|t| !t.is_empty())?;
+        let draft = Draft { from: u, room, to, own, sent, text };
+        let (result, id) = match self.repeated(&draft, now, disk) {
+            Some(id) => (KEPT, id),
+            None => self.write(&draft, now, disk),
+        };
+        let date = self.visible(u, id).and_then(|m| Kept::read(m, disk)).map_or(0, |k| k.date());
+        out.put(&[WRITE, result]);
+        out.var(id);
+        out.put(&date.to_le_bytes());
+        Some(())
+    }
+
+    /// The number it got the first time, if the answer to that was lost.
+    fn repeated(&self, d: &Draft, now: Now, disk: &mut impl Disk) -> Option<u32> {
+        if let Some((_, _, id)) = self.written.iter().find(|w| w.2 > 0 && (w.0, w.1) == (d.from, d.own)) {
+            return Some(*id);
+        }
+        // After a restart the board doesn't remember that number any more. Then it is the
+        // same if they wrote the same at the same time, by either clock. That also stops
+        // somebody who has recorded it, whenever they send it again
+        let first = self.last_id.saturating_sub(MESSAGES as u32) + 1;
+        let theirs = |m: &&Message| (m.from, m.room) == (d.from, d.room) && (d.room != MAIL || m.to == d.to);
+        let all = (first..self.last_id + 1).rev().filter_map(|id| self.messages.get(id as usize % MESSAGES).filter(|m| m.id == id));
+        for m in all.filter(theirs).take(LOOK_BACK) {
+            let Some(kept) = Kept::read(m, disk) else { continue };
+            let date = kept.date();
+            if date.saturating_add(SAME) < d.sent.min(now.unix) {
+                break;
+            }
+            let then = now.unix.abs_diff(date) < SAME || d.sent.abs_diff(date) < SAME;
+            if then && kept.text() == d.text && !self.written.iter().any(|w| w.2 == m.id) {
+                return Some(m.id);
+            }
+        }
+        None
+    }
+
+    fn write(&mut self, d: &Draft, now: Now, disk: &mut impl Disk) -> (u8, u32) {
+        let Draft { from: u, room, to, own, text, .. } = *d;
+        if self.room_name(room).is_empty() || !self.may_see(u, room) {
+            return (NOWHERE, 0);
+        }
+        let reader = self.users.get(..self.user_count as usize).and_then(|all| all.get(to as usize));
+        if room == MAIL && !reader.is_some_and(|x| x.level >= MEMBER && !x.is(crate::GONE)) {
+            return (NOWHERE, 0);
+        }
+        if core::str::from_utf8(text).is_err() || text.iter().any(|b| *b < b' ' && *b != b'\n') {
+            return (FORBIDDEN, 0);
+        }
+        let Some(calls) = self.calls.get_mut(u as usize) else { return (FORBIDDEN, 0) };
+        if *calls >= crate::CALLS {
+            return (FAST, 0);
+        }
+        *calls += 1;
+        let to = if room == MAIL { to } else { NOBODY };
+        let Some(id) = self.keep(u, room, to, text, now, disk) else { return (BROKEN, 0) };
+        if let Some(w) = self.written.get_mut(self.written_next as usize % WRITTEN) {
+            *w = (u, own, id);
+        }
+        self.written_next = self.written_next.wrapping_add(1);
+        (KEPT, id)
+    }
+
+    /// What they have read counts wherever they read it, and doesn't come by itself.
+    fn read_to(&mut self, u: u8, mut q: Reader, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+        let (room, to) = (q.u8()?, q.var()?.min(self.last_id));
+        if self.room_name(room).is_empty() || !self.may_see(u, room) {
+            return None;
+        }
+        let mark = self.marks.get_mut(u as usize)?.get_mut(room as usize)?;
+        let new = to > *mark;
+        *mark = to.max(*mark);
+        let now = *mark;
+        if new {
+            self.save_mark(u, room, disk);
+        }
+        out.put(&[READ, room]);
+        out.var(now);
+        Some(())
+    }
+
+    fn people(&self, mut q: Reader, most: usize, out: &mut Buf<ANSWER>) -> Option<()> {
+        out.put(&[WHO]);
+        let count = q.u8()? as usize;
+        for i in q.0.get(..count)? {
+            let Some(x) = self.users.get(..self.user_count as usize).and_then(|all| all.get(*i as usize)) else { continue };
+            let name = self.name(*i);
+            if out.n + 6 + name.len() > most {
+                break;
+            }
+            out.put(&[*i]);
+            out.put(x.key.get(..4)?);
+            out.put(&[name.len() as u8]);
+            out.put(name);
+        }
+        Some(())
+    }
+}
+
+const _: () = assert!(USERS <= 250 && ADMIN < 16);
+
+/// Tells one message from another in four bytes. Never 0.
+pub fn fingerprint(date: u32, text: &[u8]) -> [u8; 4] {
+    let mut all = Buf::<260>::new();
+    all.put(&date.to_le_bytes());
+    all.put(text);
+    let hash = sha256(all.get());
+    let mut four = [0; 4];
+    copy(&mut four, &hash);
+    if four == [0; 4] { [1, 0, 0, 0] } else { four }
+}
+
+/// For at most 260 bytes, which is all the board needs.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74,
+        0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d,
+        0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e,
+        0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+        0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h = [0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    // A one after the data, zeros, and its length in bits at the end of a block
+    let mut all = [0u8; 320];
+    copy(&mut all, data);
+    if let Some(b) = all.get_mut(data.len()) {
+        *b = 0x80;
+    }
+    let end = (data.len() + 9).next_multiple_of(64).min(all.len());
+    if let Some(b) = all.get_mut(end - 4..end) {
+        copy(b, &(data.len() as u32 * 8).to_be_bytes());
+    }
+    for block in all.get(..end).unwrap_or(&[]).chunks_exact(64) {
+        let mut w = [0u32; 16];
+        for (x, b) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *x = u32at(b, 0).swap_bytes();
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut i] = h;
+        for k in K {
+            // The oldest of the last 16 goes, and a new one comes
+            let [w0, w1, .., w9, _, _, _, _, w14, _] = w;
+            let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
+            let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10);
+            w.rotate_left(1);
+            let [.., last] = &mut w;
+            *last = w0.wrapping_add(s0).wrapping_add(w9).wrapping_add(s1);
+
+            let t1 = i.wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)).wrapping_add((e & f) ^ (!e & g)).wrapping_add(k).wrapping_add(w0);
+            let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)).wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            (i, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, i]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0; 32];
+    for (o, x) in out.chunks_exact_mut(4).zip(h) {
+        copy(o, &x.to_be_bytes());
+    }
+    out
+}

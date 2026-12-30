@@ -5,7 +5,7 @@
 #![no_std]
 
 use core::ptr::addr_of_mut;
-use board::{Buf, Node, Now, Role};
+use board::{sync::Question, Buf, Node, Now, Role};
 
 /// If any code path could panic, linking fails on this name.
 #[panic_handler]
@@ -110,6 +110,25 @@ pub extern "C" fn bbs_login(key: *const u8, role: u32) {
 pub extern "C" fn bbs_wrong(key: *const u8, late: u32) {
     // SAFETY: the host passes a whole key.
     node().wrong(unsafe { &*(key as *const [u8; 32]) }, late != 0);
+}
+
+/// Somebody's app asks for messages: a request packet whose fifth byte is 0x42, and what
+/// follows that byte in `bbs_input`. Returns the length of the answer in `bbs_output`,
+/// at most `most`, or 0 for none. `sent` are the first four bytes of the packet, the
+/// date there. See docs/SYNC.md.
+#[no_mangle]
+pub extern "C" fn bbs_ask(key: *const u8, len: u32, sent: u32, most: u32, ms: u64, unix: u32) -> u32 {
+    // SAFETY: the host passes a whole key.
+    let key = unsafe { &*(key as *const [u8; 32]) };
+    let out = the!(OUT);
+    out.clear();
+    let text = the!(IN).get(..len as usize).unwrap_or(&[]);
+    let question = Question { text, sent, most: most as usize };
+    let mut answer = Buf::new();
+    if node().ask(key, &question, Now { ms, unix }, disk(), &mut answer) {
+        out.put(answer.get());
+    }
+    out.get().len() as u32
 }
 
 /// How many accounts there are, for `bbs_account`.

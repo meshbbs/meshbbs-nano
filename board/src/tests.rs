@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::flash::{Chip, Flash};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Default)]
 struct Mem {
@@ -2059,4 +2059,407 @@ fn the_board_knows_when_each_of_them_last_wrote() {
     assert_eq!((w.n.last_sent(&[3; 32]), w.n.last_sent(&[1; 32])), (last, others.min(last)));
     w.n.save(&mut w.disk, b'U', &[&[2, WAITING], &[3; 32], b"carol"]);
     assert_eq!((w.n.last_sent(&[3; 32]), w.restart().n.last_sent(&[3; 32])), (last, last));
+}
+
+// An app asks for what it doesn't have yet: sync.rs
+
+#[test]
+fn sha256_is_the_real_one() {
+    let hex = |d: &[u8]| crate::sync::sha256(d).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq!(hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    // From `printf 'x%.0s' {1..260} | shasum -a 256`, longer than one block
+    assert_eq!(hex(&[b'x'; 260]), "ca19811c67a40acd0fe35832864ca30917aba6c67bb17f440753cecbcb83e9d8");
+}
+
+/// Apps work these out themselves, so they can never change.
+#[test]
+fn fingerprints_stay_the_same() {
+    let hash = crate::sync::sha256(b"\x00\x00\x00\x01Hello");
+    assert_eq!(crate::sync::fingerprint(0x0100_0000, b"Hello")[..], hash[..4]);
+    let different: HashSet<_> = (0..5000).map(|i| crate::sync::fingerprint(1_800_000_000 + i / 9, format!("text {}", i % 9).as_bytes())).collect();
+    assert!(different.len() >= 4998, "{}", different.len());
+}
+
+/// As it goes over the air: filled up with zeros to blocks of 16.
+fn padded(mut b: Vec<u8>, before: usize) -> Vec<u8> {
+    b.resize((b.len() + before).next_multiple_of(16) - before, 0);
+    b
+}
+
+struct Bytes(VecDeque<u8>);
+impl Bytes {
+    fn u8(&mut self) -> u8 {
+        self.0.pop_front().unwrap_or(0)
+    }
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.0.pop_front().expect("enough bytes")).collect()
+    }
+    fn var(&mut self) -> u32 {
+        let (mut v, mut at) = (0, 0);
+        loop {
+            let b = self.u8();
+            v |= ((b & 0x7F) as u32) << at;
+            at += 7;
+            if b < 0x80 {
+                return v;
+            }
+        }
+    }
+}
+fn var(mut v: u32) -> Vec<u8> {
+    let mut all = vec![];
+    while v > 0x7F {
+        all.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    all.push(v as u8);
+    all
+}
+
+/// A phone: what it has, and the numbers in each room that it needn't ask for again.
+#[derive(Default)]
+struct App {
+    who: u8,
+    has: std::collections::BTreeMap<u32, (u8, u8, u8, u32, String)>,
+    settled: HashMap<u8, Vec<(u32, u32)>>,
+    /// Came by itself: the fingerprint is enough to know it again.
+    heard: Vec<(u32, String)>,
+    asked: usize,
+    bytes: usize,
+}
+
+impl App {
+    fn new(who: u8) -> App {
+        App { who, ..App::default() }
+    }
+    /// One question and its answer, if both arrive.
+    fn ask(&mut self, w: &mut World, lost: &mut impl FnMut() -> bool, q: Vec<u8>) -> Option<Bytes> {
+        assert!(q.len() <= 143, "{}", q.len());
+        self.asked += 1;
+        if lost() {
+            return None;
+        }
+        let mut out = Buf::new();
+        let there = w.n.ask(&[self.who; 32], &crate::sync::Question { text: &padded(q, 5), sent: w.now.unix, most: crate::sync::ANSWER }, w.now, &mut w.disk, &mut out);
+        assert!(there && out.get().len() <= crate::sync::ANSWER);
+        self.bytes += out.get().len();
+        (!lost()).then(|| Bytes(padded(out.get().to_vec(), 4).into()))
+    }
+    /// The same question until there is an answer.
+    fn insist(&mut self, w: &mut World, lost: &mut impl FnMut() -> bool, q: Vec<u8>) -> Bytes {
+        loop {
+            w.n.air = HALL_AIR_MAX;
+            if let Some(b) = self.ask(w, lost, q.clone()) {
+                return b;
+            }
+            w.pass(10_000);
+        }
+    }
+    fn settle(&mut self, room: u8, from: u32, to: u32) {
+        let all = self.settled.entry(room).or_default();
+        all.push((from, to));
+        all.sort();
+        let mut joined: Vec<(u32, u32)> = vec![];
+        for (a, b) in all.drain(..) {
+            match joined.last_mut() {
+                Some(l) if a <= l.1 + 1 => l.1 = l.1.max(b),
+                _ => joined.push((a, b)),
+            }
+        }
+        *all = joined;
+    }
+    /// Everything in every room, the newest first. Returns the rooms.
+    fn sync(&mut self, w: &mut World, lost: &mut impl FnMut() -> bool, how: u8) -> Vec<(u8, u8, String)> {
+        let (mut rooms, mut next) = (vec![], 0);
+        loop {
+            let mut b = self.insist(w, lost, vec![1, next]);
+            assert_eq!((b.u8(), b.u8()), (1, 1));
+            b.take(8);
+            next = b.u8();
+            while b.0.len() > 5 {
+                let (room, kind, _, newest, _) = (b.u8(), b.u8(), b.var(), b.var(), b.var());
+                let len = b.u8() as usize;
+                if len == 0 {
+                    break;
+                }
+                rooms.push((room, kind, newest, String::from_utf8(b.take(len)).unwrap()));
+            }
+            if next == 0 {
+                break;
+            }
+        }
+        for (room, kind, newest, _) in &rooms {
+            if *newest > 0 {
+                while self.more(w, lost, *room, kind & 4 != 0, *newest, how) {}
+            }
+        }
+        rooms.into_iter().map(|r| (r.0, r.1, r.3)).collect()
+    }
+    fn more(&mut self, w: &mut World, lost: &mut impl FnMut() -> bool, room: u8, mail: bool, newest: u32, how: u8) -> bool {
+        let mut had = self.settled.get(&room).cloned().unwrap_or_default();
+        had.sort_by_key(|(a, b)| a.wrapping_sub(*b));
+        had.truncate(10);
+        had.sort();
+        let mut q = vec![2, room, how];
+        q.extend(var(newest));
+        q.push(had.len() as u8);
+        let mut at = 0;
+        for (a, b) in had {
+            q.extend(var(a - at));
+            q.extend(var(b + 1 - a));
+            at = b + 1;
+        }
+        let mut b = self.insist(w, lost, q);
+        assert_eq!(b.u8(), 2);
+        let more = b.u8() == 1;
+        let (mut id, mut date) = (0u32, 0u32);
+        let mut lowest = newest;
+        while b.0.len() > 4 {
+            let step = b.var();
+            if step == 0 {
+                break;
+            }
+            id = if id == 0 { step } else { id - step };
+            let (from, to) = (b.u8(), if mail { b.u8() } else { NOBODY });
+            let z = b.var();
+            date = date.wrapping_add(((z >> 1) as i32 ^ -((z & 1) as i32)) as u32);
+            let text = match b.u8() {
+                0 => {
+                    let print: [u8; 4] = b.take(4).try_into().unwrap();
+                    let known = self.heard.iter().find(|(d, t)| crate::sync::fingerprint(*d, t.as_bytes()) == print);
+                    match known {
+                        Some((_, t)) => t.clone(),
+                        None => self.rest(w, lost, id, vec![]),
+                    }
+                }
+                255 => {
+                    let n = b.u8() as usize;
+                    let start = b.take(n);
+                    self.rest(w, lost, id, start)
+                }
+                n => String::from_utf8(b.take(n as usize)).unwrap(),
+            };
+            let new = (room, from, to, date, text);
+            assert!(self.has.insert(id, new.clone()).is_none_or(|old| old == new), "never changes");
+            lowest = id;
+        }
+        self.settle(room, if more { lowest } else { 1 }, newest);
+        more
+    }
+    /// Asks until the board says what became of it.
+    fn write(&mut self, w: &mut World, lost: &mut impl FnMut() -> bool, room: u8, to: u8, own: u32, text: &str) -> Option<(u8, u32)> {
+        let mut q = vec![4, room, to];
+        q.extend(own.to_le_bytes());
+        q.extend(text.as_bytes());
+        w.n.air = HALL_AIR_MAX;
+        let mut b = self.ask(w, lost, q)?;
+        assert_eq!(b.u8(), 4);
+        Some((b.u8(), b.var()))
+    }
+    fn rest(&mut self, w: &mut World, lost: &mut impl FnMut() -> bool, id: u32, mut text: Vec<u8>) -> String {
+        loop {
+            let mut q = vec![3];
+            q.extend(var(id));
+            q.push(text.len() as u8);
+            let mut b = self.insist(w, lost, q);
+            assert_eq!(b.u8(), 3);
+            let all = b.u8() as usize;
+            text.extend(b.take((all - text.len()).min(crate::sync::ANSWER - 2)));
+            if text.len() == all {
+                return String::from_utf8(text).unwrap();
+            }
+        }
+    }
+    /// What this account may see, straight from the board.
+    fn truth(&self, w: &mut World) -> std::collections::BTreeMap<u32, (u8, u8, u8, u32, String)> {
+        let u = w.n.who(&[self.who; 6]).unwrap();
+        let all: Vec<_> = (0..ROOMS as u8).filter(|r| w.n.may_see(u, *r)).flat_map(|r| w.n.in_room(u, r).copied().collect::<Vec<_>>()).collect();
+        all.into_iter().map(|m| {
+            let mut rec = [0; 260];
+            w.disk.read(m.at, &mut rec);
+            let text = String::from_utf8(rec[14..3 + rec[1] as usize].to_vec()).unwrap();
+            (m.id, (m.room, m.from, m.to, u32at(&rec, 10), text))
+        }).collect()
+    }
+}
+
+#[test]
+fn a_new_phone_gets_everything() {
+    let mut w = casa();
+    let long = "This one is as long as a message can be, ".repeat(5)[..150].to_string();
+    for i in 0..20 {
+        w.dm(1, &format!("post {i}"));
+        w.dm(2, &if i % 7 == 0 { long.clone() } else { format!("answer {i}") });
+        w.dm(1, &format!("M bob letter {i}"));
+    }
+    for who in [1, 2, 3] {
+        let mut app = App::new(who);
+        let rooms = app.sync(&mut w, &mut || false, 3);
+        assert_eq!(rooms.iter().any(|r| r.2 == "Casa" && r.1 == 1), who != 3, "guests never hear of a private room");
+        assert_eq!(app.has, app.truth(&mut w));
+        println!("{who}: {} messages, {} questions, {} bytes", app.has.len(), app.asked, app.bytes);
+        // Asking again costs one short answer for the rooms and one for each
+        let (asked, bytes) = (app.asked, app.bytes);
+        app.sync(&mut w, &mut || false, 1);
+        assert!(app.asked - asked <= 4 && app.bytes - bytes <= 70, "{} {}", app.asked - asked, app.bytes - bytes);
+    }
+}
+
+/// The promise: whatever gets lost, in the end every app has everything, once.
+#[test]
+fn nothing_is_lost_or_twice_when_packets_are() {
+    for seed in 1..=12u32 {
+        let mut x = seed.wrapping_mul(2_654_435_761);
+        let mut dice = move |n: u32| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (x >> 16) % n
+        };
+        let mut w = World::room(casa().disk);
+        let mut apps = [1, 2, 3].map(App::new);
+        let mut written = vec![];
+        for step in 0..150u32 {
+            let i = dice(3) as usize;
+            let app = &mut apps[i];
+            match dice(8) {
+                // Written until there is an answer, with a restart in between now and then
+                0..=3 => {
+                    let room = [LOBBY, LOBBY, MAIL, 2][dice(4) as usize];
+                    let to = if room == MAIL { dice(3) as u8 } else { NOBODY };
+                    let text = format!("{step} {}", "y".repeat(dice(120) as usize));
+                    let result = loop {
+                        let mut lost = || dice(10) < 3;
+                        if let Some(r) = app.write(&mut w, &mut lost, room, to, step, &text) {
+                            break r;
+                        }
+                        if dice(4) == 0 {
+                            w = World::room(w.disk);
+                        }
+                        w.pass(8_000);
+                    };
+                    let may = room != 2 || app.who != 3;
+                    assert_eq!(result.0, if may { 0 } else { 4 }, "{text}");
+                    if may {
+                        written.push(text);
+                    }
+                }
+                4 => {
+                    w.dm(app.who, &format!("typed {step}"));
+                    written.push(format!("typed {step}"));
+                }
+                5 => w = World::room(w.disk),
+                6 => {
+                    // Texts, or fingerprints for what this radio confirmed, or only those
+                    let how = [1, 1, 3, 5][dice(4) as usize];
+                    app.sync(&mut w, &mut || dice(10) < 3, how);
+                }
+                _ => w.pass(60_000 * dice(200) as u64),
+            }
+            w.pass(7_000);
+        }
+        for app in &mut apps {
+            app.sync(&mut w, &mut || dice(10) < 3, 1);
+            assert_eq!(app.has, app.truth(&mut w), "seed {seed}, {}", app.who);
+        }
+        // Each one that was written is there exactly once
+        let mut all: Vec<_> = (1..=w.n.last_id).filter_map(|id| apps.iter().find_map(|a| a.has.get(&id)).map(|m| m.4.clone())).collect();
+        all.sort();
+        written.sort();
+        assert_eq!(all, written, "seed {seed}");
+    }
+}
+
+/// Anybody can send anything. The board must neither stop nor tell what it shouldn't.
+#[test]
+fn strange_questions_do_no_harm() {
+    let mut w = casa();
+    w.dm(1, "for Casa only");
+    w.dm(1, "M bob for Bob only");
+    let mut x = 7u32;
+    let mut byte = || {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (x >> 16) as u8
+    };
+    let (last, users) = (w.n.last_id, w.n.user_count);
+    for i in 0..60_000 {
+        let mut q: Vec<u8> = (0..byte() % 40).map(|_| if byte() < 90 { byte() % 6 } else { byte() }).collect();
+        if let Some(first) = q.first_mut().filter(|_| i % 3 > 0) {
+            *first = [1, 2, 3, 5, 6][i % 5];
+        }
+        w.n.air = HALL_AIR_MAX;
+        w.n.asked = [0; USERS];
+        let mut out = Buf::new();
+        // Carol is a guest, and number 9 nobody knows
+        let who = if i % 50 == 0 { 9 } else { 3 };
+        let there = w.n.ask(&[who; 32], &crate::sync::Question { text: &q, sent: w.now.unix, most: 96 + (i % 2) * 60 }, w.now, &mut w.disk, &mut out);
+        assert_eq!(there, who == 3);
+        assert!(out.get().len() <= 96 + (i % 2) * 60);
+        let has = |t: &[u8]| out.get().windows(t.len()).any(|x| x == t);
+        assert!(!has(b"only") && !has(b"Casa"), "{q:?}");
+    }
+    let posts = (last + 1..=w.n.last_id).count();
+    assert!(w.n.user_count == users && posts < 200, "{posts}");
+    assert!(w.dm(1, "R").contains("for Casa only"));
+}
+
+#[test]
+fn questions_have_limits() {
+    let mut w = casa();
+    w.dm(1, "C 1");
+    for i in 0..40 {
+        w.dm(1, &format!("post {i} {}", "z".repeat(100)));
+    }
+    w.pass(60_000);
+    let ask = |w: &mut World, who: u8, q: &[u8]| {
+        let mut out = Buf::new();
+        w.n.ask(&[who; 32], &crate::sync::Question { text: q, sent: w.now.unix, most: crate::sync::ANSWER }, w.now, &mut w.disk, &mut out).then(|| out.get().to_vec())
+    };
+    let all = [2, LOBBY, 3, 0, 0];
+    // Twenty a minute, then nothing until the next one
+    w.n.air = HALL_AIR_MAX;
+    assert_eq!((0..30).filter(|_| ask(&mut w, 3, &[5, LOBBY, 0]).is_some()).count(), 20);
+    w.pass(60_000);
+    // When the airtime is used up it says so once, and for how long
+    w.n.air = HALL_AIR_MAX;
+    let answers: Vec<_> = (0..19).map(|_| { w.n.air = w.n.air.min(4_000); ask(&mut w, 3, &all) }).collect();
+    assert!(answers[0].as_ref().unwrap()[0] == 2, "{answers:?}");
+    let told: Vec<_> = answers.iter().flatten().filter(|a| a[0] == 0).collect();
+    assert_eq!(told.len(), 1);
+    let secs = u16::from_le_bytes([told[0][1], told[0][2]]) as u64;
+    w.pass((secs + 60) * 1000);
+    assert_eq!(ask(&mut w, 3, &all).unwrap()[0], 2, "after {secs} seconds");
+    // Those still waiting get nothing, nor does anybody who was banned
+    w.dm(4, "REGISTER dora");
+    w.dm(1, "BAN carol");
+    assert!(ask(&mut w, 4, &[1, 0]).is_none() && ask(&mut w, 3, &[1, 0]).is_none());
+}
+
+/// Somebody records what an app wrote, and sends it again after the board restarted.
+#[test]
+fn a_recorded_message_is_not_written_again() {
+    let mut w = casa();
+    let write = |w: &mut World, own: u32, sent: u32, text: &str| {
+        let mut q = vec![4, LOBBY, 0];
+        q.extend(own.to_le_bytes());
+        q.extend(text.as_bytes());
+        let mut out = Buf::new();
+        w.n.air = HALL_AIR_MAX;
+        assert!(w.n.ask(&[2; 32], &crate::sync::Question { text: &q, sent, most: 156 }, w.now, &mut w.disk, &mut out));
+        assert_eq!(out.get()[..2], [4, 0]);
+        out.get()[2] as u32
+    };
+    let then = w.now.unix;
+    let id = write(&mut w, 1, then, "Come at six");
+    assert_eq!(write(&mut w, 1, then, "Come at six"), id, "the answer was lost");
+    for i in 0..5 {
+        w.pass(20_000_000);
+        w.dm(2, &format!("something else {i}"));
+    }
+    let mut w = w.restart();
+    // World::restart starts the clock from the beginning, the log knows better
+    assert_eq!(write(&mut w, 1, then, "Come at six"), id, "hours later, after a restart");
+    // But whoever means it again can say it again
+    let (now, last) = (w.n.date + 60, w.n.last_id);
+    assert_eq!(write(&mut w, 2, now, "Come at six"), last + 1);
 }

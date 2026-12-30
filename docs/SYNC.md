@@ -60,7 +60,11 @@ when it has the last one.
 - A question has at most 143 bytes, and an answer 156. More would not fit in the
   frame from the radio to the phone. If the question came by flood, the answer
   also carries the path, and has at most 96.
-- Packets are filled up with zeros, so everything says how long it is.
+- An answer starts with the number of the question. 0 instead means "later": this
+  radio has used up its airtime, and a `u16` says for how many seconds. 255 means
+  that there is nothing to say to this question.
+- Packets are filled up with zeros, so everything says how long it is. In a list, a
+  length of 0 for a name, or a distance of 0 for a message, is the end.
 - Numbers: `u8`, `u16`, `u32` with the lowest byte first. `var` is 7 bits per
   byte, lowest first, and the highest bit means that more follows.
 
@@ -68,15 +72,16 @@ when it has the last one.
 
 | | Question | Answer |
 |---|---|---|
-| 1 | **Hello**: first room `u8` | version `u8`, my level `u8`, my account `u8`, date `u32`, fingerprint of all names `u16`, then rooms |
+| 1 | **Hello**: first room `u8` | version `u8`, my level `u8`, my account `u8`, date `u32`, fingerprint of all names `u16`, next room to ask for `u8` or 0, then rooms |
 | 2 | **Missing**: room `u8`, how `u8`, up to `var`, ranges | more `u8`, then messages |
-| 3 | **Rest**: number `var`, from byte `u8` | the text from there on |
+| 3 | **Rest**: number `var`, from byte `u8` | length of the whole text `u8`, the text from there on |
 | 4 | **Write**: room `u8`, to `u8`, own number `u32`, text | result `u8`, number `var`, date `u32` |
-| 5 | **Read**: room `u8`, up to `var` | the same, as the board has it now |
-| 6 | **Who**: accounts, `u8` each | account `u8`, first 4 bytes of the key, name |
+| 5 | **Read**: room `u8`, up to `var` | the same, as the board has it now. What was read doesn't come by itself any more |
+| 6 | **Who**: how many `u8`, accounts `u8` each | for each: account `u8`, first 4 bytes of the key, length `u8`, name |
 
 **Rooms** in the answer to Hello: number `u8`, what kind `u8` (1 private, 2 only
-for reading, 4 mail), oldest and newest message `var`, read up to `var`, name.
+for reading, 4 mail), oldest and newest message `var`, read up to `var`, length `u8`,
+name. My level is 2 for members, 3 for admins, 4 for the sysop, plus 16 for users.
 Rooms that somebody may not see are left out. If they don't all fit, the app asks
 again with the next number.
 
@@ -87,10 +92,12 @@ smallest and gets those few again.
 **How** in Missing: 1 newest first, 2 "I have nothing, send texts", 4 "only
 fingerprints".
 
-**Messages**: distance to the number before `var`, author `u8`, seconds since the
-one before `var`, length `u8`, text. For private ones also to whom, `u8`. Length 0
-means that four bytes of fingerprint follow instead of a text, and 255 that it
-was cut and Rest has more.
+**Messages**: distance to the number before `var` (for the first one, the number
+itself), author `u8`, for private ones to whom `u8`, seconds since the one before
+`var`, length `u8`, text. The seconds may be negative: 0, -1, 1, -2 are sent as 0, 1,
+2, 3. Length 0 means that four bytes of fingerprint follow instead of a text. 255
+means that it was cut: then come the length of this part and the part, and Rest has
+the others.
 
 ### Fingerprints
 
@@ -192,7 +199,7 @@ at the next tidying. If the clock may be wrong, nothing goes because of its age.
 
 - Answers count towards the 1% of airtime. When it is used up, the answer is
   "later" with the number of seconds, once a minute at most.
-- Ten questions a minute for each radio, twenty while an app loads something.
+- Twenty questions a minute for each account.
 - Only accounts get answers. Strangers and those still waiting get none.
 
 ### Before there is an app

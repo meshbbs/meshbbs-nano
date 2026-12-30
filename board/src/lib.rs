@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod flash;
+pub mod sync;
 
 /// `large` is for Linux and for radios with extra RAM, `medium` for radios with
 /// 256 KB in all. `MESSAGES` is how many stay readable: older ones fall off the
@@ -449,6 +450,12 @@ pub struct Node {
     minute: u32,
     /// The last entry is shared by everyone without an account.
     calls: [u8; USERS + 1],
+    /// The same for the questions of apps, and who was told to ask later.
+    asked: [u8; USERS],
+    later_told: [bool; USERS],
+    /// Messages written by apps: by whom, their own number for it, and ours.
+    written: [(u8, u32, u32); sync::WRITTEN],
+    written_next: u8,
     welcomes: u8,
     greeting: Buf<GREETING>,
     /// Strangers who were told how to join. Apps log in again and again.
@@ -545,6 +552,10 @@ impl Node {
             air_at: 0,
             minute: 0,
             calls: [0; USERS + 1],
+            asked: [0; USERS],
+            later_told: [false; USERS],
+            written: [(0, 0, 0); sync::WRITTEN],
+            written_next: 0,
             welcomes: 0,
             greeting: Buf::new(),
             greeted: [0; 16],
@@ -874,6 +885,8 @@ impl Node {
         if minute != self.minute {
             self.minute = minute;
             self.calls = [0; USERS + 1];
+            self.asked = [0; USERS];
+            self.later_told = [false; USERS];
             if minute.is_multiple_of(60) {
                 self.welcomes = 0;
             }
