@@ -197,13 +197,16 @@ const QUEUE_ROOM: u8 = 200;
 /// The radio of the recipient has it, but the app maybe not yet.
 const ON_RADIO: u8 = 1;
 /// The app of the sender asked for it to be kept. Anybody can make up a packet, and nobody
-/// can check that here. So whatever no app asked for has a small space of its own, where the
-/// oldest makes room: so many for each person, more if the other radio confirmed them, and so
-/// many for all.
+/// can check that here. So whatever no app asked for has a small space of its own: so many
+/// from one person to another, more if the other radio confirmed them, and so many for all.
+/// The oldest makes room, for all of them the oldest of those two people who have the most. So
+/// whoever makes up a lot for some doesn't push out what others wrote. After so many in an
+/// hour, only two people who have none yet get one.
 const ASKED_FOR: u8 = 2;
 const FAVOURS: usize = 20;
 const FAVOURS_ON_RADIO: usize = 100;
 const ALL_FAVOURS: usize = MESSAGES / 8;
+const FAVOURS_HOUR: u8 = 200;
 /// In the record, after the date: the numbers of up to four receipts, or zeros, and then the
 /// packet. All of that without `MARK`, see `unmarked`, which takes one byte more.
 const RECEIPTS: usize = 16;
@@ -627,6 +630,8 @@ pub struct Node {
     logs: [u8; ROOMS],
     log_hour: u32,
     log_count: [u8; ROOMS],
+    /// The same for private messages that no app asked for.
+    favours: u8,
     /// The channels besides #Public: which room each one has, or 0, and its key.
     channels: [(u8, [u8; 16]); CHANNELS],
     /// Fingerprints of what was deleted from channels lately, with the date, so that no app
@@ -744,6 +749,7 @@ impl Node {
             logs: [0; ROOMS],
             log_hour: 0,
             log_count: [0; ROOMS],
+            favours: 0,
             channels: [(0, [0; 16]); CHANNELS],
             deleted: [(0, 0); DELETED],
             deleted_next: 0,
@@ -1922,18 +1928,21 @@ impl Node {
         // the same text once more, after the app has asked about the first one
         let same = |m: &&Message| is_locked(m.room) && (m.from, m.to) == (from, to) && m.len as usize == LOCKED + 1 + RECEIPTS + packet.len();
         let mut there = None;
+        // Whoever plays a packet again can make up a receipt too. So only one with a number
+        // that the app of the sender named says that the radio has it
+        let mut sure = false;
         for m in self.all().rev().filter(same).take(TRIES) {
             let Some(date) = self.unlocked_record(m, disk, &mut raw) else { continue };
             let (numbers, packed) = raw.get().split_at_checked(RECEIPTS).unwrap_or((&[], &[]));
             let known = receipt > 0 && numbers.as_chunks::<4>().0.contains(&receipt.to_le_bytes());
             let alike = packet.len() > 20 && m.room & ASKED_FOR == 0 && now.unix.saturating_sub(date) < 600 && packed.get(20..) == packet.get(20..);
             if known || alike || packed == packet {
-                there = Some(m.id);
+                (there, sure) = (Some(m.id), known);
                 break;
             }
         }
         if let Some(id) = there {
-            if on_radio {
+            if on_radio && sure {
                 self.on_radio(id, disk);
             }
             return true;
@@ -1943,13 +1952,35 @@ impl Node {
             return true;
         }
         let room = QUEUE_ROOM | if on_radio { ON_RADIO } else { 0 };
-        for (mine, most) in [(true, if on_radio { FAVOURS_ON_RADIO } else { FAVOURS }), (false, ALL_FAVOURS)] {
-            let kind = |m: &&Message| if mine { m.room == room && m.to == to } else { is_locked(m.room) && !is_mail(m.room) };
-            if self.all().filter(kind).count() >= most {
-                let Some(oldest) = self.all().find(kind).copied() else { return false };
-                self.erase(&oldest, disk);
-            }
+        self.new_hour(now);
+        let two = |m: &&Message| (m.room, m.from, m.to) == (room, from, to);
+        let have = self.all().filter(two).count();
+        if self.favours >= FAVOURS_HOUR && have > 0 {
+            return false;
         }
+        let any = || self.all().filter(|m| is_locked(m.room) && !is_mail(m.room));
+        let oldest = if have >= if on_radio { FAVOURS_ON_RADIO } else { FAVOURS } {
+            self.all().find(two)
+        } else if any().count() >= ALL_FAVOURS {
+            // With more than 16 people some share a place, so the ones there are counted again
+            let place = |m: &Message| (m.from.rotate_left(4) ^ m.to) as usize;
+            let mut many = [0u8; 256];
+            for m in any() {
+                if let Some(n) = many.get_mut(place(m)) {
+                    *n = n.saturating_add(1);
+                }
+            }
+            let most = many.iter().max().copied().unwrap_or(0);
+            let crowd = || any().filter(|m| many.get(place(m)) == Some(&most));
+            let same = |x: &Message| crowd().filter(|m| (m.from, m.to) == (x.from, x.to)).count();
+            crowd().max_by_key(|m| (same(m), u32::MAX - m.id))
+        } else {
+            None
+        };
+        if let Some(oldest) = oldest.copied() {
+            self.erase(&oldest, disk);
+        }
+        self.favours = self.favours.saturating_add(1);
         raw.clear();
         let kept = raw.put(&receipt.to_le_bytes()) && raw.put(&[0; RECEIPTS - 4]) && raw.put(packet)
             && self.save_locked(room, from, to, now.unix.saturating_sub(ago), raw.get(), disk);
@@ -2299,13 +2330,18 @@ impl Node {
         self.save(disk, b'K', &[&[i, if on { LOG_ON } else { LOG_OFF }]]) && (there.is_some() || self.save(disk, b'R', &[&[i], LOG_NAME]))
     }
 
+    /// What can be written down in an hour begins again.
+    fn new_hour(&mut self, now: Now) {
+        let hour = (now.ms / 3_600_000) as u32;
+        if hour != self.log_hour {
+            (self.log_hour, self.log_count, self.favours) = (hour, [0; ROOMS], 0);
+        }
+    }
+
     /// The radio heard this on the channel of that room. Returns whether it was written down.
     pub fn heard(&mut self, room: u8, date: u32, text: &[u8], now: Now, disk: &mut impl Disk) -> bool {
         let (text, now) = (clean(text), self.dated(now));
-        let hour = (now.ms / 3_600_000) as u32;
-        if hour != self.log_hour {
-            (self.log_hour, self.log_count) = (hour, [0; ROOMS]);
-        }
+        self.new_hour(now);
         let often = self.log_count.get(room as usize).is_none_or(|n| *n >= LOG_HOUR);
         if text.get().trim_ascii().is_empty() || often || self.logs.get(room as usize) != Some(&LOG_ON) {
             return false;

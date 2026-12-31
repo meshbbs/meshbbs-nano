@@ -4417,10 +4417,11 @@ fn waiting(w: &mut World, who: u8) -> Vec<(u32, u8, u8, u8, u32)> {
     }
 }
 
-/// The app of the sender asks if the board heard it, some seconds after the first try.
-fn heard(w: &mut World, who: u8, to: u8, ago: u16, receipts: &[u32]) -> u8 {
+/// The app of the sender asks if the board heard it, some seconds after the first try. It knows
+/// how often it sent it, and in how many blocks.
+fn heard(w: &mut World, who: u8, to: u8, ago: u16, (tries, blocks): (u8, u8), receipts: &[u32]) -> u8 {
     let numbers: Vec<u8> = receipts.iter().flat_map(|r| r.to_le_bytes()).collect();
-    let mut a = asks(w, who, &[&[10, 200, to][..], &ago.to_le_bytes(), &[receipts.len() as u8], &numbers].concat(), 156);
+    let mut a = asks(w, who, &[&[10, 200, to][..], &ago.to_le_bytes(), &[tries, 4 + 16 * blocks, receipts.len() as u8], &numbers].concat(), 156);
     assert_eq!(a.u8(), 10);
     a.u8()
 }
@@ -4489,7 +4490,7 @@ fn a_locked_message_waits_for_the_app() {
     has_app(&mut w, 2);
     let (one, two) = (locked(2, 1, 4, 0x10), locked(2, 1, 4, 0x50));
     assert!(w.n.overheard(&one, 0xAABB_CCDD, true, 0, w.now, &mut w.disk) && w.n.overheard(&two, 0, false, 0, w.now, &mut w.disk));
-    assert_eq!(heard(&mut w, 1, 1, 0, &[7, 8]), 0);
+    assert_eq!(heard(&mut w, 1, 1, 0, (2, 4), &[7, 8]), 0);
     let both = waiting(&mut w, 2);
     assert_eq!(both.iter().map(|m| (m.1, m.2, m.3, m.4)).collect::<Vec<_>>(), [(0, 1, 2, 7), (0, 1, 1, 0xAABB_CCDD)]);
     assert_eq!(waiting(&mut w, 1), both, "whoever wrote them sees the same");
@@ -4551,25 +4552,26 @@ fn a_locked_message_waits_for_the_app() {
 fn did_you_hear_my_message() {
     let mut w = casa();
     w.pass(3 * HOUR);
-    assert_eq!(heard(&mut w, 1, 1, 30, &[500]), 7, "send it again");
+    assert_eq!(heard(&mut w, 1, 1, 30, (1, 1), &[500]), 7, "send it again");
     let mine = [501, 502, 503, 504];
     for what in 0x31..0x35 {
         assert!(w.n.overheard(&locked(2, 1, 1, what), 0, false, 0, w.now, &mut w.disk));
         w.pass(5_000);
     }
     // Four tries of a message that is so short that the board can't know that
-    assert_eq!((waiting(&mut w, 1).len(), heard(&mut w, 1, 1, 30, &mine)), (4, 0));
+    assert_eq!((waiting(&mut w, 1).len(), heard(&mut w, 1, 1, 30, (4, 1), &mine)), (4, 0));
     assert!(waiting(&mut w, 1).iter().all(|m| (m.3, m.4) == (2, 501)));
     // The answer got lost, and the next message has numbers of its own
-    assert_eq!((heard(&mut w, 1, 1, 30, &mine), waiting(&mut w, 1).len()), (0, 4));
-    assert_eq!(heard(&mut w, 1, 1, 10, &[600]), 7);
+    assert_eq!((heard(&mut w, 1, 1, 30, (4, 1), &mine), waiting(&mut w, 1).len()), (0, 4));
+    assert_eq!(heard(&mut w, 1, 1, 10, (1, 1), &[600]), 7);
     w.pass(60_000);
     // Something from before isn't this one
     assert!(w.n.overheard(&locked(2, 1, 2, 0x40), 0, false, 0, w.now, &mut w.disk));
     w.pass(60_000);
-    assert_eq!(heard(&mut w, 1, 1, 20, &[600]), 7);
+    assert_eq!(heard(&mut w, 1, 1, 20, (1, 2), &[600]), 7);
     assert!(w.n.overheard(&locked(2, 1, 1, 0x50), 0, false, 0, w.now, &mut w.disk));
-    assert_eq!((heard(&mut w, 1, 1, 20, &[600]), waiting(&mut w, 1).len()), (0, 6));
+    assert_eq!(heard(&mut w, 1, 1, 20, (1, 3), &[600]), 7, "not that long");
+    assert_eq!((heard(&mut w, 1, 1, 20, (1, 1), &[600]), waiting(&mut w, 1).len()), (0, 6));
     // Once one of the four is there, the other three are of no use
     w.passed.clear();
     w.pass(3 * HOUR);
@@ -4578,8 +4580,8 @@ fn did_you_hear_my_message() {
     assert!(waiting(&mut w, 1).is_empty());
     // Not for somebody who isn't here, nor in the name of somebody else
     assert!(w.n.overheard(&locked(2, 1, 2, 0x60), 0, false, 0, w.now, &mut w.disk));
-    assert_eq!((heard(&mut w, 1, 9, 9, &[1]), heard(&mut w, 1, 0, 9, &[1]), heard(&mut w, 3, 1, 9, &[1])), (4, 4, 7));
-    for q in [&[10, 200, 1, 9, 0, 0][..], &[10, 200, 1, 9, 0, 1, 1, 1, 1], &[10, 200, 1, 9, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]] {
+    assert_eq!((heard(&mut w, 1, 9, 9, (1, 2), &[1]), heard(&mut w, 1, 0, 9, (1, 2), &[1]), heard(&mut w, 3, 1, 9, (1, 2), &[1])), (4, 4, 7));
+    for q in [&[10, 200, 1, 9, 0, 1, 36, 0][..], &[10, 200, 1, 9, 0, 1, 36, 1, 1, 1, 1], &[10, 200, 1, 9, 0, 1, 36, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]] {
         assert_eq!(asks(&mut w, 1, q, 156).u8(), 255);
     }
     assert!(waiting(&mut w, 1).iter().all(|m| m.3 == 0));
@@ -4597,15 +4599,26 @@ fn a_late_try_does_not_make_two_of_one() {
     w.unreachable.insert(2);
     let hear = |w: &mut World, what: u8, receipt: u32, on_radio: bool| assert!(w.n.overheard(&locked(2, 1, 4, what), receipt, on_radio, 0, w.now, &mut w.disk));
     hear(&mut w, 0x10, 0, false);
-    assert_eq!(heard(&mut w, 1, 1, 9, &[1, 2, 3, 4]), 0);
+    assert_eq!(heard(&mut w, 1, 1, 9, (1, 4), &[1, 2, 3, 4]), 0);
     w.pass(6 * HOUR);
     hear(&mut w, 0x11, 0, false);
-    assert_eq!((waiting(&mut w, 1).len(), heard(&mut w, 1, 1, 9, &[1, 2, 3, 4]), waiting(&mut w, 1).len()), (2, 0, 1));
+    assert_eq!((waiting(&mut w, 1).len(), heard(&mut w, 1, 1, 9, (1, 4), &[1, 2, 3, 4]), waiting(&mut w, 1).len()), (2, 0, 1));
+    // Two, but the app sent only one. So one is something else, and both stay
+    hear(&mut w, 0x31, 0, false);
+    hear(&mut w, 0x41, 0, false);
+    assert_eq!((heard(&mut w, 1, 1, 0, (1, 4), &[1, 2, 3, 4]), waiting(&mut w, 1).len()), (0, 3));
+    assert_eq!((heard(&mut w, 1, 1, 0, (2, 4), &[1, 2, 3, 4]), waiting(&mut w, 1).len()), (0, 1));
+    w.pass(60_000);
     // The same words once more are another message
     hear(&mut w, 0x12, 0, false);
-    assert_eq!((heard(&mut w, 1, 1, 9, &[5, 6, 7, 8]), waiting(&mut w, 1).len()), (0, 2));
-    // A receipt with a number that belongs to it
+    assert_eq!((heard(&mut w, 1, 1, 9, (1, 4), &[5, 6, 7, 8]), waiting(&mut w, 1).len()), (0, 2));
+    // Somebody plays the packet again, and makes up a receipt. That doesn't count
     w.pass(6 * HOUR);
+    for number in [0, 77] {
+        hear(&mut w, 0x10, number, true);
+        assert_eq!(waiting(&mut w, 1).iter().map(|m| m.3).collect::<Vec<_>>(), [2, 2]);
+    }
+    // A receipt with a number that belongs to it
     hear(&mut w, 0x13, 6, true);
     let left = waiting(&mut w, 1);
     assert_eq!(left.iter().map(|m| m.4).collect::<Vec<_>>(), [1]);
@@ -4639,10 +4652,11 @@ fn rubbish_does_not_block_what_is_real() {
     // What an app asked for stays, whatever comes later
     let real = locked(2, 1, 5, 0x77);
     assert!(w.n.overheard(&real, 0, false, 0, w.now, &mut w.disk));
-    assert_eq!(heard(&mut w, 1, 1, 0, &[9]), 0);
-    (0..200).for_each(|i| made_up(&mut w, i, false));
+    assert_eq!(heard(&mut w, 1, 1, 0, (1, 5), &[9]), 0);
+    (0..100).for_each(|i| made_up(&mut w, i, false));
     assert_eq!(locked_ones(&w), 1 + FAVOURS);
-    (200..400).for_each(|i| made_up(&mut w, i, true));
+    w.pass(HOUR);
+    (200..350).for_each(|i| made_up(&mut w, i, true));
     assert_eq!(locked_ones(&w), 1 + FAVOURS + FAVOURS_ON_RADIO);
     assert_eq!(w.n.mails_to(1), 1, "none of it fills the mailbox");
     assert_eq!(waiting(&mut w, 2).len(), 1 + FAVOURS + FAVOURS_ON_RADIO);
@@ -4663,11 +4677,49 @@ fn rubbish_does_not_block_what_is_real() {
     let other = locked(2, 1, 6, 0x33);
     assert!(w.n.overheard(&other, 0, false, 0, w.now, &mut w.disk));
     (400..415).for_each(|i| made_up(&mut w, i, false));
-    assert_eq!((heard(&mut w, 1, 1, 0, &[10]), w.n.all().filter(|m| m.room & ASKED_FOR > 0 && is_locked(m.room)).count()), (0, 1 + TRIES));
+    assert_eq!((heard(&mut w, 1, 1, 0, (4, 4), &[10]), w.n.all().filter(|m| m.room & ASKED_FOR > 0 && is_locked(m.room)).count()), (0, 1 + TRIES));
     w.unreachable.clear();
     w.passed.clear();
     w.pass(HOUR);
     assert!(w.passed.iter().any(|p| p.2 == other));
+    sound(&mut w);
+}
+
+/// Rubbish for two people doesn't push out what others wrote, and doesn't wear out the chip.
+#[test]
+fn a_flood_hits_only_those_it_names() {
+    let mut w = casa();
+    // Many people, whose keys begin with 10, 11, 12 and so on
+    let (first, people) = (w.n.user_count, 60u8);
+    for i in 0..people {
+        assert!(w.n.save(&mut w.disk, b'U', &[&[first + i, MEMBER], &[10 + i; 32], format!("p{i}").as_bytes()]));
+    }
+    let count = |w: &World| w.n.all().filter(|m| is_locked(m.room)).count();
+    let say = |w: &mut World, to: u8, from: u8, i: u32| {
+        let mut p = locked(to, from, 3, 0);
+        p[30..34].copy_from_slice(&i.to_le_bytes());
+        w.n.overheard(&p, 0, false, 0, w.now, &mut w.disk)
+    };
+    w.unreachable.extend(1..=80);
+    assert!(say(&mut w, 2, 1, 0));
+    let real = w.n.last_id;
+    // As many as fit in an hour, and then only for those who have none
+    let end = w.n.log_end;
+    let kept = (1..2_000).filter(|i| say(&mut w, 2, 3, *i)).count();
+    assert_eq!((kept, count(&w)), (FAVOURS_HOUR as usize - 1, 1 + FAVOURS));
+    assert!(w.n.log_end - end < 60_000 && say(&mut w, 1, 2, 1) && !say(&mut w, 1, 2, 2));
+    // For days, for one after the other, until there is no place left. What Alice wrote is
+    // the oldest of all, and stays
+    let mut most = 0;
+    for i in 0..people as u32 * 20 {
+        if i % 150 == 0 {
+            w.pass(HOUR);
+        }
+        let to = 10 + (i / 20) as u8;
+        say(&mut w, to, 10 + (to - 9) % people, i);
+        most = most.max(count(&w));
+    }
+    assert!(most == ALL_FAVOURS && w.n.numbered(real).is_some_and(|m| (m.from, m.to) == (0, 1)), "{most}");
     sound(&mut w);
 }
 
@@ -4680,7 +4732,7 @@ fn locked_messages_take_turns() {
         w.pass(3 * HOUR);
         for i in 0..5u8 {
             assert!(w.n.overheard(&locked(2, 1, 2 + i as usize, i), 0, false, 0, w.now, &mut w.disk));
-            assert!(!asked || heard(&mut w, 1, 1, 0, &[100 + i as u32]) == 0);
+            assert!(!asked || heard(&mut w, 1, 1, 0, (1, 2 + i), &[100 + i as u32]) == 0);
             w.pass(60_000);
         }
         w.pass(20 * HOUR);
@@ -4709,7 +4761,7 @@ fn a_full_mailbox_takes_no_locked_message() {
         let mut p = locked(2, 1, 2, 0);
         p[25..29].copy_from_slice(&i.to_le_bytes());
         assert!(w.n.overheard(&p, 0, false, 0, w.now, &mut w.disk));
-        full += (heard(&mut w, 1, 1, 0, &[1_000 + i]) == 2) as usize;
+        full += (heard(&mut w, 1, 1, 0, (1, 2), &[1_000 + i]) == 2) as usize;
         w.n.asked = [0; USERS];
         w.n.air = HALL_AIR_MAX;
         w.pass(6_000);
@@ -4723,7 +4775,7 @@ fn a_full_mailbox_takes_no_locked_message() {
     for i in 0..8 {
         assert!(w.n.overheard(&locked(2, 1, 1, i), 0, false, 0, w.now, &mut w.disk));
     }
-    assert_eq!((heard(&mut w, 1, 1, 0, &[5_000]), w.n.mails_to(1)), (0, most));
+    assert_eq!((heard(&mut w, 1, 1, 0, (4, 1), &[5_000]), w.n.mails_to(1)), (0, most));
 }
 
 /// Bytes from the air must not look like records of the log. Somebody could hide "I'm sysop"

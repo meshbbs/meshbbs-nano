@@ -367,7 +367,9 @@ class App:
 
     async def fetch_log(self, room, days=None):
         """Only what this radio didn't hear, one day after the other."""
-        if not self.logs.get(room):
+        # The first time by number, also if that was interrupted: then it isn't complete down to 1
+        ranges = self.complete.get(room)
+        if not self.logs.get(room) or (ranges and min(ranges)[0] > 1):
             return await self.fetch(room)
         # So long the board keeps them
         days = days or (90 if self.rooms.get(room, {}).get("kind", 0) & PRIVATE else 7)
@@ -400,6 +402,10 @@ class App:
                 more, whole = differs()
             if (more, whole) != (0, 0):
                 wanted += await self.compare(room, day * DAY, (day + 1) * DAY, more)
+            # At once, or an interruption would cost all that was compared
+            if len(wanted) >= 33:
+                got += await self.pick(room, wanted)
+                wanted = []
         got += await self.pick(room, wanted)
         for day in checks:
             if (day + 1) * DAY + 3600 < self.now():
@@ -527,10 +533,12 @@ class App:
         """My radio lost these before the phone had them. They come as usual, from the radio."""
         await self.question(MISSING, bytes([QUEUE, PICK, 0, len(numbers)]) + b"".join(struct.pack("<I", n) for n in numbers))
 
-    async def was_heard(self, to, ago, receipts):
-        """There was no receipt for a message to this account. The first try was so many seconds
-        ago, and any of these receipts would have done."""
-        a = await self.question(HAND_IN, struct.pack("<BBHB", QUEUE, to, ago, len(receipts)) + b"".join(struct.pack("<I", r) for r in receipts))
+    async def was_heard(self, to, ago, tries, text, receipts, late=False):
+        """There was no receipt for a message to this account. The first of these tries was so
+        many seconds ago, and any of these receipts would have done. Tries after the fourth are
+        two bytes longer."""
+        length = 4 + (5 + len(text.encode()) + 2 * late + 15) // 16 * 16
+        a = await self.question(HAND_IN, struct.pack("<BBHBBB", QUEUE, to, ago, tries, length, len(receipts)) + b"".join(struct.pack("<I", r) for r in receipts))
         return RESULTS[a.u8()]
 
     async def radios(self, account):

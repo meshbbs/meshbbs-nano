@@ -739,11 +739,13 @@ impl Node {
     }
 
     /// The app of the sender had no receipt from the other radio, and asks if the board heard
-    /// the message at least: to whom, how many seconds ago the first try was, and the numbers
-    /// of all receipts that would do. The board can't know which packet it is, so it takes all
-    /// from that time, the first ones first. Once one is confirmed, the others go too.
+    /// the message at least: to whom, how many seconds ago the first try was, how many tries,
+    /// the length of the packet, and the numbers of all receipts that would do. The board
+    /// can't know which packet it is, so it takes all of that length from that time, the first
+    /// ones first. Once one is confirmed, the others go too.
     fn was_heard(&mut self, u: u8, mut q: Reader, now: Now, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
-        let (_, to, ago, count) = (q.u8()?, q.u8()?, u16::from_le_bytes([q.u8()?, q.u8()?]) as u32, q.u8()? as usize);
+        let (_, to, ago, tries) = (q.u8()?, q.u8()?, u16::from_le_bytes([q.u8()?, q.u8()?]) as u32, q.u8()? as usize);
+        let (packet, count) = (q.u8()? as usize, q.u8()? as usize);
         let mut receipts = [0u8; crate::RECEIPTS];
         copy(&mut receipts, q.0.get(..count * 4).filter(|r| (4..=crate::RECEIPTS).contains(&r.len()))?);
         let me = self.main(u);
@@ -757,14 +759,16 @@ impl Node {
             there |= asked && raw.get().get(..4) == receipts.get(..4);
             // If the board knows the number of its receipt, that has to be one of them
             let number = raw.get().get(..4).unwrap_or(&[]);
-            let may_be = !asked && date >= since && (number == [0; 4] || receipts.as_chunks::<4>().0.iter().any(|r| r == number));
+            let may_be = !asked && date >= since && raw.n == crate::RECEIPTS + packet && (number == [0; 4] || receipts.as_chunks::<4>().0.iter().any(|r| r == number));
             if let Some(free) = found.iter_mut().find(|f| **f == 0).filter(|_| may_be) {
                 *free = m.id;
             }
         }
         let result = if there {
-            // It was sent once more, and the first one is here already
-            for id in found {
+            // It was sent once more, and the first one is here already. If there are more than
+            // the app has sent, some are from somebody else, and nobody can tell which
+            let sent = found.iter().filter(|id| **id > 0).count() <= tries;
+            for id in found.into_iter().filter(|_| sent) {
                 if let Some(m) = self.numbered(id).copied() {
                     self.erase(&m, disk);
                 }
@@ -785,6 +789,8 @@ impl Node {
                 copy(raw.b.get_mut(..crate::RECEIPTS)?, &receipts);
                 // The numbers are in the middle of the record, so once more with them
                 let done = self.save_locked(m.room | crate::ASKED_FOR, m.from, m.to, date, raw.get(), disk) && self.erase(&m, disk);
+                // It's real, so it was no favour
+                self.favours = self.favours.saturating_sub(done as u8);
                 result = if done { KEPT } else { BROKEN };
             }
             result
