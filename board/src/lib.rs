@@ -2200,7 +2200,8 @@ impl Node {
             return false;
         }
         if self.radio_for(m.to, raw.get()).is_some_and(|r| self.has_an_app(r)) {
-            self.save(disk, b'H', &[&id.to_le_bytes(), &[(m.room | ON_RADIO) & !WANTED]])
+            // With a receipt that belongs to it nothing is uncertain any more
+            self.save(disk, b'H', &[&id.to_le_bytes(), &[(m.room | ON_RADIO) & !(WANTED | UNSURE)]])
         } else {
             self.erase(&m, disk)
         }

@@ -5275,13 +5275,15 @@ fn eight_places_and_nothing_twice() {
                 // The same question once more, because the answer got lost
                 let (there, end) = (waiting(&mut w, 1), w.n.log_end);
                 assert_eq!((heard(&mut w, 1, 1, ago, (tries, 1), &[6, 7, 8, 9]), waiting(&mut w, 1), w.n.log_end), (result, there, end), "{first} {since} {fail} {ago}");
-                let (mut all, mut out, mut named) = (vec![], Buf::new(), 0);
+                let (mut all, mut out, mut named) = (vec![], Buf::new(), vec![]);
                 for m in waiting(&mut w, 1) {
                     assert!(w.n.locked(m.0, &mut w.disk, &mut out));
                     all.push(parts(out.get()).2[10]);
-                    named += (m.4 == 6) as usize;
+                    if m.4 == 6 {
+                        named.push(parts(out.get()).2[10]);
+                    }
                 }
-                assert!(named <= TRIES, "{first} {since} {fail} {ago}: {named}");
+                assert!(named.len() <= TRIES, "{first} {since} {fail} {ago}: {named:?}");
                 let many = all.len();
                 all.sort();
                 all.dedup();
@@ -5289,10 +5291,31 @@ fn eight_places_and_nothing_twice() {
                 // All that the app has sent since are there, if it's so many
                 if fail == 0 && ago == 0 && since > 0 && since <= tries {
                     assert_eq!(result, 0);
-                    assert!((first..first + since).all(|i| all.contains(&i)), "{all:?}");
+                    assert!((first..first + since).all(|i| named.contains(&i)), "{named:?}");
                 }
             }
         }
+    }
+}
+
+/// Interrupted at any write, and then Bob's radio confirms one of the two tries. That is certain.
+#[test]
+fn what_is_confirmed_is_certain() {
+    for (tries, fail, which) in (1..3).flat_map(|t| (0..12).flat_map(move |f| [(t, f, 0x31), (t, f, 0x32)])) {
+        let mut w = casa();
+        has_app(&mut w, 1);
+        has_app(&mut w, 2);
+        w.unreachable.insert(2);
+        for what in [0x31, 0x32] {
+            assert!(w.overhears(&locked(2, 1, 2, what), 0, false));
+        }
+        w.disk.fail = fail;
+        heard(&mut w, 1, 1, 9, (tries, 2), &[6, 7, 8, 9]);
+        w.disk.fail = 0;
+        assert_eq!(heard(&mut w, 1, 1, 9, (tries, 2), &[6, 7, 8, 9]), if tries == 2 { 0 } else { 7 });
+        assert!(w.overhears(&locked(2, 1, 2, which), 7, true));
+        assert_eq!(waiting(&mut w, 1).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(3, 6)], "{tries} {fail}");
+        assert_eq!(heard(&mut w, 1, 1, 9, (tries, 2), &[6, 7, 8, 9]), 0, "{tries} {fail}");
     }
 }
 
