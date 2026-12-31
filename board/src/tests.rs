@@ -152,6 +152,14 @@ struct World {
     known: HashSet<u8>,
 }
 
+impl Node {
+    /// The clock says this minute.
+    fn now(&mut self, minute: u32) {
+        let (mut disk, mut out) = (Mem::default(), Buf::new());
+        self.tick(Now { ms: minute as u64 * 60_000, unix: 1_800_000_000 }, true, &mut disk, &mut out);
+    }
+}
+
 impl World {
     fn on(disk: Mem) -> World {
         let mut w = World {
@@ -5095,7 +5103,7 @@ fn each_radio_has_an_app_of_its_own() {
         asks(&mut w, who, &[1, 0, 1], 156);
         assert_eq!((first(&mut w), w.n.log_end), (who, end));
         // Even if that one is off, and the other one is not
-        w.n.away(who - 1, 60);
+        w.n.away(who - 1, 1, 60);
         w.dm(7 - who, "PING");
         assert_eq!(first(&mut w), who);
         let mut new = Mem::default();
@@ -5249,6 +5257,30 @@ fn locked_messages_take_turns() {
         w.pass(20 * HOUR);
         let kinds: std::collections::HashSet<_> = w.passed.iter().map(|p| p.2.len()).collect();
         assert_eq!(kinds.len(), 5, "{asked}");
+    }
+}
+
+/// The minutes of the next tries are kept in 16 bits, and begin again after 45 days.
+#[test]
+fn waiting_works_for_months() {
+    let mut w = casa();
+    for start in [0, 65_400, 65_536, 200_000, 1 << 31] {
+        let mut n = Box::new(Node::new());
+        n.boot(&mut w.disk, 7);
+        n.hall = true;
+        n.now(start);
+        for (locked, minutes) in [(false, 60), (true, 240), (false, 1), (true, 136)] {
+            n.wait(1, locked, 20, minutes);
+            assert!(n.waits(1, locked) && !n.waits(1, !locked) && n.failures(1, locked) == 15 && n.failures(1, !locked) == 0);
+            let at = n.minute;
+            // Never earlier, and at most one minute later
+            n.now(at + minutes - 1);
+            assert!(n.waits(1, locked), "{start} {minutes}");
+            n.now(at + minutes + 1);
+            assert!(!n.waits(1, locked), "{start} {minutes}");
+            n.lives(1);
+            assert_eq!((n.failures(1, locked), n.failures(1, !locked)), (0, 0));
+        }
     }
 }
 

@@ -223,7 +223,6 @@ const RECEIPTS: usize = 16;
 const LOCKED: usize = 11;
 /// So long can all of that be.
 const LOCK: usize = 255 - LOCKED - 1;
-const LOCKS: usize = if LINKS { USERS } else { 0 };
 /// As many tries of one message as an app can ask for at once.
 const TRIES: usize = 8;
 /// Among so many of the latest between two people the board looks for the same one.
@@ -661,13 +660,11 @@ pub struct Node {
     /// The minute each of them stops being here, and how much they still get.
     here: [u32; USERS],
     helping: [u8; USERS],
-    /// How often in a row they didn't confirm, and the minute of the next try.
+    /// How often in a row they didn't confirm, 15 at most, and the minute of the next try, or 0
+    /// if nothing has to wait. Twice, the second time for locked messages: anybody can make
+    /// those up, and what is on the board for somebody must not wait because of that.
     failed: [u8; USERS],
-    retry: [u32; USERS],
-    /// The same for locked messages. Anybody can make those up, and what is on the board for
-    /// somebody must not wait because of that.
-    locked_failed: [u8; LOCKS],
-    locked_retry: [u32; LOCKS],
+    retry: [[u16; 2]; USERS],
     /// Private rooms: guests don't get to know about them.
     closed: [bool; ROOMS],
     /// Logs of a channel, only for reading: `LOG_ON`, `LOG_OFF`, or 0 for other rooms. How
@@ -790,9 +787,7 @@ impl Node {
             here: [0; USERS],
             helping: [0; USERS],
             failed: [0; USERS],
-            retry: [0; USERS],
-            locked_failed: [0; LOCKS],
-            locked_retry: [0; LOCKS],
+            retry: [[0; 2]; USERS],
             closed: [false; ROOMS],
             logs: [0; ROOMS],
             log_hour: 0,
@@ -1478,7 +1473,8 @@ impl Node {
                 self.welcomes = 0;
             }
             // Time to try somebody again who wasn't there
-            for r in self.retry.iter_mut().chain(self.locked_retry.iter_mut().filter(|_| LINKS)).filter(|r| (1..=minute).contains(*r)) {
+            let due = |r: &u16| *r > 0 && (minute as u16).wrapping_sub(*r) < 0x8000;
+            for r in self.retry.iter_mut().flatten().filter(|r| due(r)) {
                 *r = 0;
                 self.fresh = true;
             }
@@ -1711,7 +1707,7 @@ impl Node {
                         self.acks = if tries == 0 { [0; 4] } else { self.acks };
                         // First the way that the radio knows, then the one that this packet came. Later
                         // one of them by chance: in turn, each packet might only ever get the same one
-                        let first = self.locked_failed.get(q.user as usize).is_none_or(|f| *f == 0);
+                        let first = self.failures(q.user, true) == 0;
                         let turn = if first { tries } else { (hash(self.seed, &[&id.to_le_bytes(), &self.minute.to_le_bytes()]) >> 7) as u8 } & 1;
                         self.command(SEND, &[&[2, AS_IT_IS, turn], &id.to_le_bytes(), &key], now, out);
                     }
@@ -1747,7 +1743,7 @@ impl Node {
         }
         self.tries += 1;
         let Some(&Out { report, user, room, from, .. }) = self.queue.get(self.head as usize) else { return };
-        let failed = if is_locked(room) { self.locked_failed.get(user as usize) } else { self.failed.get(user as usize) }.copied().unwrap_or(0);
+        let failed = self.failures(user, is_locked(room));
         // The same packet once more only helps on another way
         let most = if failed > 0 { 1 } else if report || self.flooded || is_locked(room) { 2 } else { 4 };
         if self.tries >= most {
@@ -1755,16 +1751,10 @@ impl Node {
             while self.next() {}
             if is_locked(room) {
                 let wait = if failed < SOON && self.is_here(user) { 1 } else if failed < RETRIES { RETRY } else { RETRY_LATER };
-                if let (Some(f), Some(r)) = (self.locked_failed.get_mut(user as usize), self.locked_retry.get_mut(user as usize)) {
-                    (*f, *r) = (failed.saturating_add(1), self.minute + wait);
-                }
+                self.wait(user, true, failed + 1, wait);
                 return;
             }
-            self.away(user, if failed < RETRIES { RETRY } else { RETRY_LATER });
-            // Counted only for those who are tried again
-            if let Some(f) = self.failed.get_mut(user as usize).filter(|_| self.retry.get(user as usize).is_some_and(|r| *r > 0)) {
-                *f = failed.saturating_add(1);
-            }
+            self.away(user, failed + 1, if failed < RETRIES { RETRY } else { RETRY_LATER });
             if from != NOBODY {
                 self.save_mark(user, room, disk);
             }
@@ -1776,7 +1766,7 @@ impl Node {
     fn delivered(&mut self, disk: &mut impl Disk) {
         let Some(&Out { user, room, read, from, .. }) = self.queue.get(self.head as usize) else { return };
         self.next();
-        self.fresh |= self.failed.get(user as usize).is_some_and(|f| *f > 0) || self.locked_failed.get(user as usize).is_some_and(|f| *f > 0);
+        self.fresh |= self.failed.get(user as usize).is_some_and(|f| *f > 0);
         self.lives(user);
         if read == 0 {
             return;
@@ -1841,21 +1831,38 @@ impl Node {
 
     /// Nothing has to wait for them any more.
     fn lives(&mut self, u: u8) {
-        if let (Some(f), Some(r)) = (self.failed.get_mut(u as usize), self.retry.get_mut(u as usize)) {
-            (*f, *r) = (0, 0);
-        }
-        if let (Some(f), Some(r)) = (self.locked_failed.get_mut(u as usize), self.locked_retry.get_mut(u as usize)) {
-            (*f, *r) = (0, 0);
+        for locked in [false, true] {
+            self.wait(u, locked, 0, 0);
         }
     }
 
-    /// They don't confirm. Nothing more until they come back, and to users for
-    /// so many minutes.
-    fn away(&mut self, u: u8, minutes: u32) {
-        let user = self.trusted(u);
-        if let (Some(h), Some(r)) = (self.here.get_mut(u as usize), self.retry.get_mut(u as usize)) {
-            (*h, *r) = (0, if user { self.minute + minutes } else { 0 });
+    /// They didn't confirm so many times in a row. The next try is in so many minutes, or now.
+    fn wait(&mut self, u: u8, locked: bool, failed: u8, minutes: u32) {
+        let (at, shift) = ((self.minute.wrapping_add(minutes) as u16).max(1), 4 * locked as u8);
+        if let Some(f) = self.failed.get_mut(u as usize) {
+            *f = *f & !(15 << shift) | failed.min(15) << shift;
         }
+        if let Some(r) = self.retry.get_mut(u as usize).and_then(|r| r.get_mut(locked as usize)) {
+            *r = if minutes > 0 { at } else { 0 };
+        }
+    }
+
+    fn failures(&self, u: u8, locked: bool) -> u8 {
+        self.failed.get(u as usize).map_or(0, |f| f >> (4 * locked as u8) & 15)
+    }
+
+    fn waits(&self, u: u8, locked: bool) -> bool {
+        self.retry.get(u as usize).and_then(|r| r.get(locked as usize)).is_some_and(|r| *r > 0)
+    }
+
+    /// They don't confirm. Nothing more until they come back, and to users for
+    /// so many minutes. How often that was only counts for those who are tried again.
+    fn away(&mut self, u: u8, failed: u8, minutes: u32) {
+        if let Some(h) = self.here.get_mut(u as usize) {
+            *h = 0;
+        }
+        let (failed, minutes) = if self.trusted(u) { (failed, minutes) } else { (self.failures(u, false), 0) };
+        self.wait(u, false, failed, minutes);
     }
 
     /// Whether this goes to them without waiting for a sign of life.
@@ -1904,7 +1911,7 @@ impl Node {
             }
             let u = (self.turn as usize + i).checked_rem(count).unwrap_or(0) as u8;
             let Some(&User { key, room, level, clash, .. }) = self.users.get(u as usize) else { continue };
-            let later = self.retry.get(u as usize).is_some_and(|r| *r > self.minute);
+            let later = self.waits(u, false);
             // The quickest way to know that nothing came for them
             let mark = self.marks.get(u as usize).and_then(|m| m.get(MAIL as usize)).copied().unwrap_or(0);
             let none = i < count && self.mailed.get(self.main(u) as usize).is_none_or(|n| *n <= mark);
@@ -1918,7 +1925,7 @@ impl Node {
             let words = body.get(11..).unwrap_or(&[]);
             if u32at(body, 0) != m.id || words.is_empty() {
                 // The disk doesn't work right now
-                self.away(u, 1);
+                self.away(u, self.failures(u, false), 1);
                 continue;
             }
             let mut text = Buf::<260>::new();
@@ -1973,8 +1980,7 @@ impl Node {
             let waits = |m: &Message| m.from != NOBODY && m.room & !UNSURE == QUEUE_ROOM | kind && (m.id > last) == turn.is_multiple_of(2);
             let Some(m) = self.messages.get(n.checked_rem(count).unwrap_or(0)).copied().filter(waits) else { continue };
             let may = |r: &u8| {
-                let later = |all: &[u32]| all.get(*r as usize).is_some_and(|r| *r > self.minute);
-                !later(&self.retry) && !later(&self.locked_retry) && self.is_member(*r) && (self.trusted(*r) || self.is_here(*r))
+                !self.waits(*r, false) && !self.waits(*r, true) && self.is_member(*r) && (self.trusted(*r) || self.is_here(*r))
             };
             if !self.radios(m.to).any(|r| may(&r)) {
                 continue;
@@ -3375,16 +3381,13 @@ impl Node {
             return;
         }
         if which == account {
-            for list in [&mut self.here, &mut self.retry] {
-                let of = list.get(other as usize).copied().unwrap_or(0);
-                if let Some(x) = list.get_mut(account as usize) {
-                    *x = of;
-                }
+            let here = self.here.get(other as usize).copied().unwrap_or(0);
+            if let Some(h) = self.here.get_mut(account as usize) {
+                *h = here;
             }
-            let of = self.retry.get(account as usize).copied().unwrap_or(0);
-            self.lives(account);
-            if let Some(r) = self.retry.get_mut(account as usize) {
-                *r = of;
+            let retry = self.retry.get(other as usize).copied().unwrap_or_default();
+            if let (Some(f), Some(r)) = (self.failed.get_mut(account as usize), self.retry.get_mut(account as usize)) {
+                (*f, *r) = (0, retry);
             }
         }
         // What is on its way to one of them says nothing about the other
