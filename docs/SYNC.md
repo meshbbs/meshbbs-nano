@@ -297,6 +297,7 @@ Queue. Nobody else hears about it.
 | 10 | **Hand in**: 200 `u8`, to whom `u8`, seconds since the first try `u16`, seconds since the last try `u16`, how many tries that were `u8`, length of the packet `u8`, how many receipts `u8` (1 to 4), receipts `u32` each | result `u8`: 0 the board has it, 7 send it again |
 | 11 | **Have**: how many `u8`, numbers `var` each | for how many of them that changed something `u8`. If that is less than it should be, ask for the queue |
 | 13 | **Radios**: account `u8` | how many `u8`, and their keys, 32 bytes each. The one whose app asked the board last comes first. As many as fit: 4, or 2 if the question came by flood |
+| 14 | **Seen**: how many `u8`, numbers `var` each | the same as for Have |
 
 **What waits:** distance to the number before `var` (for the first one, the number itself), author
 `u8`, to whom `u8`, state `u8`, seconds since the one before `var` as in messages, length of the
@@ -313,7 +314,7 @@ packet `u8`, receipt `u32`. The date is when the board heard it. The state is a 
   any more: it could also have made room for another one, or the board never heard it. So if the
   sender has an app that said 1 in Hello, a small entry stays when the recipient says Have. It
   keeps its number, and there is one for each message if the receipt is known. The sender's app
-  answers with Have, and it goes. Otherwise it goes after 30 days, or the oldest first if there are
+  answers with Seen, and it goes. Otherwise it goes after 30 days, or the oldest first if there are
   more than 128 on the board (32 on a handheld). It doesn't count for a mailbox.
 - **8:** radios ignore a packet that is among the last 160 they heard, also if they couldn't open
   it. That is so for the first message from somebody who isn't among the contacts yet. The board
@@ -342,8 +343,10 @@ answers 7: some of it is from somebody else, and maybe the real one isn't there.
 board has heard one more, however often the app asks.
 
 **Have** from the one who got it: my phone has it, delete it. From the one who sent it: my radio
-got a receipt, so stop sending it. The board can miss a receipt that comes another way. Or, for
-state 4: I know now.
+got a receipt, so stop sending it. The board can miss a receipt that comes another way.
+
+**Seen** from the one who sent it: I know that the other app has it (state 4). Have does nothing for
+those, because a receipt can arrive late, and the app must not miss the 4 because of that.
 
 **The receipt** is the number that a radio gives the app when it sends (`expected_ack`, in
 `RESP_CODE_SENT`). The app of the recipient calculates it: the first 4 bytes of SHA-256 of the
@@ -366,7 +369,7 @@ What an app does:
    confirmed it. It comes from the radio like any message. If the sender isn't among the contacts,
    add them first (Radios). Each question makes the board send, so at most once an hour for the
    same message.
-4. **What I sent:** state 4 means delivered, then answer with Have. State 1 means that it's on the
+4. **What I sent:** state 4 means delivered, then answer with Seen. State 1 means that it's on the
    other radio. If an entry disappears without 4, that says nothing, and the app leaves the message
    as it was.
 5. **State 8** on something that I sent: send it once more as a new packet, with the same date and

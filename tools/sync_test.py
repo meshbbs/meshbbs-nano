@@ -265,7 +265,7 @@ class Tests(unittest.TestCase):
             asyncio.run(bob.have_these(w[0] for w in left))
             self.assertNotIn(QUEUE, asyncio.run(bob.hello()))
             self.assertEqual([w[3] for w in asyncio.run(alice.waiting())], [GOT_IT] * 80)
-            asyncio.run(alice.have_these(w[0] for w in waits))
+            asyncio.run(alice.seen_these(w[0] for w in waits))
             self.assertNotIn(QUEUE, asyncio.run(alice.hello()))
             # The board heard one, and another it didn't
             self.assertEqual(board.overhear(2, 0, os.urandom(18)), 1)

@@ -466,6 +466,12 @@ fn parts(raw: &[u8]) -> (&[u8], &[u8], &[u8]) {
     (receipts, way, packet)
 }
 
+/// Whether two lists of receipts have one in common. 0 means that nobody knows it.
+fn share(a: &[u8], b: &[u8]) -> bool {
+    let b = b.as_chunks::<4>().0;
+    a.as_chunks::<4>().0.iter().any(|x| *x != [0; 4] && b.contains(x))
+}
+
 fn is_locked(room: u8) -> bool {
     LINKS && room & !(ON_RADIO | ASKED_FOR | UNSURE | DONE | WANTED) == QUEUE_ROOM
 }
@@ -2145,7 +2151,7 @@ impl Node {
     /// way is and the way as the radio gave it to `overheard`, and the packet.
     pub fn locked(&self, id: u32, disk: &mut impl Disk, out: &mut Buf<512>) -> bool {
         let mut raw = Buf::new();
-        let there = self.numbered(id).copied().is_some_and(|m| self.unlocked_record(&m, disk, &mut raw).is_some());
+        let there = self.numbered(id).copied().is_some_and(|m| m.room & DONE == 0 && self.unlocked_record(&m, disk, &mut raw).is_some());
         out.clear();
         there && out.put(raw.get())
     }
@@ -2154,17 +2160,12 @@ impl Node {
     /// the chip doesn't work, or it is gone.
     fn on_radio(&mut self, id: u32, disk: &mut impl Disk) -> bool {
         let Some(m) = self.numbered(id).copied().filter(|m| is_locked(m.room) && m.room & DONE == 0) else { return false };
-        let (mut raw, mut other) = (Buf::new(), Buf::new());
+        let mut raw = Buf::new();
         if self.unlocked_record(&m, disk, &mut raw).is_none() {
             return false;
         }
-        let receipts = parts(raw.get()).0;
-        let asked = |x: &Message| (x.from, x.to) == (m.from, m.to) && is_locked(x.room) && x.room & ASKED_FOR > 0;
-        for n in 0..self.message_count as usize {
-            let Some(x) = self.messages.get(n).copied().filter(|x| x.id != id && asked(&m) && asked(x)) else { continue };
-            if self.unlocked_record(&x, disk, &mut other).is_some() && parts(other.get()).0 == receipts {
-                self.erase(&x, disk);
-            }
+        if m.room & ASKED_FOR > 0 {
+            self.erase_tries(&m, parts(raw.get()).0, disk);
         }
         if self.radio_for(m.to, raw.get()).is_some_and(|r| self.has_an_app(r)) {
             self.save(disk, b'H', &[&id.to_le_bytes(), &[(m.room | ON_RADIO) & !WANTED]])
@@ -2173,11 +2174,28 @@ impl Node {
         }
     }
 
+    /// The other tries of the same message, as far as the app of the sender said which they are.
+    fn erase_tries(&mut self, m: &Message, receipts: &[u8], disk: &mut impl Disk) {
+        let mut other = Buf::new();
+        let asked = |x: &Message| x.id != m.id && (x.from, x.to) == (m.from, m.to) && is_locked(x.room) && x.room & ASKED_FOR > 0;
+        for n in 0..self.message_count as usize {
+            let Some(x) = self.messages.get(n).copied().filter(asked) else { continue };
+            if self.unlocked_record(&x, disk, &mut other).is_some() && share(parts(other.get()).0, receipts) {
+                self.erase(&x, disk);
+            }
+        }
+    }
+
     /// The app of the recipient has it, so the packet goes. If the sender has an app too, it
     /// gets to know that from what is left, once for each message.
     fn on_phone(&mut self, m: &Message, disk: &mut impl Disk) -> bool {
         let (mut raw, mut other, mut coded) = (Buf::new(), Buf::new(), Buf::new());
-        let Some(date) = self.unlocked_record(m, disk, &mut raw).filter(|_| self.radios(m.from).any(|r| self.has_an_app(r))) else { return self.erase(m, disk) };
+        // If the chip can't be read just now, the app says it again later
+        let Some(date) = self.unlocked_record(m, disk, &mut raw) else { return false };
+        self.erase_tries(m, parts(raw.get()).0, disk);
+        if !self.radios(m.from).any(|r| self.has_an_app(r)) {
+            return self.erase(m, disk);
+        }
         let (receipts, _, packet) = parts(raw.get());
         let mut rest = [0u8; RECEIPTS + 2];
         copy(&mut rest, receipts);
@@ -2185,9 +2203,8 @@ impl Node {
             *len = packet.len() as u8;
         }
         let done = |x: &&Message| is_locked(x.room) && x.room & DONE > 0;
-        let mut same = |x: &Message| self.unlocked_record(x, disk, &mut other).is_some() && parts(other.get()).0 == receipts;
-        let known = receipts.iter().any(|b| *b > 0);
-        if known && self.all().filter(done).any(|x| (x.from, x.to) == (m.from, m.to) && same(x)) {
+        let mut same = |x: &Message| self.unlocked_record(x, disk, &mut other).is_some() && share(parts(other.get()).0, receipts);
+        if self.all().filter(done).any(|x| (x.from, x.to) == (m.from, m.to) && same(x)) {
             return self.erase(m, disk);
         }
         // With the same number, so it takes the place of the other one
@@ -3045,7 +3062,7 @@ impl Node {
             }
         } else if let Some(id) = id.filter(|_| is(b"D")) {
             let m = self.numbered(id).copied();
-            match m.filter(|m| m.from == me || (is_letter(m.room) && m.to == me) || (!is_letter(m.room) && level >= ADMIN)) {
+            match m.filter(|m| m.from == me || (m.room == MAIL && m.to == me) || self.is_waiting(m, me) || (!is_letter(m.room) && level >= ADMIN)) {
                 Some(m) if self.erase(&m, disk) => r.put(b"Deleted."),
                 _ => r.put(b"You can't delete that."),
             };

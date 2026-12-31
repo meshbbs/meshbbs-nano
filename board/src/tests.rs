@@ -4691,7 +4691,11 @@ fn a_locked_message_waits_for_the_app() {
     let mut all = vec![0; w.n.log_end as usize];
     w.disk.read(0, &mut all);
     assert!(!all.windows(30).any(|x| one[4..34] == *x || two[4..34] == *x));
-    assert_eq!(asks(&mut w, 1, &ids, 156).take(2), [11, 2]);
+    // That her radio has a receipt isn't the same, and can come late
+    assert_eq!(asks(&mut w, 1, &ids, 156).take(2), [11, 0]);
+    assert_eq!(waiting(&mut w, 1).len(), 2);
+    let ids = [&[14, 3][..], &var(both[0].0), &var(first), &var(777)].concat();
+    assert_eq!(asks(&mut w, 1, &ids, 156).take(2), [14, 2]);
     assert!(waiting(&mut w, 1).is_empty() && !rooms(&mut w, 1).iter().any(|r| r.0 == 200));
     // Somebody goes back to an app that doesn't know about this
     asks(&mut w, 2, &[1, 0], 156);
@@ -4886,6 +4890,7 @@ fn rubbish_does_not_block_what_is_real() {
 fn the_sender_hears_that_it_is_on_the_phone() {
     let states = |w: &mut World, who: u8| waiting(w, who).iter().map(|m| (m.0, m.3, m.4)).collect::<Vec<_>>();
     let have = |w: &mut World, who: u8, id: u32| asks(w, who, &[&[11, 1][..], &var(id)].concat(), 156).take(2)[1];
+    let seen = |w: &mut World, who: u8, id: u32| asks(w, who, &[&[14, 1][..], &var(id)].concat(), 156).take(2)[1];
     let mut w = casa();
     has_app(&mut w, 2);
     w.unreachable.insert(2);
@@ -4906,8 +4911,9 @@ fn the_sender_hears_that_it_is_on_the_phone() {
     assert_eq!((all.len(), mails), (5, 4));
     let mut before = vec![0; w.n.log_end as usize];
     w.disk.read(0, &mut before);
-    for m in &all {
-        assert_eq!(have(&mut w, 2, m.0), 1);
+    // With one try the other three of that message go too
+    for (m, new) in all.iter().zip([1, 1, 0, 0, 0]) {
+        assert_eq!(have(&mut w, 2, m.0), new);
         assert_eq!(have(&mut w, 2, m.0), 0, "only once, and it isn't his any more");
     }
     // One for each message, also after a restart and after tidying. None of it for Bob, whose
@@ -4941,8 +4947,19 @@ fn the_sender_hears_that_it_is_on_the_phone() {
     assert!(w.overhears(&locked(2, 1, 1, 0x35), 0, false));
     assert_eq!(heard(&mut w, 1, 1, 9, (1, 1), &[7, 8, 9, 10]), 0);
     assert_eq!(waiting(&mut w, 1).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(0, 0), (4, 77), (4, 7)], "nobody has to wait for that one");
-    // Nobody else can take it away, and then she has seen it
-    assert_eq!((have(&mut w, 3, all[0].0), have(&mut w, 2, all[0].0), have(&mut w, 1, all[0].0), have(&mut w, 1, all[0].0)), (0, 0, 1, 0));
+    // Nobody else can take it away, also not with a command, and not her own late receipt
+    for who in [3, 2] {
+        assert_eq!((have(&mut w, who, all[0].0), seen(&mut w, who, all[0].0)), (0, 0));
+        assert!(w.dm(who, &format!("D {}", all[0].0)).contains("can't"));
+    }
+    assert_eq!(have(&mut w, 1, all[0].0), 0);
+    assert!(states(&mut w, 1).contains(&(all[0].0, 4, 77)));
+    // There is nothing to send any more
+    assert!(!w.n.locked(all[0].0, &mut w.disk, &mut Buf::new()));
+    // Then she has seen it. What isn't there yet can't be seen
+    assert_eq!((seen(&mut w, 1, all[0].0), seen(&mut w, 1, all[0].0)), (1, 0));
+    let last = w.n.last_id;
+    assert_eq!(seen(&mut w, 1, last), 0);
     // Only so many of them, and they don't take the places of others
     for i in 0..MOST_DONE as u32 + 20 {
         let mut p = locked(2, 1, 2, 0);
@@ -4960,6 +4977,64 @@ fn the_sender_hears_that_it_is_on_the_phone() {
     assert_eq!(asks(&mut w, 1, &[&[12][..], &date, b"alice"].concat(), 156).take(2), [12, 0]);
     w.pass(60_000);
     assert!(!w.n.all().any(|m| is_locked(m.room)));
+}
+
+/// Bob's app has the third try before Alice's app asks about any of them. The board only knows
+/// the number of that one, and the other tries are of no use any more.
+#[test]
+fn one_try_on_the_phone_is_enough() {
+    let have = |w: &mut World, who: u8, id: u32| asks(w, who, &[&[11, 1][..], &var(id)].concat(), 156).take(2)[1];
+    let states = |w: &mut World| waiting(w, 1).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>();
+    let mut w = casa();
+    has_app(&mut w, 1);
+    has_app(&mut w, 2);
+    w.unreachable.insert(2);
+    // One without a number says nothing about others without one
+    assert!(w.overhears(&locked(2, 1, 4, 0x50), 0, false));
+    let id = w.n.last_id;
+    assert_eq!(have(&mut w, 2, id), 1);
+    assert!(w.overhears(&locked(2, 1, 3, 0x20), 9, true));
+    let id = w.n.last_id;
+    assert_eq!(have(&mut w, 2, id), 1);
+    assert_eq!(states(&mut w), [(4, 9), (4, 0)]);
+    assert_eq!(heard(&mut w, 1, 1, 9, (4, 3), &[7, 8, 9, 10]), 0);
+    assert_eq!(heard(&mut w, 1, 1, 9, (4, 3), &[17, 18, 19, 20]), 7);
+    assert_eq!(heard(&mut w, 1, 1, 9, (4, 4), &[0, 18, 19, 20]), 7);
+    // Two tries that both wait, and Bob wants both. He gets one of them
+    for what in [0x31, 0x32] {
+        assert!(w.overhears(&locked(2, 1, 2, what), 0, false));
+    }
+    assert_eq!(heard(&mut w, 1, 1, 9, (2, 2), &[27, 28, 29, 30]), 0);
+    let ids: Vec<u32> = waiting(&mut w, 2).iter().map(|m| m.0).collect();
+    assert_eq!(ids.len(), 2);
+    asks(&mut w, 2, &[&[2, 200, 8][..], &var(0), &[2], &ids[0].to_le_bytes(), &ids[1].to_le_bytes()].concat(), 156);
+    assert_eq!(states(&mut w)[..2], [(10, 27), (10, 27)]);
+    assert_eq!((have(&mut w, 2, ids[1]), have(&mut w, 2, ids[0])), (1, 0));
+    assert_eq!(states(&mut w), [(4, 27), (4, 9), (4, 0)]);
+    assert!(waiting(&mut w, 2).is_empty());
+    // Somebody near makes up a receipt for another message, with a number that was in the air.
+    // Only Alice's app says what belongs together, so that one stays
+    assert!(w.overhears(&locked(2, 1, 2, 0x70), 0, false));
+    let id = w.n.last_id;
+    assert!(w.overhears(&locked(2, 1, 6, 0x71), 38, true));
+    assert_eq!(heard(&mut w, 1, 1, 9, (1, 2), &[37, 38, 39, 40]), 0);
+    let id = waiting(&mut w, 2).iter().map(|m| m.0).find(|x| *x > id + 1).unwrap();
+    assert_eq!(have(&mut w, 2, id), 1);
+    assert_eq!(waiting(&mut w, 2).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(1, 38)]);
+    // Alice knows about that number already, so she doesn't hear it twice
+    assert_eq!(states(&mut w), [(4, 37), (1, 38), (4, 27), (4, 9), (4, 0)]);
+    let id = waiting(&mut w, 2)[0].0;
+    assert_eq!(have(&mut w, 2, id), 1);
+    assert_eq!(states(&mut w), [(4, 37), (4, 27), (4, 9), (4, 0)]);
+    // The chip can't be read for a moment. Then it's still there, and the app says it again
+    assert!(w.overhears(&locked(2, 1, 5, 0x60), 50, true));
+    let id = w.n.last_id;
+    let at = w.n.numbered(id).unwrap().at as usize;
+    let was = w.disk.data[at + 3];
+    w.disk.data[at + 3] = !was;
+    assert_eq!(have(&mut w, 2, id), 0);
+    w.disk.data[at + 3] = was;
+    assert_eq!((have(&mut w, 2, id), states(&mut w)[0]), (1, (4, 50)));
 }
 
 /// The power fails at any moment while Bob's app says that it has it.

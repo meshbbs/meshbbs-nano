@@ -27,6 +27,7 @@ const HAND_IN: u8 = 10;
 const HAVE: u8 = 11;
 const LEAVE: u8 = 12;
 const RADIOS: u8 = 13;
+const SEEN: u8 = 14;
 /// Answers that aren't what was asked for.
 const LATER: u8 = 0;
 const NO: u8 = 255;
@@ -234,7 +235,7 @@ impl Node {
             Some(KEY) => self.key(u, q, out),
             Some(HAND_IN) if crate::is_locked(byte(q.0, 0)) => self.was_heard(u, q, now, disk, out),
             Some(HAND_IN) => self.hand_in(u, q, now, disk, out),
-            Some(HAVE) => self.have(u, q, disk, out),
+            Some(what @ (HAVE | SEEN)) => self.have(u, q, what, disk, out),
             Some(RADIOS) => self.radios_of(q, most, out),
             Some(LEAVE) => self.farewell(u, q, sent, now, disk, out),
             _ => None,
@@ -690,7 +691,7 @@ impl Node {
 impl Node {
     /// Whether one of these two gets to see it. What the recipient has already is only for the
     /// other one.
-    fn is_waiting(&self, m: &Message, me: u8) -> bool {
+    pub(crate) fn is_waiting(&self, m: &Message, me: u8) -> bool {
         crate::is_locked(m.room) && (m.from == me || (m.to == me && m.room & crate::DONE == 0))
     }
 
@@ -767,7 +768,8 @@ impl Node {
             let now = time.contains(&date) && crate::parts(raw.get()).2.len() == packet;
             let number = raw.get().get(..4).unwrap_or(&[]);
             if m.room & crate::DONE > 0 {
-                done |= receipts.get(..4) == Some(number);
+                // Before anybody asked, the board only knew the number of one try
+                done |= crate::share(crate::parts(raw.get()).0, &receipts);
                 continue;
             }
             let list = if m.room & crate::ASKED_FOR > 0 {
@@ -842,23 +844,22 @@ impl Node {
     }
 
     /// The app has these now, so nobody needs them here any more. If the sender's app says it,
-    /// the other radio has confirmed them there, which the board can miss, or it has seen that
-    /// the other app has them.
-    fn have(&mut self, u: u8, mut q: Reader, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
+    /// the other radio has confirmed them there, which the board can miss. That can come late, so
+    /// that it knows what is on the other phone is a question of its own.
+    fn have(&mut self, u: u8, mut q: Reader, what: u8, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (count, me) = (q.u8()?, self.main(u));
         let mut done = 0;
         for _ in 0..count {
             let id = q.var()?;
             let Some(m) = self.numbered(id).copied().filter(|m| self.is_waiting(m, me)) else { continue };
-            if m.to == me {
-                done += self.on_phone(&m, disk) as u8;
-            } else if m.room & crate::DONE > 0 {
-                done += self.erase(&m, disk) as u8;
-            } else if m.room & crate::ON_RADIO == 0 {
-                done += self.on_radio(id, disk) as u8;
-            }
+            done += match (what, m.room & crate::DONE > 0) {
+                (SEEN, true) => self.erase(&m, disk),
+                (HAVE, false) if m.to == me => self.on_phone(&m, disk),
+                (HAVE, false) if m.room & crate::ON_RADIO == 0 => self.on_radio(id, disk),
+                _ => false,
+            } as u8;
         }
-        out.put(&[HAVE, done]);
+        out.put(&[what, done]);
         Some(())
     }
 

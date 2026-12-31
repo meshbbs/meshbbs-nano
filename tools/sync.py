@@ -16,7 +16,7 @@ Python package "meshcore", but not for the class App, which works with any way t
 """
 import argparse, asyncio, hashlib, json, os, random, re, struct, sys, time
 
-HELLO, MISSING, REST, WRITE, READ, WHO, DAYS, SKETCH, KEY, HAND_IN, HAVE, LEAVE, RADIOS = range(1, 14)
+HELLO, MISSING, REST, WRITE, READ, WHO, DAYS, SKETCH, KEY, HAND_IN, HAVE, LEAVE, RADIOS, SEEN = range(1, 15)
 LATER, NO = 0, 255
 NEWEST, TEXTS, PRINTS, PICK = 1, 2, 4, 8
 PRIVATE, LOG, LETTERS, WAITING = 1, 2, 4, 8
@@ -521,15 +521,18 @@ class App:
                 return found
             to = number - 1
 
-    async def have_these(self, numbers):
+    async def have_these(self, numbers, what=HAVE):
         """The phone has them, so the board can delete them. Or those that I sent, once my radio
-        has a receipt: then the board needn't send them any more. Or those with GOT_IT, once I
-        know that the other app has them."""
+        has a receipt: then the board needn't send them any more."""
         numbers, done = list(numbers), 0
         while numbers:
             some, numbers = numbers[:25], numbers[25:]
-            done += (await self.question(HAVE, bytes([len(some)]) + b"".join(var(n) for n in some))).u8()
+            done += (await self.question(what, bytes([len(some)]) + b"".join(var(n) for n in some))).u8()
         return done
+
+    async def seen_these(self, numbers):
+        """I know now that the other app has those with GOT_IT, so the board can forget them."""
+        return await self.have_these(numbers, SEEN)
 
     async def send_again(self, numbers):
         """My phone doesn't have these. They come as usual, from the radio. If that ignores them
