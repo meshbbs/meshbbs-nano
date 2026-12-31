@@ -21,7 +21,7 @@ LATER, NO = 0, 255
 NEWEST, TEXTS, PRINTS, PICK = 1, 2, 4, 8
 PRIVATE, LOG, LETTERS, WAITING = 1, 2, 4, 8
 QUEUE = 200
-ON_RADIO, ASKED_FOR = 1, 2
+ON_RADIO, ASKED_FOR, GOT_IT, WANTS_IT = 1, 2, 4, 8
 RESULTS = ["kept", "too fast", "mailbox full", "not allowed", "no such room or person", "the chip doesn't work", "too old", "send it again"]
 MOST = 143
 A_MINUTE = 20
@@ -523,7 +523,8 @@ class App:
 
     async def have_these(self, numbers):
         """The phone has them, so the board can delete them. Or those that I sent, once my radio
-        has a receipt: then the board needn't send them any more."""
+        has a receipt: then the board needn't send them any more. Or those with GOT_IT, once I
+        know that the other app has them."""
         numbers, done = list(numbers), 0
         while numbers:
             some, numbers = numbers[:25], numbers[25:]
@@ -531,7 +532,8 @@ class App:
         return done
 
     async def send_again(self, numbers):
-        """My radio lost these before the phone had them. They come as usual, from the radio."""
+        """My phone doesn't have these. They come as usual, from the radio. If that ignores them
+        because it heard them before, the sender's app sees WANTS_IT and sends a new try."""
         numbers = list(numbers)
         while numbers:
             some, numbers = numbers[:34], numbers[34:]

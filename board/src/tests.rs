@@ -4685,10 +4685,14 @@ fn a_locked_message_waits_for_the_app() {
     // Now it has both. Nothing is left, also not on the chip
     let ids = [&[11, 3][..], &var(both[0].0), &var(first), &var(777)].concat();
     assert_eq!(asks(&mut w, 2, &ids, 156).take(2), [11, 2]);
-    assert!(waiting(&mut w, 1).is_empty() && !rooms(&mut w, 2).iter().any(|r| r.0 == 200));
+    assert!(waiting(&mut w, 2).is_empty() && !rooms(&mut w, 2).iter().any(|r| r.0 == 200));
+    // Only Alice's app sees that he has them, until it says that it knows
+    assert_eq!(waiting(&mut w, 1).iter().map(|m| (m.0, m.3)).collect::<Vec<_>>(), [(both[0].0, 4), (first, 4)]);
     let mut all = vec![0; w.n.log_end as usize];
     w.disk.read(0, &mut all);
     assert!(!all.windows(30).any(|x| one[4..34] == *x || two[4..34] == *x));
+    assert_eq!(asks(&mut w, 1, &ids, 156).take(2), [11, 2]);
+    assert!(waiting(&mut w, 1).is_empty() && !rooms(&mut w, 1).iter().any(|r| r.0 == 200));
     // Somebody goes back to an app that doesn't know about this
     asks(&mut w, 2, &[1, 0], 156);
     let end = w.n.all().count();
@@ -4873,6 +4877,174 @@ fn rubbish_does_not_block_what_is_real() {
     w.pass(24 * HOUR);
     assert!(w.passed.iter().any(|p| p.2 == other));
     assert!(!w.n.all().any(|m| is_locked(m.room) && m.room & (ASKED_FOR | ON_RADIO) == ASKED_FOR), "the rubbish with the same receipts goes too");
+    sound(&mut w);
+}
+
+/// The app of the sender must not guess that a message arrived because it isn't in the queue any
+/// more: it could also have made room for another one. So the board says it.
+#[test]
+fn the_sender_hears_that_it_is_on_the_phone() {
+    let states = |w: &mut World, who: u8| waiting(w, who).iter().map(|m| (m.0, m.3, m.4)).collect::<Vec<_>>();
+    let have = |w: &mut World, who: u8, id: u32| asks(w, who, &[&[11, 1][..], &var(id)].concat(), 156).take(2)[1];
+    let mut w = casa();
+    has_app(&mut w, 2);
+    w.unreachable.insert(2);
+    // Alice has no such app, so there is nobody to tell
+    assert!(w.overhears(&locked(2, 1, 3, 0x10), 5, true));
+    let id = w.n.last_id;
+    assert_eq!((have(&mut w, 2, id), w.n.all().any(|m| is_locked(m.room))), (1, false));
+    // Four tries of one message, and another one. She has two radios, one of them with an app
+    link(&mut w, 1, 6);
+    has_app(&mut w, 6);
+    let start = w.now.unix;
+    for what in 0x31..0x35 {
+        assert!(w.overhears(&locked(2, 1, 1, what), 0, false));
+    }
+    assert_eq!(heard(&mut w, 1, 1, 9, (4, 1), &[7, 8, 9, 10]), 0);
+    assert!(w.overhears(&locked(2, 1, 4, 0x40), 77, true));
+    let (all, mails) = (states(&mut w, 2), w.n.mails_to(1));
+    assert_eq!((all.len(), mails), (5, 4));
+    let mut before = vec![0; w.n.log_end as usize];
+    w.disk.read(0, &mut before);
+    for m in &all {
+        assert_eq!(have(&mut w, 2, m.0), 1);
+        assert_eq!(have(&mut w, 2, m.0), 0, "only once, and it isn't his any more");
+    }
+    // One for each message, also after a restart and after tidying. None of it for Bob, whose
+    // mailbox is empty, and nothing is sent again
+    let left = [(all[0].0, 4, 77), (all[1].0, 4, 7)];
+    for tidy in [false, true, true] {
+        assert_eq!((states(&mut w, 1), states(&mut w, 6)), (left.to_vec(), left.to_vec()));
+        assert!(waiting(&mut w, 2).is_empty() && w.n.mails_to(1) == 0 && !rooms(&mut w, 2).iter().any(|r| r.0 == 200));
+        assert!(rooms(&mut w, 1).contains(&(200, 8, "Queue".into())));
+        let mut a = asks(&mut w, 1, &[2, 200, 0, 0], 156);
+        a.take(2);
+        a.var();
+        a.take(3);
+        a.var();
+        assert_eq!(a.u8(), 4 + 16 * 4, "how long it was");
+        if tidy {
+            let mut new = Mem::default();
+            assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+            w.disk = new;
+        }
+        w = World::room(w.disk);
+        w.now.unix = start + 60;
+    }
+    let mut chip = vec![0; w.n.log_end as usize];
+    w.disk.read(0, &mut chip);
+    let secret = &locked(2, 1, 4, 0x40)[10..40];
+    assert!(before.windows(30).any(|x| x == secret) && !chip.windows(30).any(|x| x == secret));
+    w.pass(5 * HOUR);
+    assert!(w.passed.is_empty());
+    // She asks once more because she didn't know yet, or a late try is on its way
+    assert!(w.overhears(&locked(2, 1, 1, 0x35), 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 9, (1, 1), &[7, 8, 9, 10]), 0);
+    assert_eq!(waiting(&mut w, 1).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(0, 0), (4, 77), (4, 7)], "nobody has to wait for that one");
+    // Nobody else can take it away, and then she has seen it
+    assert_eq!((have(&mut w, 3, all[0].0), have(&mut w, 2, all[0].0), have(&mut w, 1, all[0].0), have(&mut w, 1, all[0].0)), (0, 0, 1, 0));
+    // Only so many of them, and they don't take the places of others
+    for i in 0..MOST_DONE as u32 + 20 {
+        let mut p = locked(2, 1, 2, 0);
+        p[25..29].copy_from_slice(&i.to_le_bytes());
+        w.n.favours = 0;
+        assert!(w.overhears(&p, 1_000 + i, true));
+        let id = w.n.last_id;
+        assert_eq!(have(&mut w, 2, id), 1);
+    }
+    let left = states(&mut w, 1);
+    assert_eq!(left.iter().filter(|m| m.1 == 4).count(), MOST_DONE);
+    assert_eq!((left[0].2, left[MOST_DONE - 1].2), (1_019 + MOST_DONE as u32, 1_020));
+    // Whoever leaves takes them along
+    let date = w.now.unix.to_le_bytes();
+    assert_eq!(asks(&mut w, 1, &[&[12][..], &date, b"alice"].concat(), 156).take(2), [12, 0]);
+    w.pass(60_000);
+    assert!(!w.n.all().any(|m| is_locked(m.room)));
+}
+
+/// The power fails at any moment while Bob's app says that it has it.
+#[test]
+fn what_is_on_the_phone_is_there_or_done() {
+    for power in 0..120 {
+        let mut w = casa();
+        has_app(&mut w, 1);
+        has_app(&mut w, 2);
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 5, true));
+        let id = w.n.last_id;
+        w.disk.power = Some(power);
+        let mut out = Buf::new();
+        w.n.ask(&[2; 32], &crate::sync::Question { text: &[&[11, 1][..], &var(id)].concat(), sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out);
+        w.disk.power = None;
+        *w.n = Node::new();
+        w.n.boot(&mut w.disk, 7);
+        w.n.hall = true;
+        let state = waiting(&mut w, 1);
+        assert!(state.len() == 1 && state[0].0 == id && matches!(state[0].3, 1 | 4) && state[0].4 == 5, "{power} {state:?}");
+        asks(&mut w, 2, &[&[11, 1][..], &var(id)].concat(), 156);
+        assert_eq!(waiting(&mut w, 1).iter().map(|m| m.3).collect::<Vec<_>>(), [4], "{power}");
+    }
+}
+
+/// Bob's radio couldn't open it, because Alice wasn't among his contacts yet, and ignores the
+/// same packet from now on. Only her app can help, with a new try.
+#[test]
+fn the_sender_hears_that_it_is_wanted_again() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    has_app(&mut w, 2);
+    w.unreachable.insert(2);
+    let state = |w: &mut World| waiting(w, 1).iter().map(|m| m.3).collect::<Vec<_>>();
+    let again = |w: &mut World, id: u32| asks(w, 2, &[&[2, 200, 8][..], &var(0), &[1], &id.to_le_bytes()].concat(), 156).take(2);
+    assert!(w.overhears(&locked(2, 1, 4, 0x20), 0, false));
+    let id = w.n.last_id;
+    // Nobody else can ask for it, also not the one who wrote it
+    for who in [1, 3] {
+        asks(&mut w, who, &[&[2, 200, 8][..], &var(0), &[1], &id.to_le_bytes()].concat(), 156);
+        assert_eq!(state(&mut w), [0]);
+    }
+    assert_eq!((again(&mut w, id), state(&mut w)), (vec![2, 0], vec![8]));
+    // Asking once more changes nothing on the chip
+    let end = w.n.log_end;
+    again(&mut w, id);
+    assert_eq!(w.n.log_end, end);
+    // The other questions work as before, and it still counts for the places
+    assert_eq!((heard(&mut w, 1, 1, 9, (1, 4), &[1, 2, 3, 4]), state(&mut w)), (0, vec![10]));
+    w.pass(HOUR);
+    assert!(!w.passed.is_empty());
+    for tidy in [false, true] {
+        if tidy {
+            let mut new = Mem::default();
+            assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+            w.disk = new;
+        }
+        *w.n = Node::new();
+        w.n.boot(&mut w.disk, 7);
+        w.n.hall = true;
+        assert_eq!(state(&mut w), [10]);
+    }
+    // Her new try gets through, and the old one goes with it
+    w.pass(HOUR);
+    assert!(w.overhears(&locked(2, 1, 4, 0x24), 0, false));
+    assert_eq!((heard(&mut w, 1, 1, 9, (1, 4), &[1, 2, 3, 4]), state(&mut w)), (0, vec![2, 10]));
+    assert!(w.overhears(&locked(2, 1, 4, 0x25), 3, true));
+    assert_eq!(state(&mut w), [3], "nobody wants it any more");
+    let id = waiting(&mut w, 1)[0].0;
+    // His phone was away just then, so he wants it again
+    assert_eq!((again(&mut w, id), state(&mut w)), (vec![2, 0], vec![10]));
+    // This time his radio takes the same packet
+    w.unreachable.clear();
+    w.pass(2 * HOUR);
+    assert_eq!(state(&mut w), [3]);
+    w.unreachable.insert(2);
+    // Rubbish doesn't get more places by that
+    for i in 0..60 {
+        let mut p = locked(2, 1, 2, 0);
+        p[25] = i;
+        assert!(w.overhears(&p, 0, false));
+        let id = w.n.last_id;
+        again(&mut w, id);
+    }
+    assert_eq!(waiting(&mut w, 2).len(), 1 + FAVOURS);
     sound(&mut w);
 }
 
@@ -5227,6 +5399,14 @@ fn nobody_loses_their_only_one() {
         assert!(w.n.save(&mut w.disk, b'U', &[&[first + i, MEMBER], &[10 + i; 32], format!("p{i}").as_bytes()]));
     }
     w.unreachable.extend(1..=80);
+    // What is done already takes no place
+    let mut done = Buf::new();
+    assert!(unmarked(&[0; RECEIPTS + 2], &mut done));
+    for _ in 0..MOST_DONE {
+        let id = (w.n.last_id + 1).to_le_bytes();
+        assert!(w.n.save(&mut w.disk, b'P', &[&id, &[QUEUE_ROOM | DONE | ON_RADIO, 0, 1], &w.now.unix.to_le_bytes(), done.get()]));
+    }
+    let places = |w: &World| w.n.all().filter(|m| is_locked(m.room) && m.room & DONE == 0).map(|m| m.id).collect::<Vec<_>>();
     let mut pairs = (0..people).flat_map(|a| (0..people).filter(move |b| *b != a).map(move |b| (10 + a, 10 + b)));
     let mut say = |w: &mut World| {
         let (to, from) = pairs.next().unwrap();
@@ -5238,14 +5418,15 @@ fn nobody_loses_their_only_one() {
         }
         assert!(say(&mut w), "{i}");
     }
-    let had: Vec<u32> = w.n.all().filter(|m| is_locked(m.room)).map(|m| m.id).collect();
+    let had = places(&w);
+    assert_eq!(had.len(), ALL_FAVOURS);
     w.pass(HOUR);
     assert!((0..20).all(|_| !say(&mut w)));
-    assert_eq!(w.n.all().filter(|m| is_locked(m.room)).map(|m| m.id).collect::<Vec<_>>(), had);
+    assert_eq!(places(&w), had);
     // But not for months, because it could all be rubbish
     w.pass(24 * HOUR);
     assert!((0..5).all(|_| say(&mut w)) && w.n.numbered(had[0]).is_none_or(|m| m.from == NOBODY));
-    assert_eq!(w.n.all().filter(|m| is_locked(m.room)).count(), ALL_FAVOURS);
+    assert_eq!(places(&w).len(), ALL_FAVOURS);
 }
 
 /// One that no radio ever confirms doesn't keep the others waiting.

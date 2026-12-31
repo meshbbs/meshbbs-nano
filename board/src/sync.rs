@@ -52,6 +52,10 @@ const PRIVATE: u8 = 1;
 const LOG: u8 = 2;
 const LETTERS: u8 = 4;
 const WAITING: u8 = 8;
+/// What the state of a locked message says besides `ON_RADIO` and `ASKED_FOR`: the other app has
+/// it, or wants it again.
+const GOT_IT: u8 = 4;
+const WANTS_IT: u8 = 8;
 
 /// In the length of a text: only the beginning, and how much of it.
 const CUT: u8 = 255;
@@ -280,7 +284,7 @@ impl Node {
         }
         // Only if something is waiting, and after all the others
         let me = self.main(u);
-        let mut mine = self.all().filter(|m| crate::is_locked(m.room) && (m.to == me || m.from == me)).map(|m| m.id);
+        let mut mine = self.all().filter(|m| self.is_waiting(m, me)).map(|m| m.id);
         if let Some(oldest) = mine.next() {
             let mut one = Buf::<48>::new();
             one.put(&[crate::QUEUE_ROOM, WAITING]);
@@ -684,6 +688,12 @@ impl Node {
 // Locked private messages, which the board only overheard
 
 impl Node {
+    /// Whether one of these two gets to see it. What the recipient has already is only for the
+    /// other one.
+    fn is_waiting(&self, m: &Message, me: u8) -> bool {
+        crate::is_locked(m.room) && (m.from == me || (m.to == me && m.room & crate::DONE == 0))
+    }
+
     /// Each radio has a phone of its own.
     fn has_app(&mut self, radio: u8, app: bool, disk: &mut impl Disk) {
         if let Some(x) = self.users.get(radio as usize).copied().filter(|x| crate::LINKS && x.is(crate::APP) != app) {
@@ -701,9 +711,10 @@ impl Node {
             let count = q.u8()? as usize;
             for id in q.0.get(..count * 4)?.as_chunks::<4>().0 {
                 let id = u32::from_le_bytes(*id);
-                let mine = self.numbered(id).copied().filter(|m| crate::is_locked(m.room) && m.to == me && m.room & crate::ON_RADIO > 0);
-                if let Some(m) = mine {
-                    self.save(disk, b'H', &[&id.to_le_bytes(), &[m.room & !crate::ON_RADIO]]);
+                let mine = self.numbered(id).copied().filter(|m| self.is_waiting(m, me) && m.to == me);
+                let wanted = |m: &Message| (m.room & !crate::ON_RADIO) | crate::WANTED;
+                if let Some(m) = mine.filter(|m| m.room != wanted(m)) {
+                    self.save(disk, b'H', &[&id.to_le_bytes(), &[wanted(&m)]]);
                 }
             }
             self.arrive(u);
@@ -711,14 +722,16 @@ impl Node {
         }
         let to = if to == 0 { u32::MAX } else { to };
         let (mut id_before, mut date_before) = (0u32, 0u32);
-        for m in self.all().rev().filter(|m| m.id <= to && crate::is_locked(m.room) && (m.to == me || m.from == me)) {
+        for m in self.all().rev().filter(|m| m.id <= to && self.is_waiting(m, me)) {
             let mut raw = Buf::new();
             let Some(date) = self.unlocked_record(m, disk, &mut raw) else { continue };
             let mut one = Buf::<32>::new();
             one.var(m.id.abs_diff(id_before));
-            one.put(&[m.from, m.to, m.room & (crate::ON_RADIO | crate::ASKED_FOR)]);
+            let packet = crate::parts(raw.get()).2;
+            let (state, len) = if m.room & crate::DONE > 0 { (GOT_IT, byte(packet, 0)) } else { (m.room & (crate::ON_RADIO | crate::ASKED_FOR) | if m.room & crate::WANTED > 0 { WANTS_IT } else { 0 }, packet.len() as u8) };
+            one.put(&[m.from, m.to, state]);
             one.signed(date.wrapping_sub(date_before) as i32);
-            one.put(&[crate::parts(raw.get()).2.len() as u8]);
+            one.put(&[len]);
             one.put(raw.get().get(..4)?);
             if out.n + one.n > most {
                 *out.b.get_mut(1)? = 1;
@@ -748,11 +761,15 @@ impl Node {
         let time = now.unix.saturating_sub(first.min(3600) + 5)..=now.unix.saturating_sub(last.min(first)).saturating_add(5);
         let (mut raw, mut other) = (Buf::new(), Buf::new());
         // Those that could be it, those that are known to be, and whether one is from this time
-        let (mut found, mut known, mut there) = ([0u32; crate::TRIES], [0u32; crate::TRIES], false);
+        let (mut found, mut known, mut there, mut done) = ([0u32; crate::TRIES], [0u32; crate::TRIES], false, false);
         for m in self.all().filter(|m| crate::is_locked(m.room) && (m.from, m.to) == (me, to)) {
             let Some(date) = self.unlocked_record(m, disk, &mut raw) else { continue };
             let now = time.contains(&date) && crate::parts(raw.get()).2.len() == packet;
             let number = raw.get().get(..4).unwrap_or(&[]);
+            if m.room & crate::DONE > 0 {
+                done |= receipts.get(..4) == Some(number);
+                continue;
+            }
             let list = if m.room & crate::ASKED_FOR > 0 {
                 if receipts.get(..4) != Some(number) {
                     continue;
@@ -773,6 +790,9 @@ impl Node {
         let (new, mut old) = (found.iter().filter(|id| **id > 0).count(), known.iter().filter(|id| **id > 0).count());
         let result = if to == me || !self.is_member(to) || self.main(to) != to {
             NOWHERE
+        } else if done {
+            // The other app has it, and nobody has to keep another try
+            KEPT
         } else {
             // If there are more than the app has sent, some are from somebody else. Those don't
             // push out what is here, and nobody can say that the real one is there
@@ -822,16 +842,19 @@ impl Node {
     }
 
     /// The app has these now, so nobody needs them here any more. If the sender's app says it,
-    /// the other radio has confirmed them there, which the board can miss.
+    /// the other radio has confirmed them there, which the board can miss, or it has seen that
+    /// the other app has them.
     fn have(&mut self, u: u8, mut q: Reader, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (count, me) = (q.u8()?, self.main(u));
         let mut done = 0;
         for _ in 0..count {
             let id = q.var()?;
-            let Some(m) = self.numbered(id).copied().filter(|m| crate::is_locked(m.room)) else { continue };
+            let Some(m) = self.numbered(id).copied().filter(|m| self.is_waiting(m, me)) else { continue };
             if m.to == me {
+                done += self.on_phone(&m, disk) as u8;
+            } else if m.room & crate::DONE > 0 {
                 done += self.erase(&m, disk) as u8;
-            } else if m.from == me && m.room & crate::ON_RADIO == 0 {
+            } else if m.room & crate::ON_RADIO == 0 {
                 done += self.on_radio(id, disk) as u8;
             }
         }

@@ -211,6 +211,15 @@ const ASKED_FOR: u8 = 2;
 /// With `ASKED_FOR`: there was more that fits than the app has sent, so it may be from
 /// somebody else, and nobody can say that the real one is there.
 const UNSURE: u8 = 4;
+/// With `ON_RADIO`: the app of the recipient has it. The packet is gone, and what is left is for
+/// the app of the sender, so that it doesn't have to guess. In the place of the packet is how
+/// long it was. So many at most, and then the oldest goes.
+const DONE: u8 = 16;
+/// The app of the recipient asked for it. Radios ignore a packet that they heard already, also
+/// if they couldn't open it because the sender wasn't among their contacts yet. Then only a new
+/// try from the sender helps, whose app has to know that.
+const WANTED: u8 = 32;
+const MOST_DONE: usize = MESSAGES / 32;
 const FAVOURS: usize = 20;
 const FAVOURS_ON_RADIO: usize = 100;
 const ALL_FAVOURS: usize = MESSAGES / 8;
@@ -458,7 +467,7 @@ fn parts(raw: &[u8]) -> (&[u8], &[u8], &[u8]) {
 }
 
 fn is_locked(room: u8) -> bool {
-    LINKS && room & !(ON_RADIO | ASKED_FOR | UNSURE) == QUEUE_ROOM
+    LINKS && room & !(ON_RADIO | ASKED_FOR | UNSURE | DONE | WANTED) == QUEUE_ROOM
 }
 
 /// What counts for the limits of a mailbox. Not what anybody could have made up.
@@ -1984,7 +1993,7 @@ impl Node {
         for n in 0..4 * count {
             let turn = n.checked_div(count).unwrap_or(0);
             let (kind, last) = if turn < 2 { (ASKED_FOR, tried[0]) } else { (0, tried[1]) };
-            let waits = |m: &Message| m.from != NOBODY && m.room & !UNSURE == QUEUE_ROOM | kind && (m.id > last) == turn.is_multiple_of(2);
+            let waits = |m: &Message| m.from != NOBODY && m.room & !(UNSURE | WANTED) == QUEUE_ROOM | kind && (m.id > last) == turn.is_multiple_of(2);
             let Some(m) = self.messages.get(n.checked_rem(count).unwrap_or(0)).copied().filter(waits) else { continue };
             let may = |r: &u8| {
                 !self.waits(*r, false) && !self.waits(*r, true) && self.is_member(*r) && (self.trusted(*r) || self.is_here(*r))
@@ -2070,7 +2079,7 @@ impl Node {
                 (there, sure) = (Some(m.id), known);
                 break;
             }
-            if m.room == QUEUE_ROOM && packet.len() > 20 && now.unix.saturating_sub(date) < 600 && packed.get(20..) == packet.get(20..) {
+            if m.room & !WANTED == QUEUE_ROOM && packet.len() > 20 && now.unix.saturating_sub(date) < 600 && packed.get(20..) == packet.get(20..) {
                 (alike, latest) = (alike + 1, latest.or(Some(m.id)));
             }
         }
@@ -2086,12 +2095,12 @@ impl Node {
         }
         let room = QUEUE_ROOM | if on_radio { ON_RADIO } else { 0 };
         self.new_hour(now);
-        let two = |m: &&Message| (m.room, m.from, m.to) == (room, from, to);
+        let two = |m: &&Message| (m.room & !WANTED, m.from, m.to) == (room, from, to);
         let have = self.all().filter(two).count();
         if have >= match self.favours / FAVOURS_HOUR { 0 => usize::MAX, 1 => A_FEW, 2 => 1, _ => 0 } {
             return false;
         }
-        let any = || self.all().filter(|m| is_locked(m.room) && !is_mail(m.room));
+        let any = || self.all().filter(|m| is_locked(m.room) && !is_mail(m.room) && m.room & DONE == 0);
         let oldest = if alike > 1 && !on_radio {
             latest.and_then(|id| self.numbered(id))
         } else if have >= if on_radio { FAVOURS_ON_RADIO } else { FAVOURS } {
@@ -2144,7 +2153,7 @@ impl Node {
     /// The radio has it. Then other tries of the same message are of no use any more. False if
     /// the chip doesn't work, or it is gone.
     fn on_radio(&mut self, id: u32, disk: &mut impl Disk) -> bool {
-        let Some(m) = self.numbered(id).copied().filter(|m| is_locked(m.room)) else { return false };
+        let Some(m) = self.numbered(id).copied().filter(|m| is_locked(m.room) && m.room & DONE == 0) else { return false };
         let (mut raw, mut other) = (Buf::new(), Buf::new());
         if self.unlocked_record(&m, disk, &mut raw).is_none() {
             return false;
@@ -2158,10 +2167,40 @@ impl Node {
             }
         }
         if self.radio_for(m.to, raw.get()).is_some_and(|r| self.has_an_app(r)) {
-            self.save(disk, b'H', &[&id.to_le_bytes(), &[m.room | ON_RADIO]])
+            self.save(disk, b'H', &[&id.to_le_bytes(), &[(m.room | ON_RADIO) & !WANTED]])
         } else {
             self.erase(&m, disk)
         }
+    }
+
+    /// The app of the recipient has it, so the packet goes. If the sender has an app too, it
+    /// gets to know that from what is left, once for each message.
+    fn on_phone(&mut self, m: &Message, disk: &mut impl Disk) -> bool {
+        let (mut raw, mut other, mut coded) = (Buf::new(), Buf::new(), Buf::new());
+        let Some(date) = self.unlocked_record(m, disk, &mut raw).filter(|_| self.radios(m.from).any(|r| self.has_an_app(r))) else { return self.erase(m, disk) };
+        let (receipts, _, packet) = parts(raw.get());
+        let mut rest = [0u8; RECEIPTS + 2];
+        copy(&mut rest, receipts);
+        if let Some(len) = rest.last_mut() {
+            *len = packet.len() as u8;
+        }
+        let done = |x: &&Message| is_locked(x.room) && x.room & DONE > 0;
+        let mut same = |x: &Message| self.unlocked_record(x, disk, &mut other).is_some() && parts(other.get()).0 == receipts;
+        let known = receipts.iter().any(|b| *b > 0);
+        if known && self.all().filter(done).any(|x| (x.from, x.to) == (m.from, m.to) && same(x)) {
+            return self.erase(m, disk);
+        }
+        // With the same number, so it takes the place of the other one
+        let what = [QUEUE_ROOM | DONE | ON_RADIO, m.from, m.to];
+        if !(unmarked(&rest, &mut coded) && self.save(disk, b'P', &[&m.id.to_le_bytes(), &what, &date.to_le_bytes(), coded.get()])) {
+            return false;
+        }
+        let gone = wipe(disk, m.at);
+        let oldest = self.all().find(done).copied().filter(|_| self.all().filter(done).count() > MOST_DONE);
+        if let Some(oldest) = oldest {
+            self.erase(&oldest, disk);
+        }
+        gone
     }
 
     /// Drop the first queue entry. True if the next one continues it.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tries sync.py with the real board, without a radio: python3 tools/sync_test.py"""
 import asyncio, ctypes, os, random, struct, subprocess, sys, tempfile, unittest
-from sync import ASKED_FOR, DAY, HAND_IN, LOG, ON_RADIO, QUEUE, App, Refused, clean, differences, fingerprint, sketch, times
+from sync import ASKED_FOR, DAY, GOT_IT, HAND_IN, LOG, ON_RADIO, QUEUE, WANTS_IT, App, Refused, clean, differences, fingerprint, sketch, times
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DISK = """
@@ -257,9 +257,15 @@ class Tests(unittest.TestCase):
             asyncio.run(bob.have_these(w[0] for w in waits[::2]))
             left = asyncio.run(bob.waiting())
             self.assertEqual(left, waits[1::2])
+            # Alice sees which ones, with the same numbers, and which ones Bob wants again
+            self.assertEqual([w[:3] + w[4:] for w in asyncio.run(alice.waiting())], [w[:3] + w[4:] for w in waits])
+            self.assertEqual([w[3] for w in asyncio.run(alice.waiting())], [GOT_IT, ON_RADIO] * 40)
             asyncio.run(bob.send_again(w[0] for w in left[1:]))
-            self.assertEqual([w[3] for w in asyncio.run(bob.waiting())], [ON_RADIO] + [0] * 39)
+            self.assertEqual([w[3] for w in asyncio.run(bob.waiting())], [ON_RADIO] + [WANTS_IT] * 39)
             asyncio.run(bob.have_these(w[0] for w in left))
+            self.assertNotIn(QUEUE, asyncio.run(bob.hello()))
+            self.assertEqual([w[3] for w in asyncio.run(alice.waiting())], [GOT_IT] * 80)
+            asyncio.run(alice.have_these(w[0] for w in waits))
             self.assertNotIn(QUEUE, asyncio.run(alice.hello()))
             # The board heard one, and another it didn't
             self.assertEqual(board.overhear(2, 0, os.urandom(18)), 1)

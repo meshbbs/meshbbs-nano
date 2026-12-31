@@ -300,8 +300,27 @@ Queue. Nobody else hears about it.
 
 **What waits:** distance to the number before `var` (for the first one, the number itself), author
 `u8`, to whom `u8`, state `u8`, seconds since the one before `var` as in messages, length of the
-packet `u8`, receipt `u32`. In the state, 1 means that the other radio has confirmed it, and 2
-that the app of the sender has asked about it. The date is when the board heard it. If the
+packet `u8`, receipt `u32`. The date is when the board heard it. The state is a sum of these:
+
+| | |
+|---|---|
+| 1 | the other radio has confirmed it |
+| 2 | the app of the sender has asked about it |
+| 4 | the other **app** has it. Only the sender sees that, and the packet is gone |
+| 8 | the other app wants it again |
+
+- **4:** the app of the sender must not guess that a message arrived because it isn't in the queue
+  any more: it could also have made room for another one, or the board never heard it. So if the
+  sender has an app that said 1 in Hello, a small entry stays when the recipient says Have. It
+  keeps its number, and there is one for each message if the receipt is known. The sender's app
+  answers with Have, and it goes. Otherwise it goes after 30 days, or the oldest first if there are
+  more than 128 on the board (32 on a handheld). It doesn't count for a mailbox.
+- **8:** radios ignore a packet that is among the last 160 they heard, also if they couldn't open
+  it. That is so for the first message from somebody who isn't among the contacts yet. The board
+  can only send the same packet, so the app of the sender has to send a new try, see below. It is
+  set when the app of the recipient asks for that number, and goes when the radio confirms it.
+
+ If the
 receipt is 0, nobody told the board. Otherwise it's the first one from Hand in.
 
 **One message, several entries:** the board can't know which packets are tries of one message.
@@ -312,8 +331,9 @@ same receipt, so an app shows them as one. Once one of them is confirmed, the bo
 those from the time and with the length that the app names, the first ones first, 8 at most.
 
 **The length of the packet:** 4 + 16 × ⌈(5 + n) / 16⌉ for n bytes of text, and from try 4 on, where
-MeshCore adds two bytes, 4 + 16 × ⌈(7 + n) / 16⌉. MeshCore allows 160 bytes, but only 158 from try 4 on.
-**So an app should allow 158,** or a message that waits for long can't be sent once more.
+MeshCore adds two bytes, 4 + 16 × ⌈(7 + n) / 16⌉. MeshCore allows 160 bytes, but only 158 from try 4 on,
+and radios with an older version cut a text after 156 when they give it to their phone. **So an app
+should allow 156.**
 
 **0 is no promise.** It means that the board has something that fits, and nobody but the two
 radios can check a packet. So it never means "Anna has it", and the app still sends it again
@@ -322,7 +342,8 @@ answers 7: some of it is from somebody else, and maybe the real one isn't there.
 board has heard one more, however often the app asks.
 
 **Have** from the one who got it: my phone has it, delete it. From the one who sent it: my radio
-got a receipt, so stop sending it. The board can miss a receipt that comes another way.
+got a receipt, so stop sending it. The board can miss a receipt that comes another way. Or, for
+state 4: I know now.
 
 **The receipt** is the number that a radio gives the app when it sends (`expected_ack`, in
 `RESP_CODE_SENT`). The app of the recipient calculates it: the first 4 bytes of SHA-256 of the
@@ -341,14 +362,18 @@ What an app does:
    7 the next try is due hours later, as below. If a receipt comes later, tell the board with
    Have.
 3. **When it syncs,** ask for the queue if Hello lists it. Whatever is in there for me and in the
-   phone too goes into Have. What is confirmed but not in the phone was lost in the radio: ask for
-   it with 8. It comes from the radio like any message.
-4. **What I sent** and was in the queue the last time, but isn't any more, is delivered, unless
-   it is older than 30 or 90 days. That is certain if the other app says what it has. If it
-   doesn't, a radio confirmed it, which somebody near could have made up.
-5. **Sort** by the date inside the message, and never show the same sender, date and text twice.
+   phone too goes into Have. Everything else for me: ask for it with 8, also if no radio has
+   confirmed it. It comes from the radio like any message. If the sender isn't among the contacts,
+   add them first (Radios). Each question makes the board send, so at most once an hour for the
+   same message.
+4. **What I sent:** state 4 means delivered, then answer with Have. State 1 means that it's on the
+   other radio. If an entry disappears without 4, that says nothing, and the app leaves the message
+   as it was.
+5. **State 8** on something that I sent: send it once more as a new packet, with the same date and
+   text and the next number of the try, from 4 on. At most once an hour because of that.
+6. **Sort** by the date inside the message, and never show the same sender, date and text twice.
    If the receipt is 0, compare sender, time and length. If in doubt, ask for it again.
-6. The other radio needs mine as a contact, and the other way round: Radios has the keys. A
+7. The other radio needs mine as a contact, and the other way round: Radios has the keys. A
    message is locked for one radio, so send to the one that was used last.
 
 **A new try when it waits for long.** Radios and repeaters ignore a packet that is among the last
