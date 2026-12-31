@@ -1817,7 +1817,7 @@ impl Node {
             return;
         }
         if is_locked(room) {
-            self.on_radio(read, disk);
+            self.on_radio(read, true, disk);
             return;
         }
         if let Some(m) = self.marks.get_mut(user as usize).and_then(|m| m.get_mut(room as usize)) {
@@ -2106,14 +2106,18 @@ impl Node {
         // message, it's there too. If one block is all there is, all of them stay
         let (mut there, mut alike, mut latest) = (None, 0, None);
         // Whoever plays a packet again can make up a receipt too. So only one with a number
-        // that the app of the sender named says that the radio has it
-        let mut sure = false;
+        // that the app of the sender named says that the radio has it. If several have that
+        // number, it's the one with this packet, if that is here
+        let mut best = 0;
         for m in self.all().rev().filter(|m| is_locked(m.room) && (m.from, m.to) == (from, to)).take(LATEST) {
             let Some(date) = self.unlocked_record(m, disk, &mut raw) else { continue };
             let (numbers, _, packed) = parts(raw.get());
             let known = receipt > 0 && numbers.as_chunks::<4>().0.contains(&receipt.to_le_bytes());
-            if known || packed == packet {
-                (there, sure) = (Some(m.id), known);
+            let fits = 2 * known as u8 + (packed == packet) as u8;
+            if fits > best {
+                (there, best) = (Some(m.id), fits);
+            }
+            if fits == 3 {
                 break;
             }
             if m.room & !WANTED == QUEUE_ROOM && packet.len() > 20 && now.unix.saturating_sub(date) < 600 && packed.get(20..) == packet.get(20..) {
@@ -2121,8 +2125,8 @@ impl Node {
             }
         }
         if let Some(id) = there {
-            if on_radio && sure {
-                self.on_radio(id, disk);
+            if on_radio && best > 1 {
+                self.on_radio(id, best == 3, disk);
             }
             return true;
         }
@@ -2188,20 +2192,21 @@ impl Node {
     }
 
     /// The radio has it. Then other tries of the same message are of no use any more. False if
-    /// the chip doesn't work, or it is gone.
-    fn on_radio(&mut self, id: u32, disk: &mut impl Disk) -> bool {
-        self.erase_tries(&[id], disk) && self.only_on_radio(id, disk)
+    /// the chip doesn't work, or it is gone. If it's exactly this packet that the radio has
+    /// confirmed, it isn't uncertain any more.
+    fn on_radio(&mut self, id: u32, exact: bool, disk: &mut impl Disk) -> bool {
+        self.erase_tries(&[id], disk) && self.only_on_radio(id, exact, disk)
     }
 
-    fn only_on_radio(&mut self, id: u32, disk: &mut impl Disk) -> bool {
+    fn only_on_radio(&mut self, id: u32, exact: bool, disk: &mut impl Disk) -> bool {
         let Some(m) = self.numbered(id).copied().filter(|m| is_locked(m.room) && m.room & DONE == 0) else { return false };
         let mut raw = Buf::new();
         if self.unlocked_record(&m, disk, &mut raw).is_none() {
             return false;
         }
         if self.radio_for(m.to, raw.get()).is_some_and(|r| self.has_an_app(r)) {
-            // With a receipt that belongs to it nothing is uncertain any more
-            self.save(disk, b'H', &[&id.to_le_bytes(), &[(m.room | ON_RADIO) & !(WANTED | UNSURE)]])
+            let less = WANTED | if exact { UNSURE } else { 0 };
+            self.save(disk, b'H', &[&id.to_le_bytes(), &[(m.room | ON_RADIO) & !less]])
         } else {
             self.erase(&m, disk)
         }

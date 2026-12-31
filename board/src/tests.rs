@@ -5114,7 +5114,7 @@ fn many_at_once_are_one_pass() {
     assert!(w.overhears(&locked(2, 1, 9, 9), 0, false));
     let id = w.n.last_id;
     w.disk.read = 0;
-    assert!(w.n.on_radio(id, &mut w.disk) && w.disk.read < 1000, "{}", w.disk.read);
+    assert!(w.n.on_radio(id, true, &mut w.disk) && w.disk.read < 1000, "{}", w.disk.read);
 }
 
 /// Half a number can be the one of another message: 0x0100_002A without its end is 42.
@@ -5316,7 +5316,22 @@ fn what_is_confirmed_is_certain() {
         assert!(w.overhears(&locked(2, 1, 2, which), 7, true));
         assert_eq!(waiting(&mut w, 1).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(3, 6)], "{tries} {fail}");
         assert_eq!(heard(&mut w, 1, 1, 9, (tries, 2), &[6, 7, 8, 9]), 0, "{tries} {fail}");
+        // And it's the one that was confirmed
+        let (id, mut out) = (waiting(&mut w, 1)[0].0, Buf::new());
+        assert!(w.n.locked(id, &mut w.disk, &mut out) && parts(out.get()).2 == locked(2, 1, 2, which));
     }
+    // His radio confirms one that isn't here. Of the two that are, one is still something else
+    let mut w = casa();
+    has_app(&mut w, 1);
+    has_app(&mut w, 2);
+    w.unreachable.insert(2);
+    for what in [0x31, 0x41] {
+        assert!(w.overhears(&locked(2, 1, 2, what), 0, false));
+    }
+    assert_eq!(heard(&mut w, 1, 1, 9, (1, 2), &[6, 7, 8, 9]), 7);
+    assert!(w.overhears(&locked(2, 1, 2, 0x51), 7, true));
+    assert_eq!(waiting(&mut w, 1).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(3, 6)]);
+    assert_eq!(heard(&mut w, 1, 1, 9, (1, 2), &[6, 7, 8, 9]), 7);
 }
 
 /// The mailbox has few places left. If not all that could be it get one, the real one may be
@@ -5648,7 +5663,7 @@ fn a_longer_try_confirms_the_shorter_ones() {
     assert_eq!(heard(&mut w, 1, 1, 9, (3, 1), &[1, 2, 3, 4]), 0);
     // One of them is on the radio already, and another one waits to be sent again
     let ids: Vec<u32> = waiting(&mut w, 2).iter().map(|m| m.0).collect();
-    assert!(w.n.on_radio(ids[0], &mut w.disk));
+    assert!(w.n.on_radio(ids[0], true, &mut w.disk));
     assert_eq!(waiting(&mut w, 2).len(), 1);
     for what in 0x44..0x46 {
         assert!(w.overhears(&locked(2, 1, 1, what), 0, false));

@@ -905,7 +905,7 @@ impl Node {
                 done += match (what, m.room & crate::DONE > 0) {
                     (SEEN, true) => self.erase(&m, disk),
                     (HAVE, false) if m.to == me => self.on_phone(&m, disk),
-                    (HAVE, false) if m.room & crate::ON_RADIO == 0 => self.only_on_radio(id, disk),
+                    (HAVE, false) if m.room & crate::ON_RADIO == 0 => self.only_on_radio(id, false, disk),
                     _ => false,
                 } as u8;
             }
