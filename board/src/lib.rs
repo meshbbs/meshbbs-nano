@@ -201,12 +201,13 @@ const ON_RADIO: u8 = 1;
 /// from one person to another, more if the other radio confirmed them, and so many for all.
 /// The oldest makes room, for all of them the oldest of those two people who have the most. So
 /// whoever makes up a lot for some doesn't push out what others wrote. After so many in an
-/// hour, only two people who have none yet get one.
+/// hour, only two people who have just a few get one, and after twice as many nobody.
 const ASKED_FOR: u8 = 2;
 const FAVOURS: usize = 20;
 const FAVOURS_ON_RADIO: usize = 100;
 const ALL_FAVOURS: usize = MESSAGES / 8;
-const FAVOURS_HOUR: u8 = 200;
+const FAVOURS_HOUR: u16 = 200;
+const A_FEW: usize = 5;
 /// In the record, after the date: the numbers of up to four receipts, or zeros, and then the
 /// packet. All of that without `MARK`, see `unmarked`, which takes one byte more.
 const RECEIPTS: usize = 16;
@@ -631,7 +632,7 @@ pub struct Node {
     log_hour: u32,
     log_count: [u8; ROOMS],
     /// The same for private messages that no app asked for.
-    favours: u8,
+    favours: u16,
     /// The channels besides #Public: which room each one has, or 0, and its key.
     channels: [(u8, [u8; 16]); CHANNELS],
     /// Fingerprints of what was deleted from channels lately, with the date, so that no app
@@ -1955,7 +1956,7 @@ impl Node {
         self.new_hour(now);
         let two = |m: &&Message| (m.room, m.from, m.to) == (room, from, to);
         let have = self.all().filter(two).count();
-        if self.favours >= FAVOURS_HOUR && have > 0 {
+        if self.favours >= FAVOURS_HOUR * 2 || (self.favours >= FAVOURS_HOUR && have >= A_FEW) {
             return false;
         }
         let any = || self.all().filter(|m| is_locked(m.room) && !is_mail(m.room));
@@ -1973,7 +1974,10 @@ impl Node {
             let most = many.iter().max().copied().unwrap_or(0);
             let crowd = || any().filter(|m| many.get(place(m)) == Some(&most));
             let same = |x: &Message| crowd().filter(|m| (m.from, m.to) == (x.from, x.to)).count();
-            crowd().max_by_key(|m| (same(m), u32::MAX - m.id))
+            let theirs = crowd().max_by_key(|m| (same(m), u32::MAX - m.id));
+            // Only from those who still have as many as these two afterwards
+            let Some(oldest) = theirs.filter(|m| same(m) > have + 1).or_else(|| self.all().find(two)) else { return false };
+            Some(oldest)
         } else {
             None
         };

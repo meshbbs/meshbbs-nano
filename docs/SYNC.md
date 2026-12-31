@@ -271,8 +271,8 @@ What a board keeps, and when it stops:
 - It can't check who made a packet, because anybody can put these two bytes in front of rubbish.
   So whatever no app asked for has a small space of its own: 20 from one person to another, 100
   that the other radio confirmed, and 512 for all (on a P1 Pro). If that is full, the oldest of
-  the two people with the most makes room. At most 200 an hour, so that a flood doesn't wear out
-  the chip. None of it counts for a mailbox. What an app asked for does, and goes out first.
+  the two people with the most makes room. After 200 in an hour only those with less than 5 get
+  one, and after 400 nobody, so that a flood doesn't wear out the chip. None of it counts for a mailbox. What an app asked for does, and goes out first.
 - A receipt that comes as a packet with a way (`PATH`) can be made up too: it only shows between
   whom it is. Whoever is near enough can make the board stop sending. With an app at the other
   end nothing is lost by that, because the message stays until that app has it.
@@ -304,7 +304,8 @@ MeshCore adds two bytes, 4 + 16 × ⌈(7 + n) / 16⌉.
 
 **0 is no promise.** It means that the board has something that fits, and nobody but the two
 radios can check a packet. So it never means "Anna has it", and the app still sends it again
-now and then, see below.
+now and then, see below. If more fits than the app says it has sent, the board keeps it all and
+answers 7 the first time.
 
 **Have** from the one who got it: my phone has it, delete it. From the one who sent it: my radio
 got a receipt, so stop sending it. The board can miss a receipt that comes another way.

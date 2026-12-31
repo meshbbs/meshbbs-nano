@@ -764,10 +764,10 @@ impl Node {
                 *free = m.id;
             }
         }
+        let sent = found.iter().filter(|id| **id > 0).count() <= tries;
         let result = if there {
             // It was sent once more, and the first one is here already. If there are more than
             // the app has sent, some are from somebody else, and nobody can tell which
-            let sent = found.iter().filter(|id| **id > 0).count() <= tries;
             for id in found.into_iter().filter(|_| sent) {
                 if let Some(m) = self.numbered(id).copied() {
                     self.erase(&m, disk);
@@ -789,9 +789,10 @@ impl Node {
                 copy(raw.b.get_mut(..crate::RECEIPTS)?, &receipts);
                 // The numbers are in the middle of the record, so once more with them
                 let done = self.save_locked(m.room | crate::ASKED_FOR, m.from, m.to, date, raw.get(), disk) && self.erase(&m, disk);
-                // It's real, so it was no favour
-                self.favours = self.favours.saturating_sub(done as u8);
-                result = if done { KEPT } else { BROKEN };
+                // It's real, so it was no favour. But if there are more than the app has sent,
+                // it had better send it once more
+                self.favours = self.favours.saturating_sub((done && sent) as u16);
+                result = if !done { BROKEN } else if sent { KEPT } else { AGAIN };
             }
             result
         };

@@ -4677,7 +4677,9 @@ fn rubbish_does_not_block_what_is_real() {
     let other = locked(2, 1, 6, 0x33);
     assert!(w.n.overheard(&other, 0, false, 0, w.now, &mut w.disk));
     (400..415).for_each(|i| made_up(&mut w, i, false));
-    assert_eq!((heard(&mut w, 1, 1, 0, (4, 4), &[10]), w.n.all().filter(|m| m.room & ASKED_FOR > 0 && is_locked(m.room)).count()), (0, 1 + TRIES));
+    assert_eq!((heard(&mut w, 1, 1, 0, (4, 4), &[10]), w.n.all().filter(|m| m.room & ASKED_FOR > 0 && is_locked(m.room)).count()), (7, 1 + TRIES));
+    // More than the app has sent. So it sends it once more, and then the board has it
+    assert_eq!(heard(&mut w, 1, 1, 0, (1, 4), &[10]), 0);
     w.unreachable.clear();
     w.passed.clear();
     w.pass(HOUR);
@@ -4703,11 +4705,14 @@ fn a_flood_hits_only_those_it_names() {
     w.unreachable.extend(1..=80);
     assert!(say(&mut w, 2, 1, 0));
     let real = w.n.last_id;
-    // As many as fit in an hour, and then only for those who have none
+    // As many as fit in an hour, and then only for those who have just a few
     let end = w.n.log_end;
     let kept = (1..2_000).filter(|i| say(&mut w, 2, 3, *i)).count();
     assert_eq!((kept, count(&w)), (FAVOURS_HOUR as usize - 1, 1 + FAVOURS));
-    assert!(w.n.log_end - end < 60_000 && say(&mut w, 1, 2, 1) && !say(&mut w, 1, 2, 2));
+    assert_eq!((0..9).filter(|i| say(&mut w, 1, 2, *i)).count(), A_FEW);
+    // And at some point nobody gets any more, whoever it is for
+    let more = (0..3_000u32).filter(|i| say(&mut w, 10 + (i / 3 % 60) as u8, 11 + (i / 3 % 59) as u8, *i)).count();
+    assert!(more <= FAVOURS_HOUR as usize && w.n.log_end - end < 120_000, "{more}");
     // For days, for one after the other, until there is no place left. What Alice wrote is
     // the oldest of all, and stays
     let mut most = 0;
@@ -4720,7 +4725,37 @@ fn a_flood_hits_only_those_it_names() {
         most = most.max(count(&w));
     }
     assert!(most == ALL_FAVOURS && w.n.numbered(real).is_some_and(|m| (m.from, m.to) == (0, 1)), "{most}");
+    // Somebody new gets a place, from those who have the most
+    w.pass(HOUR);
+    assert!(say(&mut w, 3, 1, 1) && count(&w) == ALL_FAVOURS && w.n.numbered(real).is_some_and(|m| m.from == 0));
     sound(&mut w);
+}
+
+/// If everybody has only one, the one more is what has to go.
+#[test]
+fn nobody_loses_their_only_one() {
+    let mut w = casa();
+    let first = w.n.user_count;
+    let people = 60u8;
+    for i in 0..people {
+        assert!(w.n.save(&mut w.disk, b'U', &[&[first + i, MEMBER], &[10 + i; 32], format!("p{i}").as_bytes()]));
+    }
+    w.unreachable.extend(1..=80);
+    let mut pairs = (0..people).flat_map(|a| (0..people).filter(move |b| *b != a).map(move |b| (10 + a, 10 + b)));
+    let mut say = |w: &mut World| {
+        let (to, from) = pairs.next().unwrap();
+        w.n.overheard(&locked(to, from, 3, 0), 0, false, 0, w.now, &mut w.disk)
+    };
+    for i in 0..ALL_FAVOURS {
+        if i % 150 == 0 {
+            w.pass(HOUR);
+        }
+        assert!(say(&mut w), "{i}");
+    }
+    let had: Vec<u32> = w.n.all().filter(|m| is_locked(m.room)).map(|m| m.id).collect();
+    w.pass(HOUR);
+    assert!((0..20).all(|_| !say(&mut w)));
+    assert_eq!(w.n.all().filter(|m| is_locked(m.room)).map(|m| m.id).collect::<Vec<_>>(), had);
 }
 
 /// One that no radio ever confirms doesn't keep the others waiting.
@@ -4775,7 +4810,7 @@ fn a_full_mailbox_takes_no_locked_message() {
     for i in 0..8 {
         assert!(w.n.overheard(&locked(2, 1, 1, i), 0, false, 0, w.now, &mut w.disk));
     }
-    assert_eq!((heard(&mut w, 1, 1, 0, (4, 1), &[5_000]), w.n.mails_to(1)), (0, most));
+    assert_eq!((heard(&mut w, 1, 1, 0, (8, 1), &[5_000]), w.n.mails_to(1)), (0, most));
 }
 
 /// Bytes from the air must not look like records of the log. Somebody could hide "I'm sysop"
