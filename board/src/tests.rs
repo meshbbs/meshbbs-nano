@@ -16,6 +16,8 @@ struct Mem {
     read: usize,
     /// The write that fails, counted from now. The next one works again.
     fail: usize,
+    /// The same for reading, which then stops after so many bytes.
+    stop: (usize, usize),
 }
 
 /// A small chip that behaves like a real one, and complains if misused.
@@ -101,6 +103,12 @@ impl Mem {
 impl Disk for Mem {
     fn read(&mut self, at: u32, buf: &mut [u8]) -> usize {
         self.read += buf.len();
+        self.stop.0 = self.stop.0.saturating_sub(1);
+        if self.stop.0 == 1 {
+            let n = self.stop.1.min(buf.len());
+            self.stop = (0, 0);
+            return self.read(at, &mut buf[..n]);
+        }
         if let Some(f) = &mut self.flash {
             return f.read(at, buf);
         }
@@ -5071,7 +5079,7 @@ fn many_at_once_are_one_pass() {
         raw[RECEIPTS + 1..].copy_from_slice(&locked(2, 1, 2, i as u8));
         assert!(w.n.save_locked(QUEUE_ROOM | ASKED_FOR | ON_RADIO, 0, 1, w.now.unix, &raw, &mut w.disk));
         let m = *w.n.numbered(w.n.last_id).unwrap();
-        assert_eq!(first_receipt(&m, &mut w.disk), receipt(i / 2));
+        assert_eq!(first_receipt(&m, &mut w.disk), Some(receipt(i / 2)));
     }
     let first = w.n.last_id + 1 - many;
     let all = |w: &World| w.n.all().filter(|m| is_locked(m.room)).map(|m| (m.id - first, m.room & DONE > 0)).collect::<Vec<_>>();
@@ -5084,13 +5092,78 @@ fn many_at_once_are_one_pass() {
     let left = all(&w);
     assert_eq!(left[..15], [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 25, 26, 28].map(|i| (i, true)));
     assert_eq!((left[15], left.len()), ((30, false), many as usize - 15));
-    // So many and no more, and the answer says that
+    // More than fit in one pass
     let ids: Vec<u32> = (0..40).map(|i| 30 + 2 * i).collect();
-    assert_eq!(asks(&mut w, 2, &q(&ids), 156).take(2), [11, 32]);
+    assert_eq!(asks(&mut w, 2, &q(&ids), 156).take(2), [11, 40]);
     // The same from Alice, whose radio got the receipts
-    let ids: Vec<u32> = (0..5).map(|i| 95 + 2 * i).collect();
+    let ids: Vec<u32> = (0..5).map(|i| 115 + 2 * i).collect();
     let before = all(&w).len();
     assert_eq!((asks(&mut w, 1, &q(&ids), 156).take(2), all(&w).len()), (vec![11, 0], before - 5), "they are on the radio already");
+    // And she has seen those that are on his phone, all in one question
+    let ids: Vec<u32> = all(&w).iter().filter(|m| m.1).map(|m| m.0).collect();
+    let q = [&[14, ids.len() as u8][..], &ids.iter().flat_map(|i| var(first + i)).collect::<Vec<_>>()].concat();
+    let most = MOST_DONE.min(55);
+    assert_eq!((ids.len(), asks(&mut w, 1, &q, 156).take(2)), (most, vec![14, most as u8]));
+    assert!(all(&w).iter().all(|m| !m.1));
+    // Whatever Alice didn't ask about costs nothing here
+    assert!(w.overhears(&locked(2, 1, 9, 9), 0, false));
+    let id = w.n.last_id;
+    w.disk.read = 0;
+    assert!(w.n.on_radio(id, &mut w.disk) && w.disk.read < 1000, "{}", w.disk.read);
+}
+
+/// Half a number can be the one of another message: 0x0100_002A without its end is 42.
+#[test]
+fn half_a_number_deletes_nothing() {
+    let mut stopped = 0;
+    for (nth, bytes) in (1..40).flat_map(|n| (0..24).map(move |b| (n, b))) {
+        let mut w = casa();
+        has_app(&mut w, 1);
+        has_app(&mut w, 2);
+        w.unreachable.insert(2);
+        for (what, number) in [(0x31, 42), (0x41, 0x0100_002A), (0x51, 0x0100_002A)] {
+            assert!(w.overhears(&locked(2, 1, 1 + (what >> 5) as usize, what), 0, false));
+            assert_eq!(heard(&mut w, 1, 1, 9, (1, 1 + (what >> 5)), &[number, 7, 8, 9]), 0);
+        }
+        let all = |w: &mut World| waiting(w, 2).iter().map(|m| (m.0, m.4)).collect::<Vec<_>>();
+        let before = all(&mut w);
+        assert_eq!(before.iter().map(|m| m.1).collect::<Vec<_>>(), [0x0100_002A, 0x0100_002A, 42]);
+        w.disk.stop = (nth + 1, bytes);
+        let done = asks(&mut w, 2, &[&[11, 1][..], &var(before[0].0)].concat(), 156).take(2)[1];
+        stopped += (done == 0) as u32;
+        w.disk.stop = (0, 0);
+        let left = all(&mut w);
+        assert!(left.contains(&before[2]), "{nth} {bytes}");
+        assert!(done == 0 || left.len() == 1, "{nth} {bytes} {left:?}");
+    }
+    assert!(stopped > 20, "{stopped}");
+    // The radio doesn't get half a packet either
+    let mut w = casa();
+    assert!(w.overhears(&locked(2, 1, 4, 0x31), 9, false));
+    let (id, mut whole, mut out) = (w.n.last_id, Buf::new(), Buf::new());
+    assert!(w.n.locked(id, &mut w.disk, &mut whole));
+    for bytes in 0..90 {
+        w.disk.stop = (2, bytes);
+        assert!(!w.n.locked(id, &mut w.disk, &mut out), "{bytes}");
+    }
+    assert!(w.n.locked(id, &mut w.disk, &mut out) && out.get() == whole.get());
+}
+
+/// 0 means that nobody knows the number, also if an app says so.
+#[test]
+fn zero_is_no_number() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    has_app(&mut w, 2);
+    w.unreachable.insert(2);
+    for blocks in [1, 2] {
+        assert!(w.overhears(&locked(2, 1, blocks as usize, 0x31), 0, false));
+        assert_eq!(heard(&mut w, 1, 1, 9, (1, blocks), &[0, 7, 8, 9]), 0);
+    }
+    let all = waiting(&mut w, 2);
+    assert_eq!(all.len(), 2);
+    assert_eq!(asks(&mut w, 2, &[&[11, 1][..], &var(all[0].0)].concat(), 156).take(2), [11, 1]);
+    assert_eq!(waiting(&mut w, 2), all[1..]);
 }
 
 /// The power fails while the other try goes. The board only says that all is done if it is.

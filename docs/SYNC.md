@@ -295,7 +295,7 @@ Queue. Nobody else hears about it.
 | 2 | **Missing**: 200 `u8`, 0 `u8`, up to `var` or 0 | more `u8`, then what waits for me and from me, the newest first |
 | 2 | **Missing**: 200 `u8`, 8 `u8`, 0 `u8`, how many `u8`, numbers `u32` each | 0 `u8`. The board sends these to my radio again |
 | 10 | **Hand in**: 200 `u8`, to whom `u8`, seconds since the first try `u16`, seconds since the last try `u16`, how many tries that were `u8`, length of the packet `u8`, how many receipts `u8` (1 to 4), receipts `u32` each | result `u8`: 0 the board has it, 7 send it again |
-| 11 | **Have**: how many `u8` (at most 32), numbers `var` each | for how many of them that changed something `u8`. If that is less than it should be, ask for the queue |
+| 11 | **Have**: how many `u8`, numbers `var` each | for how many of them that changed something `u8`. If that is less than it should be, ask for the queue |
 | 13 | **Radios**: account `u8` | how many `u8`, and their keys, 32 bytes each. The one whose app asked the board last comes first. As many as fit: 4, or 2 if the question came by flood |
 | 14 | **Seen**: how many `u8`, numbers `var` each | the same as for Have |
 
@@ -364,7 +364,8 @@ What an app does:
    for Anna". For 7, send it once more by flood and ask again, but only once: after a second
    7 the next try is due hours later, as below. If a receipt comes later, tell the board with
    Have.
-3. **When it syncs,** ask for the queue if Hello lists it. Whatever is in there for me and in the
+3. **When it syncs,** ask for the queue if Hello lists it. If it is long and the board says "later",
+   go on afterwards where that was, not from the top, or the end never comes. Whatever is in there for me and in the
    phone too goes into Have. Everything else for me: ask for it with 8, also if no radio has
    confirmed it. It comes from the radio like any message. If the sender isn't among the contacts,
    add them first (Radios). Each question makes the board send, so at most once an hour for the
@@ -377,7 +378,10 @@ What an app does:
 6. **Sort** by the date inside the message, and never show the same sender, date and text twice.
    If the receipt is 0, compare sender, time and length. If it isn't 0, **only the receipt counts**:
    never say Have because time and length fit, since somebody near can make up a receipt for
-   another message. If in doubt, ask for it again.
+   another message. It can also be the one of **another message**: a receipt doesn't say whose it
+   is, and if the board missed the packet it belongs to, it takes it for the one it heard. So check
+   the length too, and if it doesn't fit, treat the receipt as 0. If in doubt, ask for it again, but
+   not for ever: a radio ignores a packet that it heard already.
 7. The other radio needs mine as a contact, and the other way round: Radios has the keys. A
    message is locked for one radio, so send to the one that was used last.
 

@@ -234,7 +234,7 @@ const LOCKED: usize = 11;
 const LOCK: usize = 255 - LOCKED - 1;
 /// As many tries of one message as an app can ask for at once.
 const TRIES: usize = 8;
-/// So many messages in one Have.
+/// So many messages of one Have in one pass.
 const AT_ONCE: usize = 32;
 /// Among so many of the latest between two people the board looks for the same one.
 const LATEST: usize = 3 * TRIES;
@@ -469,13 +469,16 @@ fn parts(raw: &[u8]) -> (&[u8], &[u8], &[u8]) {
 }
 
 /// The first number in there, by which the board knows a message that the app of the sender asked
-/// about, or 0. Without reading all of it.
-fn first_receipt(m: &Message, disk: &mut impl Disk) -> u32 {
+/// about, or 0. Without reading all of it. None if the chip didn't give all that was asked for:
+/// half a number could be the one of another message.
+fn first_receipt(m: &Message, disk: &mut impl Disk) -> Option<u32> {
     let mut rec = [0u8; 3 + LOCKED + 5];
-    disk.read(m.at, &mut rec);
+    if disk.read(m.at, &mut rec) < rec.len() {
+        return None;
+    }
     let (head, coded) = rec.split_at(3 + LOCKED);
     if u32at(head, 3) != m.id {
-        return 0;
+        return Some(0);
     }
     // The same as in `marked`
     let mut left = (!byte(coded, 0)).wrapping_sub(1);
@@ -483,7 +486,7 @@ fn first_receipt(m: &Message, disk: &mut impl Disk) -> u32 {
     for (to, from) in number.iter_mut().zip(coded.iter().skip(1)) {
         (*to, left) = if left == 0 { (MARK, (!*from).wrapping_sub(1)) } else { (*from, left - 1) };
     }
-    u32::from_le_bytes(number)
+    Some(u32::from_le_bytes(number))
 }
 
 /// Whether two lists of receipts have one in common. 0 means that nobody knows it.
@@ -2068,8 +2071,8 @@ impl Node {
     /// What is in the record of a locked message: its date, and in `raw` what `parts` is for.
     fn unlocked_record(&self, m: &Message, disk: &mut impl Disk, raw: &mut Buf<{ LOCK + 1 }>) -> Option<u32> {
         let mut rec = [0u8; 260];
-        disk.read(m.at, &mut rec);
-        let body = rec.get(3..).and_then(|b| b.get(..m.len as usize)).filter(|b| is_locked(m.room) && u32at(b, 0) == m.id)?;
+        let there = disk.read(m.at, &mut rec) >= 3 + m.len as usize;
+        let body = rec.get(3..).and_then(|b| b.get(..m.len as usize)).filter(|b| there && is_locked(m.room) && u32at(b, 0) == m.id)?;
         marked(body.get(LOCKED..)?, raw).then(|| u32at(body, 7))
     }
 
@@ -2198,23 +2201,31 @@ impl Node {
     /// The other tries of these messages go, as far as the app of the sender said which they are:
     /// anybody near can make up a receipt. Of those that are in the list themselves the first one
     /// stays. All at once, because hundreds can wait, and the radio hears nothing meanwhile. False
-    /// if the chip doesn't work.
+    /// if the chip doesn't work. By itself, because the stack is small.
+    #[inline(never)]
     fn erase_tries(&mut self, ids: &[u32], disk: &mut impl Disk) -> bool {
         let named = |m: &Message| is_locked(m.room) && m.room & ASKED_FOR > 0;
-        let mut these = [(0, (0, 0), 0); AT_ONCE];
-        for (this, id) in these.iter_mut().zip(ids) {
-            if let Some(m) = self.numbered(*id).copied().filter(named) {
-                *this = (m.id, (m.from, m.to), first_receipt(&m, disk));
+        let (mut these, mut count) = ([(0, (0, 0), 0); AT_ONCE], 0);
+        for id in ids {
+            let Some(m) = self.numbered(*id).copied().filter(named) else { continue };
+            let Some(number) = first_receipt(&m, disk) else { return false };
+            if let Some(this) = these.get_mut(count).filter(|_| number > 0) {
+                *this = (m.id, (m.from, m.to), number);
+                count += 1;
             }
+        }
+        let these = these.get(..count).unwrap_or(&[]);
+        if these.is_empty() {
+            return true;
         }
         let mut fine = true;
         for n in 0..self.message_count as usize {
             let Some(x) = self.messages.get(n).copied().filter(named) else { continue };
-            if these.iter().all(|t| t.2 == 0 || t.1 != (x.from, x.to)) {
+            if these.iter().all(|t| t.1 != (x.from, x.to)) {
                 continue;
             }
-            let number = first_receipt(&x, disk);
-            if these.iter().find(|t| t.2 == number && t.1 == (x.from, x.to)).is_some_and(|t| number > 0 && t.0 != x.id) {
+            let Some(number) = first_receipt(&x, disk) else { return false };
+            if these.iter().find(|t| t.2 == number && t.1 == (x.from, x.to)).is_some_and(|t| t.0 != x.id) {
                 fine &= self.erase(&x, disk);
             }
         }

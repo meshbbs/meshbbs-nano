@@ -243,13 +243,20 @@ int main() {
   ask("App: what is waiting, after a holiday", 3, waits, 4);
   uint8_t have[156] = {11}; uint32_t n = 2, id = 0;
   auto number = [](const uint8_t*& p) { uint32_t v = 0, s = 0; do { v |= (*p & 127u) << s; s += 7; } while (*p++ & 128); return v; };
-  for (const uint8_t* p = bbs_output() + 2; have[1] < 10; have[1]++) {
-    uint32_t step = number(p); id = id ? id - step : step;
-    p += 3; number(p); p += 5;
-    uint32_t v = id; do { have[n++] = (v & 127) | (v > 127) << 7; v >>= 7; } while (v);
+  // Only those from just now. If the mailbox was full before, there are none
+  if (waiting >= 10) {
+    for (const uint8_t* p = bbs_output() + 2; have[1] < 10;) {
+      uint32_t step = number(p); id = id ? id - step : step;
+      p += 3; number(p); p++;
+      uint32_t receipt; memcpy(&receipt, p, 4); p += 4;
+      if (receipt < 70000 || receipt >= 70700) { say("NOT ONE OF THEM: %u\n", (unsigned)receipt); break; }
+      uint32_t v = id; do { have[n++] = (v & 127) | (v > 127) << 7; v >>= 7; } while (v);
+      have[1]++;
+    }
+    ask("App: ten of them are on the phone", 3, have, n);
+    if (bbs_output()[1] != 10) say("ONLY %u ON THE PHONE\n", (unsigned)bbs_output()[1]);
   }
-  ask("App: ten of them are on the phone", 3, have, n);
-  say("of %u waiting, %u are on the phone\n", (unsigned)waiting, (unsigned)bbs_output()[1]);
+  say("%u were waiting after the holiday\n", (unsigned)waiting);
   reachable = true;
   while (bbs_sweep());   // which happened long ago
   bbs_tidy();

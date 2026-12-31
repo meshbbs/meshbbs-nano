@@ -854,23 +854,27 @@ impl Node {
     /// that it knows what is on the other phone is a question of its own.
     fn have(&mut self, u: u8, mut q: Reader, what: u8, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (count, me) = (q.u8()?, self.main(u));
-        let (mut ids, mut done) = ([0; crate::AT_ONCE], 0);
-        for (id, _) in ids.iter_mut().zip(0..count) {
-            *id = q.var()?;
-            if self.numbered(*id).is_none_or(|m| !self.is_waiting(m, me)) {
-                *id = 0;
+        let (mut left, mut done) = (count as usize, 0);
+        while left > 0 {
+            let mut ids = [0; crate::AT_ONCE];
+            for id in ids.iter_mut().take(left) {
+                *id = q.var()?;
+                if self.numbered(*id).is_none_or(|m| !self.is_waiting(m, me)) {
+                    *id = 0;
+                }
             }
-        }
-        // If that doesn't work, the app says all of it again
-        let fine = what == SEEN || self.erase_tries(&ids, disk);
-        for id in ids.into_iter().filter(|id| fine && *id > 0) {
-            let Some(m) = self.numbered(id).copied().filter(|m| self.is_waiting(m, me)) else { continue };
-            done += match (what, m.room & crate::DONE > 0) {
-                (SEEN, true) => self.erase(&m, disk),
-                (HAVE, false) if m.to == me => self.on_phone(&m, disk),
-                (HAVE, false) if m.room & crate::ON_RADIO == 0 => self.only_on_radio(id, disk),
-                _ => false,
-            } as u8;
+            left = left.saturating_sub(crate::AT_ONCE);
+            // If that doesn't work, the app says all of it again
+            let fine = what == SEEN || self.erase_tries(&ids, disk);
+            for id in ids.into_iter().filter(|id| fine && *id > 0) {
+                let Some(m) = self.numbered(id).copied().filter(|m| self.is_waiting(m, me)) else { continue };
+                done += match (what, m.room & crate::DONE > 0) {
+                    (SEEN, true) => self.erase(&m, disk),
+                    (HAVE, false) if m.to == me => self.on_phone(&m, disk),
+                    (HAVE, false) if m.room & crate::ON_RADIO == 0 => self.only_on_radio(id, disk),
+                    _ => false,
+                } as u8;
+            }
         }
         out.put(&[what, done]);
         Some(())
