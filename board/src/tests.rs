@@ -5246,6 +5246,83 @@ fn more_than_there_are_places_for() {
     }
 }
 
+/// The mailbox has few places left. If not all that could be it get one, the real one may be
+/// without. But what is left from an interrupted question doesn't matter.
+#[test]
+fn the_last_places() {
+    let nearly_full = |free: usize| {
+        let mut w = casa();
+        w.unreachable.insert(2);
+        let mut raw = [0u8; RECEIPTS + 1 + 20];
+        raw[RECEIPTS + 1..].copy_from_slice(&locked(2, 1, 2, 0x99)[..20]);
+        while w.n.mail_full(0, 1).is_none() {
+            raw[..4].copy_from_slice(&(w.n.last_id + 1000).to_le_bytes());
+            assert!(w.n.save_locked(QUEUE_ROOM | ASKED_FOR, 0, 1, w.now.unix - 9000, &raw, &mut w.disk));
+        }
+        for _ in 0..free {
+            let m = *w.n.all().find(|m| is_locked(m.room)).unwrap();
+            assert!(w.n.erase(&m, &mut w.disk));
+        }
+        for what in [0x31, 0x41] {
+            assert!(w.overhears(&locked(2, 1, 1, what), 0, false));
+        }
+        w
+    };
+    for (free, result) in [(0, 2), (1, 2), (2, 0)] {
+        assert_eq!(heard(&mut nearly_full(free), 1, 1, 9, (2, 1), &[6, 7, 8, 9]), result, "{free}");
+    }
+    let mut one = 0;
+    for stop in 0..2 * MAILBOX.min(MAILS / 2) + 20 {
+        let mut w = nearly_full(2);
+        w.disk.stop = (stop + 1, 0);
+        heard(&mut w, 1, 1, 9, (1, 1), &[6, 7, 8, 9]);
+        w.disk.stop = (0, 0);
+        let named = |w: &World| w.n.all().filter(|m| m.room & UNSURE > 0).count();
+        if named(&w) == 1 {
+            one += 1;
+            assert!(w.overhears(&locked(2, 1, 1, 0x51), 0, false));
+            assert_eq!((heard(&mut w, 1, 1, 9, (1, 1), &[6, 7, 8, 9]), named(&w)), (0, 1), "{stop}");
+        }
+    }
+    assert!(one > 0);
+}
+
+/// More than there are places for, and the chip stops after some of them have one. Then two more come. None of them
+/// is certain, so the first ones still get the places.
+#[test]
+fn the_first_ones_keep_their_places() {
+    let mut some = 0;
+    for stop in 12..60 {
+        let mut w = casa();
+        w.unreachable.insert(2);
+        let packet = |i: u8| {
+            let mut p = locked(2, 1, 1, 0x11);
+            p[10] = i;
+            p
+        };
+        for i in 0..11 {
+            assert!(w.overhears(&packet(i), 0, false));
+        }
+        w.disk.stop = (stop + 1, 0);
+        heard(&mut w, 1, 1, 9, (1, 1), &[6, 7, 8, 9]);
+        w.disk.stop = (0, 0);
+        some += (1..8).contains(&waiting(&mut w, 1).iter().filter(|m| m.4 == 6).count()) as u8;
+        for i in 11..13 {
+            assert!(w.overhears(&packet(i), 0, false));
+        }
+        assert_eq!(heard(&mut w, 1, 1, 9, (1, 1), &[6, 7, 8, 9]), 7);
+        let mut out = Buf::new();
+        let mut named: Vec<u8> = vec![];
+        for id in waiting(&mut w, 1).iter().filter(|m| m.4 == 6).map(|m| m.0) {
+            assert!(w.n.locked(id, &mut w.disk, &mut out));
+            named.push(parts(out.get()).2[10]);
+        }
+        named.sort();
+        assert_eq!(named, [0, 1, 2, 3, 4, 5, 6, 7], "{stop}");
+    }
+    assert!(some >= 5, "{some}");
+}
+
 /// Nobody answered for the first round, so the app asks for both after the second one. What is
 /// uncertain about the first one says nothing about the second one.
 #[test]

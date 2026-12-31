@@ -763,8 +763,9 @@ impl Node {
         let mut raw = Buf::new();
         // Those that could be it, those that are known to be, and whether one is from this time
         let (mut found, mut known, mut there, mut done) = ([0u32; crate::TRIES], [0u32; crate::TRIES], false, false);
-        // The latest one that is uncertain, and how many came since, also if there is no room here
-        let (mut doubt, mut since) = (0, 0);
+        // The latest one that is uncertain, and what came since. How many that is counts too if
+        // there is no room here
+        let (mut doubt, mut fresh, mut since) = (0, [0u32; crate::TRIES], 0);
         for m in self.all().filter(|m| crate::is_locked(m.room) && (m.from, m.to) == (me, to)) {
             let Some(date) = self.read_record(m, disk, &mut raw) else {
                 // That could be the one, so nobody can say it's one of the others
@@ -786,17 +787,15 @@ impl Node {
                 // Asked already, but the answer got lost. If that was "send it again", it still is
                 there |= now && m.room & crate::UNSURE == 0;
                 if now && m.room & crate::UNSURE > 0 {
-                    (doubt, since) = (m.id, 0);
+                    (doubt, fresh, since) = (m.id, [0; crate::TRIES], 0);
                 }
                 &mut known
             } else if now && (number == [0; 4] || receipts.as_chunks::<4>().0.iter().any(|r| r == number)) {
-                // If the board knows the number of a receipt, that has to be one of them. What came
-                // since is more important than what is left from before
-                since += 1;
-                if found.iter().all(|id| *id > 0) && found.first().is_some_and(|id| *id < doubt) {
-                    found.rotate_left(1);
-                    found.iter_mut().rev().take(1).for_each(|id| *id = 0);
+                // If the board knows the number of a receipt, that has to be one of them
+                if let Some(free) = fresh.get_mut(since) {
+                    *free = m.id;
                 }
+                since += 1;
                 &mut found
             } else {
                 continue;
@@ -805,7 +804,7 @@ impl Node {
                 *free = m.id;
             }
         }
-        let (new, mut old) = (found.iter().filter(|id| **id > 0).count(), known.iter().filter(|id| **id > 0).count());
+        let mut old = known.iter().filter(|id| **id > 0).count();
         let result = if to == me || !self.is_member(to) || self.main(to) != to {
             NOWHERE
         } else if done {
@@ -818,7 +817,9 @@ impl Node {
             // Those stay uncertain, and say nothing about what came since
             let few = since <= tries;
             let mut result = if there { KEPT } else { AGAIN };
-            for id in found.into_iter().take(new) {
+            // Those that are certain come first, and then the first ones first
+            let certain = if few { fresh } else { [0; crate::TRIES] };
+            for id in certain.into_iter().chain(found).filter(|id| *id > 0) {
                 let sure = few && id > doubt;
                 let Some(m) = self.numbered(id).copied() else { continue };
                 let Some(date) = self.read_record(&m, disk, &mut raw) else {
@@ -834,10 +835,12 @@ impl Node {
                 // So many for one message. Then the oldest makes room, once the new one is there
                 let oldest = known.iter_mut().find(|id| **id > 0).filter(|_| old >= crate::TRIES);
                 if oldest.is_some() && !sure {
-                    continue;
+                    break;
                 }
                 if oldest.is_none() && self.mail_full(me, to).is_some() {
-                    result = if there { KEPT } else { FULL };
+                    // If not all that are certain have a place, the real one may be without. The
+                    // others don't matter
+                    result = if there || (!sure && result == KEPT) { KEPT } else { FULL };
                     break;
                 }
                 copy(raw.b.get_mut(..crate::RECEIPTS)?, &receipts);
