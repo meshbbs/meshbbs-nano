@@ -378,7 +378,10 @@ What an app does:
    an hour. The other app can't recognize the message without them, see 6. If it's too late for
    that, and no 4 comes, send the message once more as in 5, a few times at most.
 5. **State 8** on something that I sent: send it once more as a new packet, with the same date and
-   text and the next number of the try, from 4 on. At most once an hour because of that.
+   text and the next number of the try, from 4 on. At most once an hour because of that. **The app
+   has to remember the 8 until the message really went out again,** also if the board doesn't show
+   it any more: a receipt for the old packet clears it there. A radio that is full can confirm a
+   message without keeping it for the phone, and then only the new try gets it there.
 6. **Sort** by the date inside the message, and never show the same sender, date and text twice.
    **Only the receipt says that a message is here.** Never say Have because sender, time and length
    fit: "OK" and "yes" are equally long. The board would delete one that never came, and the sender
@@ -388,7 +391,9 @@ What an app does:
    length too, and if it doesn't fit, treat the receipt as 0.
    **With receipt 0 never say Have, only ask for it,** and not for ever: a radio ignores a packet that
    it heard already, and each time costs airtime. Three times at most, and only once, after 6 hours,
-   if something from the same sender with that length came within 2 minutes of it.
+   if something from the same sender with that length came within 2 minutes of it. In that case look
+   at the queue after 20 minutes, without asking for the message: by then the app of the sender has
+   usually named the receipt, and "delivered" doesn't take 6 hours.
 7. **Leave 20 seconds between messages that go out again by themselves.** If there are two within 15
    seconds, the board can't tell which of them a receipt is for.
 8. The other radio needs mine as a contact, and the other way round: Radios has the keys. A
