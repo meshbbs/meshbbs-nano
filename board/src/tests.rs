@@ -5097,6 +5097,12 @@ fn each_radio_has_an_app_of_its_own() {
     x.pass(HOUR);
     x.dm(5, "PING");
     assert_eq!(first(&mut x), 2);
+    // Whoever gets the place of a radio that left didn't ask anything yet
+    asks(&mut x, 5, &[1, 0, 1], 156);
+    assert_eq!(first(&mut x), 5);
+    let place = x.n.users.iter().position(|u| u.key == [5; 32]).unwrap() as u8;
+    assert!(x.dm(5, "UNLINK").contains("Done"));
+    assert!(x.n.save(&mut x.disk, b'A', &[&[place, 1], &[6; 32], &[0; 8]]) && x.n.users[1].last == 0);
     for who in [5, 2, 5, 2] {
         asks(&mut w, who, &[1, 0, 1], 156);
         let end = w.n.log_end;
@@ -5269,7 +5275,7 @@ fn waiting_works_for_months() {
         n.boot(&mut w.disk, 7);
         n.hall = true;
         n.now(start);
-        for (locked, minutes) in [(false, 60), (true, 240), (false, 1), (true, 136)] {
+        for (locked, minutes) in [(true, 136), (false, 60), (true, 240), (false, 1)] {
             n.wait(1, locked, 20, minutes);
             assert!(n.waits(1, locked) && !n.waits(1, !locked) && n.failures(1, locked) == 15 && n.failures(1, !locked) == 0);
             let at = n.minute;
@@ -5280,6 +5286,13 @@ fn waiting_works_for_months() {
             assert!(!n.waits(1, locked), "{start} {minutes}");
             n.lives(1);
             assert_eq!((n.failures(1, locked), n.failures(1, !locked)), (0, 0));
+            // Nobody calls the board for a while
+            for gap in [300, 33_000, 65_600] {
+                n.wait(1, locked, 1, minutes);
+                n.now(n.minute + gap);
+                assert!(!n.waits(1, locked), "{gap}");
+            }
+            n.lives(1);
         }
     }
 }

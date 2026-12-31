@@ -904,6 +904,11 @@ impl Node {
             b'A' if LINKS && self.users.get(y as usize).is_some_and(|a| a.of == 0 && !a.is(GONE)) => {
                 let key = key_at(b, 2);
                 self.disown(x);
+                // Another radio had this place before, and that one asked last
+                let other = self.users.get(x as usize).is_some_and(|u| u.key != key);
+                if let Some(a) = self.users.get_mut(y as usize).filter(|a| other && a.last == x.saturating_add(1)) {
+                    a.last = 0;
+                }
                 if let Some(u) = self.users.get_mut(x as usize).filter(|_| x != y && x < HEARD) {
                     let (sent, wrote) = if u.key == key { (u.sent, u.wrote) } else { (0, 0) };
                     (u.key, u.name, u.level, u.was, u.of) = (key, [0; 12], BANNED, BANNED, y + 1);
@@ -1466,6 +1471,8 @@ impl Node {
         self.air_at += gained * refill;
         let minute = (now.ms / 60_000) as u32;
         if minute != self.minute {
+            // Nobody waits longer than that, so after a long sleep all of them are due
+            let slept = minute.wrapping_sub(self.minute) > RETRY_LATER;
             self.minute = minute;
             self.calls = [0; USERS + 1];
             self.asked = [0; USERS];
@@ -1473,7 +1480,7 @@ impl Node {
                 self.welcomes = 0;
             }
             // Time to try somebody again who wasn't there
-            let due = |r: &u16| *r > 0 && (minute as u16).wrapping_sub(*r) < 0x8000;
+            let due = |r: &u16| *r > 0 && (slept || (minute as u16).wrapping_sub(*r) < 0x8000);
             for r in self.retry.iter_mut().flatten().filter(|r| due(r)) {
                 *r = 0;
                 self.fresh = true;
