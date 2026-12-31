@@ -5246,6 +5246,49 @@ fn more_than_there_are_places_for() {
     }
 }
 
+/// However it is interrupted, and whatever comes in between: never more than eight for one message,
+/// and no packet twice.
+#[test]
+fn eight_places_and_nothing_twice() {
+    let packet = |i: u8| {
+        let mut p = locked(2, 1, 1, 0x11);
+        p[10] = i;
+        p
+    };
+    for (first, since, tries) in [(8, 0, 1), (9, 8, 8), (9, 8, 1), (10, 3, 3), (3, 8, 8)] {
+        for (fail, time) in (0..60).flat_map(|f| [(f, [0, 60]), (f, [60, 0])]) {
+            let mut w = casa();
+            w.unreachable.insert(2);
+            // Long before the others, so it only matters if the app asks about a longer time
+            assert!(w.overhears(&packet(99), 0, false));
+            w.now.unix += 30;
+            for i in 0..first {
+                assert!(w.overhears(&packet(i), 0, false));
+            }
+            w.disk.fail = fail;
+            heard(&mut w, 1, 1, 0, (1, 1), &[6, 7, 8, 9]);
+            for i in first..first + since {
+                w.overhears(&packet(i), 0, false);
+            }
+            w.disk.fail = 0;
+            for ago in time {
+                heard(&mut w, 1, 1, ago, (tries, 1), &[6, 7, 8, 9]);
+                let (mut all, mut out, mut named) = (vec![], Buf::new(), 0);
+                for m in waiting(&mut w, 1) {
+                    assert!(w.n.locked(m.0, &mut w.disk, &mut out));
+                    all.push(parts(out.get()).2[10]);
+                    named += (m.4 == 6) as usize;
+                }
+                assert!(named <= TRIES, "{first} {since} {fail} {ago}: {named}");
+                let many = all.len();
+                all.sort();
+                all.dedup();
+                assert_eq!(all.len(), many, "{first} {since} {fail} {ago}");
+            }
+        }
+    }
+}
+
 /// The mailbox has few places left. If not all that could be it get one, the real one may be
 /// without. But what is left from an interrupted question doesn't matter.
 #[test]

@@ -832,10 +832,12 @@ impl Node {
                     self.erase(&m, disk);
                     continue;
                 }
-                // So many for one message. Then the oldest makes room, once the new one is there
-                let oldest = known.iter_mut().find(|id| **id > 0).filter(|_| old >= crate::TRIES);
-                if oldest.is_some() && !sure {
-                    break;
+                // So many for one message. Then the oldest makes room, once the new one is there.
+                // Without room this goes on nevertheless, because of twins
+                let full = old >= crate::TRIES;
+                let oldest = known.iter_mut().find(|id| **id > 0).filter(|_| full);
+                if full && (!sure || oldest.is_none()) {
+                    continue;
                 }
                 if oldest.is_none() && self.mail_full(me, to).is_some() {
                     // If not all that are certain have a place, the real one may be without. The
