@@ -5095,6 +5095,11 @@ fn many_at_once_are_one_pass() {
     // More than fit in one pass
     let ids: Vec<u32> = (0..40).map(|i| 30 + 2 * i).collect();
     assert_eq!(asks(&mut w, 2, &q(&ids), 156).take(2), [11, 40]);
+    // Cut off after more than one pass: nothing happens
+    let ids: Vec<u32> = (0..33).map(|i| 115 + i).collect();
+    let (mut cut, before) = (q(&ids), all(&w));
+    cut.pop();
+    assert_eq!((asks(&mut w, 2, &cut, 156).take(1), all(&w)), (vec![255], before));
     // The same from Alice, whose radio got the receipts
     let ids: Vec<u32> = (0..5).map(|i| 115 + 2 * i).collect();
     let before = all(&w).len();
@@ -5147,6 +5152,70 @@ fn half_a_number_deletes_nothing() {
         assert!(!w.n.locked(id, &mut w.disk, &mut out), "{bytes}");
     }
     assert!(w.n.locked(id, &mut w.disk, &mut out) && out.get() == whole.get());
+}
+
+/// The chip can't be read for a moment, at any moment of "did you hear it?"
+#[test]
+fn did_you_hear_it_if_the_chip_stops() {
+    let mut answers = std::collections::BTreeMap::new();
+    let mut start = casa();
+    has_app(&mut start, 1);
+    has_app(&mut start, 2);
+    start.unreachable.insert(2);
+    for what in [0x31, 0x41] {
+        assert!(start.overhears(&locked(2, 1, 1, what), 0, false));
+    }
+    let data = start.disk.data.clone();
+    let mut w = start;
+    for (tries, nth, bytes) in (1..3).flat_map(|t| (1..12).flat_map(move |n| (0..80).step_by(3).map(move |b| (t, n, b)))) {
+        w.disk.data = data.clone();
+        *w.n = Node::new();
+        w.n.boot(&mut w.disk, 7);
+        w.n.hall = true;
+        let ask = |w: &mut World| heard(w, 1, 1, 9, (tries, 1), &[6, 7, 8, 9]);
+        let named = |w: &mut World| waiting(w, 1).iter().filter(|m| m.4 == 6).count();
+        w.disk.stop = (nth + 1, bytes);
+        let result = ask(&mut w);
+        w.disk.stop = (0, 0);
+        *answers.entry((tries, result)).or_insert(0) += 1;
+        if tries == 2 {
+            // Both are from the app. 0 only if both have their numbers
+            assert!(result == 5 || (result == 0 && named(&mut w) == 2), "{nth} {bytes} {result}");
+            assert_eq!((ask(&mut w), named(&mut w)), (0, 2), "{nth} {bytes}");
+            assert!(w.n.all().filter(|m| is_locked(m.room)).all(|m| m.room & UNSURE == 0), "{nth} {bytes}");
+        } else {
+            // One of them is something else, and that the other one can't be read doesn't change it
+            assert!([5, 7].contains(&result), "{nth} {bytes} {result}");
+            assert_eq!((ask(&mut w), named(&mut w)), (7, 2), "{nth} {bytes}");
+            // One more is one more
+            assert!(w.overhears(&locked(2, 1, 1, 0x51), 0, false));
+            assert_eq!((ask(&mut w), named(&mut w)), (0, 3), "{nth} {bytes}");
+        }
+    }
+    assert!(answers[&(1, 5)] > 50 && answers[&(2, 5)] > 50 && answers.len() == 4, "{answers:?}");
+    // If one is damaged for good, that says nothing about the others
+    w.disk.data = data;
+    *w.n = Node::new();
+    w.n.boot(&mut w.disk, 7);
+    w.n.hall = true;
+    let at = w.n.all().find(|m| is_locked(m.room)).unwrap().at as usize;
+    w.disk.data[at + 3 + LOCKED] = 0;
+    assert_eq!(heard(&mut w, 1, 1, 9, (1, 1), &[6, 7, 8, 9]), 0);
+}
+
+/// Nobody answered for the first round, so the app asks for both after the second one. What is
+/// uncertain about the first one says nothing about the second one.
+#[test]
+fn each_round_for_itself() {
+    let mut w = casa();
+    w.unreachable.insert(2);
+    for what in [0x31, 0x41] {
+        assert!(w.overhears(&locked(2, 1, 1, what), 0, false));
+    }
+    w.now.unix += 60;
+    assert!(w.overhears(&locked(2, 1, 1, 0x51), 0, false));
+    assert_eq!(heard_between(&mut w, 1, 1, (60, 60), (1, 1), &[6, 7, 8, 9]), 7);
+    assert_eq!(heard_between(&mut w, 1, 1, (0, 0), (1, 1), &[6, 7, 8, 9]), 0);
 }
 
 /// 0 means that nobody knows the number, also if an app says so.

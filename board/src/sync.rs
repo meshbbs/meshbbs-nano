@@ -763,8 +763,14 @@ impl Node {
         let mut raw = Buf::new();
         // Those that could be it, those that are known to be, and whether one is from this time
         let (mut found, mut known, mut there, mut done) = ([0u32; crate::TRIES], [0u32; crate::TRIES], false, false);
+        let mut doubt = 0;
         for m in self.all().filter(|m| crate::is_locked(m.room) && (m.from, m.to) == (me, to)) {
-            let Some(date) = self.unlocked_record(m, disk, &mut raw) else { continue };
+            let Some(date) = self.read_record(m, disk, &mut raw) else {
+                // That could be the one, so nobody can say it's one of the others
+                out.put(&[HAND_IN, BROKEN]);
+                return Some(());
+            };
+            let Some(date) = date else { continue };
             let now = time.contains(&date) && crate::parts(raw.get()).2.len() == packet;
             let number = raw.get().get(..4).unwrap_or(&[]);
             if m.room & crate::DONE > 0 {
@@ -778,6 +784,9 @@ impl Node {
                 }
                 // Asked already, but the answer got lost. If that was "send it again", it still is
                 there |= now && m.room & crate::UNSURE == 0;
+                if now && m.room & crate::UNSURE > 0 {
+                    doubt = m.id;
+                }
                 &mut known
             } else if now && (number == [0; 4] || receipts.as_chunks::<4>().0.iter().any(|r| r == number)) {
                 // If the board knows the number of a receipt, that has to be one of them
@@ -797,12 +806,17 @@ impl Node {
             KEPT
         } else {
             // If there are more than the app has sent, some are from somebody else. Those don't
-            // push out what is here, and nobody can say that the real one is there
-            let sure = new <= tries;
+            // push out what is here, and nobody can say that the real one is there. If that was
+            // interrupted the last time, some are left, from before those that got a new number
+            let sure = new <= tries && found.iter().all(|id| *id == 0 || *id > doubt);
             let mut result = if there { KEPT } else { AGAIN };
             for id in found.into_iter().take(new) {
                 let Some(m) = self.numbered(id).copied() else { continue };
-                let Some(date) = self.unlocked_record(&m, disk, &mut raw) else { continue };
+                let Some(date) = self.read_record(&m, disk, &mut raw) else {
+                    result = BROKEN;
+                    break;
+                };
+                let Some(date) = date else { continue };
                 // The power failed after the new one was there, and before this one went
                 if known.iter().any(|id| *id > m.id && self.is_twin(*id, crate::parts(raw.get()).2, disk)) {
                     self.erase(&m, disk);
@@ -854,6 +868,11 @@ impl Node {
     /// that it knows what is on the other phone is a question of its own.
     fn have(&mut self, u: u8, mut q: Reader, what: u8, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (count, me) = (q.u8()?, self.main(u));
+        // Nothing changes if the question is cut off
+        let mut all = Reader(q.0);
+        for _ in 0..count {
+            all.var()?;
+        }
         let (mut left, mut done) = (count as usize, 0);
         while left > 0 {
             let mut ids = [0; crate::AT_ONCE];

@@ -2070,10 +2070,18 @@ impl Node {
 
     /// What is in the record of a locked message: its date, and in `raw` what `parts` is for.
     fn unlocked_record(&self, m: &Message, disk: &mut impl Disk, raw: &mut Buf<{ LOCK + 1 }>) -> Option<u32> {
+        self.read_record(m, disk, raw).flatten()
+    }
+
+    /// The same, but None only if the chip didn't give all of it. If there is something else, the
+    /// answer is Some(None), and that stays so.
+    fn read_record(&self, m: &Message, disk: &mut impl Disk, raw: &mut Buf<{ LOCK + 1 }>) -> Option<Option<u32>> {
         let mut rec = [0u8; 260];
-        let there = disk.read(m.at, &mut rec) >= 3 + m.len as usize;
-        let body = rec.get(3..).and_then(|b| b.get(..m.len as usize)).filter(|b| there && is_locked(m.room) && u32at(b, 0) == m.id)?;
-        marked(body.get(LOCKED..)?, raw).then(|| u32at(body, 7))
+        if disk.read(m.at, &mut rec) < 3 + m.len as usize {
+            return None;
+        }
+        let body = rec.get(3..).and_then(|b| b.get(..m.len as usize)).filter(|b| is_locked(m.room) && u32at(b, 0) == m.id);
+        Some(body.and_then(|b| marked(b.get(LOCKED..)?, raw).then(|| u32at(b, 7))))
     }
 
     fn save_locked(&mut self, room: u8, from: u8, to: u8, date: u32, raw: &[u8], disk: &mut impl Disk) -> bool {

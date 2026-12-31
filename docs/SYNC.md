@@ -294,7 +294,7 @@ Queue. Nobody else hears about it.
 |---|---|---|
 | 2 | **Missing**: 200 `u8`, 0 `u8`, up to `var` or 0 | more `u8`, then what waits for me and from me, the newest first |
 | 2 | **Missing**: 200 `u8`, 8 `u8`, 0 `u8`, how many `u8`, numbers `u32` each | 0 `u8`. The board sends these to my radio again |
-| 10 | **Hand in**: 200 `u8`, to whom `u8`, seconds since the first try `u16`, seconds since the last try `u16`, how many tries that were `u8`, length of the packet `u8`, how many receipts `u8` (1 to 4), receipts `u32` each | result `u8`: 0 the board has it, 7 send it again |
+| 10 | **Hand in**: 200 `u8`, to whom `u8`, seconds since the first try `u16`, seconds since the last try `u16`, how many tries that were `u8`, length of the packet `u8`, how many receipts `u8` (1 to 4), receipts `u32` each | result `u8`: 0 the board has it, 7 send it again, 5 the chip can't be read or written just now: ask once more. 2 and 4 as for Write |
 | 11 | **Have**: how many `u8`, numbers `var` each | for how many of them that changed something `u8`. If that is less than it should be, ask for the queue |
 | 13 | **Radios**: account `u8` | how many `u8`, and their keys, 32 bytes each. The one whose app asked the board last comes first. As many as fit: 4, or 2 if the question came by flood |
 | 14 | **Seen**: how many `u8`, numbers `var` each | the same as for Have |
