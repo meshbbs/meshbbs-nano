@@ -321,8 +321,9 @@ packet `u8`, receipt `u32`. The date is when the board heard it. The state is a 
   can only send the same packet, so the app of the sender has to send a new try, see below. It is
   set when the app of the recipient asks for that number, and goes when the radio confirms it.
 
- If the
-receipt is 0, nobody told the board. Otherwise it's the first one from Hand in.
+**The receipt** in there is the one that the board heard, or the first one from Hand in. 0 means that
+it knows neither. That happens even if the radio confirmed the message, because a receipt that comes
+with a way (`PATH`) is locked.
 
 **One message, several entries:** the board can't know which packets are tries of one message.
 Those of a message of up to 11 letters look all different, so it keeps each of them. Of a longer one
@@ -348,7 +349,7 @@ got a receipt, so stop sending it. The board can miss a receipt that comes anoth
 **Seen** from the one who sent it: I know that the other app has it (state 4). Have does nothing for
 those, because a receipt can arrive late, and the app must not miss the 4 because of that.
 
-**The receipt** is the number that a radio gives the app when it sends (`expected_ack`, in
+**The number of a receipt** is what a radio gives the app when it sends (`expected_ack`, in
 `RESP_CODE_SENT`). The app of the recipient calculates it: the first 4 bytes of SHA-256 of the
 date `u32`, the number of the try modulo 4 `u8`, the text, and the key of the sender.
 
@@ -372,17 +373,25 @@ What an app does:
    same message.
 4. **What I sent:** state 4 means delivered, then answer with Seen. State 1 means that it's on the
    other radio. If an entry disappears without 4, that says nothing, and the app leaves the message
-   as it was.
+   as it was. The same goes for a 4 with receipt 0, because time and length don't say for sure
+   which message it was. **State 1 with receipt 0:** tell the board the numbers with Hand in, within
+   an hour. The other app can't recognize the message without them, see 6. If it's too late for
+   that, and no 4 comes, send the message once more as in 5, a few times at most.
 5. **State 8** on something that I sent: send it once more as a new packet, with the same date and
    text and the next number of the try, from 4 on. At most once an hour because of that.
 6. **Sort** by the date inside the message, and never show the same sender, date and text twice.
-   If the receipt is 0, compare sender, time and length. If it isn't 0, **only the receipt counts**:
-   never say Have because time and length fit, since somebody near can make up a receipt for
-   another message. It can also be the one of **another message**: a receipt doesn't say whose it
-   is, and if the board missed the packet it belongs to, it takes it for the one it heard. So check
-   the length too, and if it doesn't fit, treat the receipt as 0. If in doubt, ask for it again, but
-   not for ever: a radio ignores a packet that it heard already.
-7. The other radio needs mine as a contact, and the other way round: Radios has the keys. A
+   **Only the receipt says that a message is here.** Never say Have because sender, time and length
+   fit: "OK" and "yes" are equally long. The board would delete one that never came, and the sender
+   would read "delivered". In the simulation of the app that happened in 1 of about 250 runs, and
+   narrower times only made it rarer. The receipt can also be the one of **another message**: it doesn't say whose it is,
+   and if the board missed the packet it belongs to, it takes it for the one it heard. So check the
+   length too, and if it doesn't fit, treat the receipt as 0.
+   **With receipt 0 never say Have, only ask for it,** and not for ever: a radio ignores a packet that
+   it heard already, and each time costs airtime. Three times at most, and only once, after 6 hours,
+   if something from the same sender with that length came within 2 minutes of it.
+7. **Leave 20 seconds between messages that go out again by themselves.** If there are two within 15
+   seconds, the board can't tell which of them a receipt is for.
+8. The other radio needs mine as a contact, and the other way round: Radios has the keys. A
    message is locked for one radio, so send to the one that was used last.
 
 **A new try when it waits for long.** Radios and repeaters ignore a packet that is among the last

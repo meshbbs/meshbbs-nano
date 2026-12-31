@@ -504,7 +504,8 @@ class App:
 
     async def waiting(self):
         """What the board keeps for me or from me: number, from, to, state, time, receipt, and how
-        long the packet is. Without a receipt, sender, time and length say which one it could be."""
+        long the packet is. Only the receipt says which message it is. If that is 0, sender, time
+        and length say which one it could be: enough to ask for it, but not for have_these."""
         found, to = [], 0
         while True:
             a = await self.question(MISSING, bytes([QUEUE, 0]) + var(to))
