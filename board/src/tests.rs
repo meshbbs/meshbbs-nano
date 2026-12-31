@@ -5203,6 +5203,27 @@ fn did_you_hear_it_if_the_chip_stops() {
     assert_eq!(heard(&mut w, 1, 1, 9, (1, 1), &[6, 7, 8, 9]), 0);
 }
 
+/// Somebody makes up more packets of that length than there are places for one message. The next
+/// one that the app sends still counts, and gets its place.
+#[test]
+fn more_than_there_are_places_for() {
+    let mut w = casa();
+    w.unreachable.insert(2);
+    for what in 0..=TRIES as u8 {
+        assert!(w.overhears(&locked(2, 1, 1, 0x11 + what * 16), 0, false));
+    }
+    let ask = |w: &mut World| heard(w, 1, 1, 9, (1, 1), &[6, 7, 8, 9]);
+    let named = |w: &mut World| waiting(w, 1).iter().filter(|m| m.4 == 6).count();
+    for _ in 0..3 {
+        assert_eq!((ask(&mut w), named(&mut w)), (7, TRIES));
+    }
+    let new = locked(2, 1, 1, 0xF1);
+    assert!(w.overhears(&new, 0, false));
+    assert_eq!((ask(&mut w), named(&mut w)), (0, TRIES));
+    let (id, mut out) = (waiting(&mut w, 1).iter().find(|m| m.4 == 6).unwrap().0, Buf::new());
+    assert!(w.n.locked(id, &mut w.disk, &mut out) && parts(out.get()).2 == new);
+}
+
 /// Nobody answered for the first round, so the app asks for both after the second one. What is
 /// uncertain about the first one says nothing about the second one.
 #[test]

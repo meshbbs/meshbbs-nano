@@ -807,10 +807,12 @@ impl Node {
         } else {
             // If there are more than the app has sent, some are from somebody else. Those don't
             // push out what is here, and nobody can say that the real one is there. If that was
-            // interrupted the last time, some are left, from before those that got a new number
-            let sure = new <= tries && found.iter().all(|id| *id == 0 || *id > doubt);
+            // interrupted the last time, some are left, from before those that got a new number.
+            // Those stay uncertain, and say nothing about what came since
+            let few = found.iter().filter(|id| **id > doubt).count() <= tries;
             let mut result = if there { KEPT } else { AGAIN };
             for id in found.into_iter().take(new) {
+                let sure = few && id > doubt;
                 let Some(m) = self.numbered(id).copied() else { continue };
                 let Some(date) = self.read_record(&m, disk, &mut raw) else {
                     result = BROKEN;
@@ -825,7 +827,7 @@ impl Node {
                 // So many for one message. Then the oldest makes room, once the new one is there
                 let oldest = known.iter_mut().find(|id| **id > 0).filter(|_| old >= crate::TRIES);
                 if oldest.is_some() && !sure {
-                    break;
+                    continue;
                 }
                 if oldest.is_none() && self.mail_full(me, to).is_some() {
                     result = if there { KEPT } else { FULL };
