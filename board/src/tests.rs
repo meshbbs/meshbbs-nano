@@ -136,6 +136,8 @@ struct World {
     signs: Vec<bool>,
     /// (time, recipient, packet) of everything locked that was sent on.
     passed: Vec<(u64, u8, Vec<u8>)>,
+    /// No radio can open these, so none confirms them.
+    rubbish: Vec<Vec<u8>>,
     /// The date on the last of them.
     when: u32,
     acks: u32,
@@ -162,6 +164,7 @@ impl World {
             sent: vec![],
             signs: vec![],
             passed: vec![],
+            rubbish: vec![],
             when: 0,
             acks: 0,
             clock: 0,
@@ -283,7 +286,8 @@ impl World {
                 f.extend(number.to_le_bytes());
                 f.extend(4000u32.to_le_bytes());
                 let mut v = vec![f];
-                if !self.unreachable.contains(&c[7]) {
+                let can_open = !self.rubbish.iter().any(|r| r == &packet.get()[RECEIPTS..]);
+                if can_open && !self.unreachable.contains(&c[7]) {
                     v.push([&[0x82][..], &number.to_le_bytes(), &[0; 4]].concat());
                 }
                 v
@@ -4598,30 +4602,45 @@ fn a_late_try_does_not_make_two_of_one() {
     let mut w = casa();
     w.unreachable.insert(2);
     let hear = |w: &mut World, what: u8, receipt: u32, on_radio: bool| assert!(w.n.overheard(&locked(2, 1, 4, what), receipt, on_radio, 0, w.now, &mut w.disk));
+    let numbers = |w: &mut World| waiting(w, 1).iter().map(|m| m.4).collect::<Vec<_>>();
     hear(&mut w, 0x10, 0, false);
     assert_eq!(heard(&mut w, 1, 1, 9, (1, 4), &[1, 2, 3, 4]), 0);
     w.pass(6 * HOUR);
+    // The board didn't hear this one, although it has the message
+    assert_eq!(heard(&mut w, 1, 1, 9, (1, 4), &[1, 2, 3, 4]), 7);
     hear(&mut w, 0x11, 0, false);
-    assert_eq!((waiting(&mut w, 1).len(), heard(&mut w, 1, 1, 9, (1, 4), &[1, 2, 3, 4]), waiting(&mut w, 1).len()), (2, 0, 1));
+    assert_eq!((heard(&mut w, 1, 1, 9, (1, 4), &[1, 2, 3, 4]), numbers(&mut w)), (0, vec![1, 1]));
+    w.pass(60_000);
     // Two, but the app sent only one. So one is something else, and both stay
     hear(&mut w, 0x31, 0, false);
     hear(&mut w, 0x41, 0, false);
-    assert_eq!((heard(&mut w, 1, 1, 0, (1, 4), &[1, 2, 3, 4]), waiting(&mut w, 1).len()), (0, 3));
-    assert_eq!((heard(&mut w, 1, 1, 0, (2, 4), &[1, 2, 3, 4]), waiting(&mut w, 1).len()), (0, 1));
+    assert_eq!((heard(&mut w, 1, 1, 0, (1, 4), &[1, 2, 3, 4]), numbers(&mut w)), (7, vec![1; 4]));
+    assert_eq!((heard(&mut w, 1, 1, 0, (1, 4), &[1, 2, 3, 4]), numbers(&mut w)), (0, vec![1; 4]));
     w.pass(60_000);
     // The same words once more are another message
     hear(&mut w, 0x12, 0, false);
-    assert_eq!((heard(&mut w, 1, 1, 9, (1, 4), &[5, 6, 7, 8]), waiting(&mut w, 1).len()), (0, 2));
+    assert_eq!((heard(&mut w, 1, 1, 9, (1, 4), &[5, 6, 7, 8]), numbers(&mut w)), (0, vec![5, 1, 1, 1, 1]));
     // Somebody plays the packet again, and makes up a receipt. That doesn't count
     w.pass(6 * HOUR);
     for number in [0, 77] {
         hear(&mut w, 0x10, number, true);
-        assert_eq!(waiting(&mut w, 1).iter().map(|m| m.3).collect::<Vec<_>>(), [2, 2]);
+        assert!(waiting(&mut w, 1).iter().map(|m| m.3).eq([2; 5]));
     }
     // A receipt with a number that belongs to it
     hear(&mut w, 0x13, 6, true);
+    assert_eq!(numbers(&mut w), [1; 4]);
+    // Only so many for one message, and the newest stay
+    for what in 0..TRIES as u8 {
+        w.pass(HOUR);
+        hear(&mut w, 0x51 + what * 16, 0, false);
+        assert_eq!(heard(&mut w, 1, 1, 9, (1, 4), &[1, 2, 3, 4]), 0);
+    }
     let left = waiting(&mut w, 1);
-    assert_eq!(left.iter().map(|m| m.4).collect::<Vec<_>>(), [1]);
+    assert!(left.len() == TRIES && left.iter().all(|m| m.4 == 1));
+    for (m, what) in left.iter().rev().zip(0..) {
+        let mut out = Buf::new();
+        assert!(w.n.locked(m.0, &mut w.disk, &mut out) && out.get()[RECEIPTS..] == locked(2, 1, 4, 0x51 + what * 16));
+    }
     // Or the radio of the sender got it, and the board didn't. Only the sender can say that
     assert_eq!(asks(&mut w, 3, &[&[11, 1][..], &var(left[0].0)].concat(), 156).take(2), [11, 0]);
     assert_eq!(asks(&mut w, 1, &[&[11, 1][..], &var(left[0].0)].concat(), 156).take(2), [11, 1]);
@@ -4710,9 +4729,10 @@ fn a_flood_hits_only_those_it_names() {
     let kept = (1..2_000).filter(|i| say(&mut w, 2, 3, *i)).count();
     assert_eq!((kept, count(&w)), (FAVOURS_HOUR as usize - 1, 1 + FAVOURS));
     assert_eq!((0..9).filter(|i| say(&mut w, 1, 2, *i)).count(), A_FEW);
-    // And at some point nobody gets any more, whoever it is for
-    let more = (0..3_000u32).filter(|i| say(&mut w, 10 + (i / 3 % 60) as u8, 11 + (i / 3 % 59) as u8, *i)).count();
-    assert!(more <= FAVOURS_HOUR as usize && w.n.log_end - end < 120_000, "{more}");
+    // And at some point only one for each two
+    let more = (0..3_000u32).filter(|i| say(&mut w, 10 + (i / 6 % 59) as u8, 11 + (i / 6 % 59) as u8, *i)).count();
+    assert!(more <= FAVOURS_HOUR as usize + 59 && w.n.log_end - end < 150_000, "{more}");
+    assert!(say(&mut w, 1, 3, 1) && !say(&mut w, 1, 3, 2));
     // For days, for one after the other, until there is no place left. What Alice wrote is
     // the oldest of all, and stays
     let mut most = 0;
@@ -4756,6 +4776,10 @@ fn nobody_loses_their_only_one() {
     w.pass(HOUR);
     assert!((0..20).all(|_| !say(&mut w)));
     assert_eq!(w.n.all().filter(|m| is_locked(m.room)).map(|m| m.id).collect::<Vec<_>>(), had);
+    // But not for months, because it could all be rubbish
+    w.pass(24 * HOUR);
+    assert!((0..5).all(|_| say(&mut w)) && w.n.numbered(had[0]).is_none_or(|m| m.from == NOBODY));
+    assert_eq!(w.n.all().filter(|m| is_locked(m.room)).count(), ALL_FAVOURS);
 }
 
 /// One that no radio ever confirms doesn't keep the others waiting.
@@ -4784,6 +4808,36 @@ fn my_last_message_is_a_text() {
     assert!(w.n.overheard(&locked(2, 1, 3, 1), 0, false, 0, w.now, &mut w.disk));
     let last = w.dm(1, "D");
     assert!(last.contains("Soup at six"), "{last}");
+}
+
+/// The board heard only rubbish, and the real one when the app sent it once more. Found by a
+/// review: the board used to throw away the real one.
+#[test]
+fn the_real_one_comes_after_the_rubbish() {
+    let mut w = casa();
+    let rubbish = |i: u8| {
+        let mut p = locked(2, 1, 3, 0);
+        p[30] = i;
+        p
+    };
+    w.unreachable.insert(2);
+    for i in 0..12 {
+        assert!(w.n.overheard(&rubbish(i), 0, false, 0, w.now, &mut w.disk));
+        w.rubbish.push(rubbish(i));
+    }
+    let mine = [1, 2, 3, 4];
+    assert_eq!(heard(&mut w, 1, 1, 20, (4, 3), &mine), 7);
+    w.pass(30_000);
+    let real = locked(2, 1, 3, 0x70);
+    assert!(w.n.overheard(&real, 0, false, 0, w.now, &mut w.disk));
+    assert_eq!(heard(&mut w, 1, 1, 6, (1, 3), &mine), 0);
+    // Both apps see one message in some tries, and the real one gets through
+    assert_eq!(waiting(&mut w, 1).iter().filter(|m| m.4 == 1).count(), TRIES);
+    w.unreachable.clear();
+    w.passed.clear();
+    w.pass(24 * HOUR);
+    assert_eq!(w.passed.iter().filter(|p| p.2 == real).count(), 1);
+    assert_eq!(waiting(&mut w, 1).iter().filter(|m| m.4 == 1).count(), 0, "the other tries go too");
 }
 
 /// The limits of a mailbox count for what apps asked for, too.

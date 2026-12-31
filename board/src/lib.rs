@@ -200,8 +200,10 @@ const ON_RADIO: u8 = 1;
 /// can check that here. So whatever no app asked for has a small space of its own: so many
 /// from one person to another, more if the other radio confirmed them, and so many for all.
 /// The oldest makes room, for all of them the oldest of those two people who have the most. So
-/// whoever makes up a lot for some doesn't push out what others wrote. After so many in an
-/// hour, only two people who have just a few get one, and after twice as many nobody.
+/// whoever makes up a lot for some doesn't push out what others wrote. If nobody has more
+/// than one, the oldest goes after a day, or rubbish could hold all places for months. After
+/// so many in an hour, only two people who have just a few get one, and after twice as many
+/// only those who have none.
 const ASKED_FOR: u8 = 2;
 const FAVOURS: usize = 20;
 const FAVOURS_ON_RADIO: usize = 100;
@@ -1956,7 +1958,7 @@ impl Node {
         self.new_hour(now);
         let two = |m: &&Message| (m.room, m.from, m.to) == (room, from, to);
         let have = self.all().filter(two).count();
-        if self.favours >= FAVOURS_HOUR * 2 || (self.favours >= FAVOURS_HOUR && have >= A_FEW) {
+        if (self.favours >= FAVOURS_HOUR * 2 && have > 0) || (self.favours >= FAVOURS_HOUR && have >= A_FEW) {
             return false;
         }
         let any = || self.all().filter(|m| is_locked(m.room) && !is_mail(m.room));
@@ -1976,7 +1978,9 @@ impl Node {
             let same = |x: &Message| crowd().filter(|m| (m.from, m.to) == (x.from, x.to)).count();
             let theirs = crowd().max_by_key(|m| (same(m), u32::MAX - m.id));
             // Only from those who still have as many as these two afterwards
-            let Some(oldest) = theirs.filter(|m| same(m) > have + 1).or_else(|| self.all().find(two)) else { return false };
+            let from_many = theirs.filter(|m| same(m) > have + 1).or_else(|| self.all().find(two));
+            let old = || any().next().filter(|m| self.unlocked_record(m, disk, &mut raw).is_some_and(|d| now.unix.saturating_sub(d) > DAY * 60));
+            let Some(oldest) = from_many.or_else(old) else { return false };
             Some(oldest)
         } else {
             None

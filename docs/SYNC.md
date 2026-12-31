@@ -272,7 +272,7 @@ What a board keeps, and when it stops:
   So whatever no app asked for has a small space of its own: 20 from one person to another, 100
   that the other radio confirmed, and 512 for all (on a P1 Pro). If that is full, the oldest of
   the two people with the most makes room. After 200 in an hour only those with less than 5 get
-  one, and after 400 nobody, so that a flood doesn't wear out the chip. None of it counts for a mailbox. What an app asked for does, and goes out first.
+  one, and after 400 only those with none, so that a flood doesn't wear out the chip. None of it counts for a mailbox. What an app asked for does, and goes out first.
 - A receipt that comes as a packet with a way (`PATH`) can be made up too: it only shows between
   whom it is. Whoever is near enough can make the board stop sending. With an app at the other
   end nothing is lost by that, because the message stays until that app has it.
@@ -295,7 +295,7 @@ that the app of the sender has asked about it. The date is when the board heard 
 receipt is 0, nobody told the board. Otherwise it's the first one from Hand in.
 
 **One message, several entries:** the board keeps each try of a message of up to 11 letters,
-because they look different and it can't open them. After Hand in they have the same receipt, so
+because they look different and it can't open them, and each late try of any message. After Hand in they have the same receipt, so
 an app shows them as one. Once one of them is confirmed, the board deletes the others. It takes
 those from the time and with the length that the app names, the first ones first, 8 at most.
 
@@ -304,8 +304,8 @@ MeshCore adds two bytes, 4 + 16 × ⌈(7 + n) / 16⌉.
 
 **0 is no promise.** It means that the board has something that fits, and nobody but the two
 radios can check a packet. So it never means "Anna has it", and the app still sends it again
-now and then, see below. If more fits than the app says it has sent, the board keeps it all and
-answers 7 the first time.
+now and then, see below. If more fits than the app says it has sent, the board keeps it all, but
+answers 7: some of it is from somebody else, and maybe the real one isn't there.
 
 **Have** from the one who got it: my phone has it, delete it. From the one who sent it: my radio
 got a receipt, so stop sending it. The board can miss a receipt that comes another way.
@@ -322,8 +322,9 @@ What an app does:
    round of tries: 0 to 3, or a single late one. Always name the receipts of all four numbers,
    in the same order, because the board knows the message by the first one. The app can
    calculate those it hasn't sent yet. 0 means "Waiting
-   for Anna". For 7, send it once more by flood and ask again. If a receipt comes later, tell
-   the board with Have.
+   for Anna". For 7, send it once more by flood and ask again, but only once: after a second
+   7 the next try is due hours later, as below. If a receipt comes later, tell the board with
+   Have.
 3. **When it syncs,** ask for the queue if Hello lists it. Whatever is in there for me and in the
    phone too goes into Have. What is confirmed but not in the phone was lost in the radio: ask for
    it with 8. It comes from the radio like any message.
@@ -342,7 +343,7 @@ simulation not within 12 hours, because nobody else was talking). So the app of 
 sends it once more by flood when it has been waiting for some hours, at most every 6 hours:
 same date, same text, and a higher number of the try, from 4 on. That is a new packet for
 everybody, and still the same message for the other app. If there is no receipt again, ask with
-Hand in, as above: the board has the message already, forgets the new try, and answers 0.
+Hand in, as above. The board keeps the new try with the others, 8 at most for one message.
 
 ### Leaving, and telling those in charge
 
