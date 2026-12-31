@@ -9,7 +9,7 @@ extern "C" {
 uint8_t* bbs_input();
 const uint8_t* bbs_output();
 uint32_t bbs_open(uint32_t), bbs_memory(), bbs_sweep(), bbs_receive(uint32_t, uint64_t, uint32_t), bbs_tick(uint64_t, uint32_t, uint32_t);
-uint32_t bbs_ask(const uint8_t*, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t), bbs_heard(uint32_t, uint32_t, uint64_t, uint32_t);
+uint32_t bbs_ask(const uint8_t*, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t), bbs_heard(uint32_t, uint32_t, uint64_t, uint32_t), bbs_overheard(uint32_t, uint32_t, uint64_t, uint32_t), bbs_account_of(const uint8_t*, uint32_t);
 void bbs_login(const uint8_t*, uint32_t), bbs_tidy();
 extern uint32_t _stack_bottom, _stack_top;
 }
@@ -153,6 +153,16 @@ static void ask(const char* name, uint32_t who, const uint8_t* q, uint32_t n) {
   measure(name, [&] { memcpy(bbs_input(), q, n); uint32_t a = counted([&] { return bbs_ask(key(who), n, now(), 156, ms, now()); }); if (!a) say("NO ANSWER to %s\n", name); });
 }
 
+// A private message from radio to radio, of five blocks. Nobody can open it here
+static uint32_t overhear(uint32_t to, uint32_t from, uint32_t number) {
+  uint8_t* in = bbs_input();
+  memset(in, 0, 4);
+  in[4] = key(to)[0]; in[5] = key(from)[0];
+  for (int i = 2; i < 84; i++) in[4 + i] = i * 7;
+  memcpy(in + 4 + 40, &number, 4);
+  return bbs_overheard(4 + 84, 0, ms, now());
+}
+
 int main() {
   SYST[1] = 0xFFFFFF; SYST[2] = 0; SYST[0] = 5;
 #ifdef PROFILE
@@ -192,6 +202,24 @@ int main() {
   a = START - 86400; memcpy(sketch + 2, &a, 4);
   ask("App: a sketch of one day", WHO, sketch, 10);
   measure("A message on #Public", [] { uint32_t d = now(); memcpy(bbs_input(), &d, 4); memcpy(bbs_input() + 4, "Zoe: is anybody there?", 22); counted([] { return bbs_heard(4, 26, ms, now()); }); });
+  pass(3600000, 1000);
+  measure("A private message from radio to radio", [&] { counted([&] { return overhear(3, WHO, 1); }); });
+  uint8_t heard[14] = {10, 200, 3, 5, 0, 1, 84, 1, 9, 9, 9, 9};
+  ask("App: did you hear it", WHO, heard, 12);
+  // As many from strangers as the board keeps, between as many people as there are, and no
+  // radio that takes one
+  reachable = false;
+  uint32_t people = 0;
+  while (key(people)[0] && bbs_account_of(key(people), 32)) people++;
+  for (uint32_t i = 0; i < 900; i++) {
+    if (i % 150 == 0) pass(3600000, 1000);
+    overhear(i / 12 % people, (i / 12 + 1) % people, 100 + i);
+  }
+  pass(3600000, 1000);
+  measure("... and when somebody has flooded the board", [&] { counted([&] { return overhear(WHO, 4, 2); }); });
+  const uint8_t waits[] = {2, 200, 0, 0};
+  ask("App: what is waiting", WHO, waits, 4);
+  reachable = true;
   while (bbs_sweep());   // which happened long ago
   bbs_tidy();
   measure("Tidying up, and starting again", [] { if (!counted([] { return bbs_open(7); })) say("THE CHIP DOESN'T WORK\n"); });
