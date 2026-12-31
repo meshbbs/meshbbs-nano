@@ -13,10 +13,6 @@ const QUESTIONS: u8 = 20;
 const TOLD: u8 = 0x80;
 /// Written messages whose number the board remembers, in case one comes again.
 pub const WRITTEN: usize = 32;
-/// After a restart, the same text by the same person within this many seconds, and how
-/// many of their messages to look at.
-const SAME: u32 = 600;
-const LOOK_BACK: usize = 200;
 
 const HELLO: u8 = 1;
 const MISSING: u8 = 2;
@@ -381,7 +377,7 @@ impl Node {
         let text = clean(text);
         let text = Some(text.get()).filter(|t| !t.trim_ascii().is_empty())?;
         let draft = Draft { radio: u, from: self.main(u), room, to, own, sent, text };
-        let (result, id) = match self.repeated(&draft, now, disk) {
+        let (result, id) = match self.repeated(&draft, disk) {
             Some(id) => (KEPT, id),
             // Nor can something recorded be written again once it was deleted
             None if self.users.get(u as usize).is_none_or(|x| sent <= x.wrote) => (OLD, 0),
@@ -394,27 +390,13 @@ impl Node {
         Some(())
     }
 
-    /// The number it got the first time, if the answer to that was lost.
-    fn repeated(&self, d: &Draft, now: Now, disk: &mut impl Disk) -> Option<u32> {
-        if let Some((_, _, id)) = self.written.iter().find(|w| w.2 > 0 && (w.0, w.1) == (d.radio, d.own)) {
-            return Some(*id);
-        }
-        // After a restart the board doesn't remember that number any more. Then it is the
-        // same if they wrote the same at the same time, by either clock. That also stops
-        // somebody who has recorded it, whenever they send it again
-        let theirs = |m: &&Message| (m.from, m.room) == (d.from, d.room) && (d.room != MAIL || m.to == d.to);
-        for m in self.all().rev().filter(theirs).take(LOOK_BACK) {
-            let Some(kept) = Kept::read(m, disk) else { continue };
-            let date = kept.date();
-            if date.saturating_add(SAME) < d.sent.min(now.unix) {
-                break;
-            }
-            let then = now.unix.abs_diff(date) < SAME || d.sent.abs_diff(date) < SAME;
-            if then && kept.text() == d.text && !self.written.iter().any(|w| w.2 == m.id) {
-                return Some(m.id);
-            }
-        }
-        None
+    /// The number it got the first time, if the answer to that was lost. The app's own number is
+    /// on the chip before the message is, so this is right after a restart too. If the power
+    /// failed in between, something else came next, with another text.
+    fn repeated(&self, d: &Draft, disk: &mut impl Disk) -> Option<u32> {
+        let id = self.written.iter().find(|w| w.2 > 0 && (w.0, w.1) == (d.radio, d.own)).map(|w| w.2)?;
+        let Some(m) = self.numbered(id).filter(|m| m.from != NOBODY) else { return Some(id) };
+        Kept::read(m, disk).filter(|k| (m.from, m.room) == (d.from, d.room) && k.text() == d.text).map(|_| id)
     }
 
     fn write(&mut self, d: &Draft, now: Now, disk: &mut impl Disk) -> (u8, u32) {
@@ -444,7 +426,7 @@ impl Node {
         *calls += 1;
         let to = if room == MAIL { to } else { NOBODY };
         let typed = self.users.get(u as usize).map_or(0, |x| x.sent);
-        if !self.save(disk, b'W', &[&[u], &typed.to_le_bytes(), &sent.to_le_bytes()]) {
+        if !self.save(disk, b'W', &[&[u], &typed.to_le_bytes(), &sent.to_le_bytes(), &own.to_le_bytes()]) {
             return (BROKEN, 0);
         }
         let id = if report {
@@ -467,10 +449,6 @@ impl Node {
             Ok(id) => id,
             Err(why) => return (why, 0),
         };
-        if let Some(w) = self.written.get_mut(self.written_next as usize % WRITTEN) {
-            *w = (u, own, id);
-        }
-        self.written_next = self.written_next.wrapping_add(1);
         (KEPT, id)
     }
 
@@ -777,22 +755,21 @@ impl Node {
         let (new, mut old) = (found.iter().filter(|id| **id > 0).count(), known.iter().filter(|id| **id > 0).count());
         let result = if to == me || !self.is_member(to) || self.main(to) != to {
             NOWHERE
-        } else if new > 0 && old == 0 && self.mail_full(me, to).is_some() {
-            FULL
         } else {
-            // If there are more than the app has sent, some are from somebody else
-            let mut result = if there || (new > 0 && new <= tries) { KEPT } else { AGAIN };
+            // If there are more than the app has sent, some are from somebody else. Those don't
+            // push out what is here, and nobody can say that the real one is there
+            let sure = new <= tries;
+            let mut result = if there { KEPT } else { AGAIN };
             for id in found.into_iter().take(new) {
                 let Some(m) = self.numbered(id).copied() else { continue };
                 let Some(date) = self.unlocked_record(&m, disk, &mut raw) else { continue };
-                // So many for one message. Then the oldest makes room
-                if old >= crate::TRIES {
-                    let oldest = known.iter_mut().find(|id| **id > 0).map(core::mem::take).unwrap_or(0);
-                    let Some(oldest) = self.numbered(oldest).copied() else { break };
-                    self.erase(&oldest, disk);
-                    old -= 1;
+                // So many for one message. Then the oldest makes room, once the new one is there
+                let oldest = known.iter_mut().find(|id| **id > 0).filter(|_| old >= crate::TRIES);
+                if oldest.is_some() && !sure {
+                    break;
                 }
-                if self.mail_full(me, to).is_some() {
+                if oldest.is_none() && self.mail_full(me, to).is_some() {
+                    result = if there { KEPT } else { FULL };
                     break;
                 }
                 copy(raw.b.get_mut(..crate::RECEIPTS)?, &receipts);
@@ -801,9 +778,17 @@ impl Node {
                     result = BROKEN;
                     break;
                 }
-                old += 1;
-                // It's real, so it was no favour
-                self.favours = self.favours.saturating_sub((new <= tries) as u16);
+                match oldest.map(core::mem::take).and_then(|id| self.numbered(id).copied()) {
+                    Some(oldest) => {
+                        self.erase(&oldest, disk);
+                    }
+                    None => old += 1,
+                }
+                if sure {
+                    // It's real, so it was no favour
+                    self.favours = self.favours.saturating_sub(1);
+                    result = KEPT;
+                }
             }
             result
         };

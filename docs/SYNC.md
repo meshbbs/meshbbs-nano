@@ -272,7 +272,8 @@ What a board keeps, and when it stops:
   So whatever no app asked for has a small space of its own: 20 from one person to another, 100
   that the other radio confirmed, and 512 for all (on a P1 Pro). If that is full, the oldest of
   the two people with the most makes room. After 200 in an hour only those with less than 5 get
-  one, and after 400 only those with none, so that a flood doesn't wear out the chip. None of it counts for a mailbox. What an app asked for does, and goes out first.
+  one, after 400 only
+  those with none, and after 600 nobody, so that a flood doesn't wear out the chip. None of it counts for a mailbox. What an app asked for does, and goes out first.
 - A receipt that comes as a packet with a way (`PATH`) can be made up too: it only shows between
   whom it is. Whoever is near enough can make the board stop sending. With an app at the other
   end nothing is lost by that, because the message stays until that app has it.
@@ -373,9 +374,10 @@ so an app doesn't have to know who they are. The limits for private messages cou
 
 The app makes up a number for each message and repeats the question until there is
 an answer. The board remembers the last 32 with their results, so a repeated one
-gets the same answer and isn't posted twice. After a restart it compares with the
-last messages of the same author instead: the same text within ten minutes counts
-as a repetition.
+gets the same answer and isn't posted twice. The app's number is on the chip before the
+message is, so that also holds after a restart, and the same words with another number are
+another message. (Until 2026-12-31, version 3, the board compared the words after a restart
+instead, and could take a second "ok" within ten minutes for the first one.)
 
 Results: 0 kept, 1 too fast, 2 mailbox full, 3 not allowed, 4 no such room or
 person, 5 the flash chip doesn't work, 6 older than the last one from this radio (a

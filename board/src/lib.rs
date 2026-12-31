@@ -202,8 +202,8 @@ const ON_RADIO: u8 = 1;
 /// The oldest makes room, for all of them the oldest of those two people who have the most. So
 /// whoever makes up a lot for some doesn't push out what others wrote. If nobody has more
 /// than one, the oldest goes after a day, or rubbish could hold all places for months. After
-/// so many in an hour, only two people who have just a few get one, and after twice as many
-/// only those who have none.
+/// so many in an hour, only two people who have just a few get one, after twice as many only
+/// those who have none, and after three times as many nobody: the chip has to last.
 const ASKED_FOR: u8 = 2;
 const FAVOURS: usize = 20;
 const FAVOURS_ON_RADIO: usize = 100;
@@ -609,8 +609,10 @@ pub struct Node {
     calls: [u8; USERS + 1],
     /// The same for the questions of apps, and who was told to ask later.
     asked: [u8; USERS],
-    /// Messages written by apps: by whom, their own number for it, and ours.
+    /// Messages written by apps: by whom, their own number for it, and ours, or 0 until it is
+    /// on the chip. The next message is for this place, minus one.
     written: [(u8, u32, u32); sync::WRITTEN],
+    writing: u8,
     written_next: u8,
     welcomes: u8,
     greeting: Buf<GREETING>,
@@ -738,6 +740,7 @@ impl Node {
             calls: [0; USERS + 1],
             asked: [0; USERS],
             written: [(0, 0, 0); sync::WRITTEN],
+            writing: 0,
             written_next: 0,
             welcomes: 0,
             greeting: Buf::new(),
@@ -930,6 +933,20 @@ impl Node {
                         u.wrote = u32at(b, 5);
                     }
                 }
+                // An app writes something: its own number for that. Ours comes with the message,
+                // which is the next one, or was here already when the log was tidied
+                if b.len() >= 13 {
+                    let (own, id) = (u32at(b, 9), if b.len() >= 17 { u32at(b, 13) } else { 0 });
+                    let there = self.written.iter().position(|w| w.2 > 0 && (w.0, w.1) == (x, own));
+                    let at = there.unwrap_or(self.written_next as usize % sync::WRITTEN);
+                    if there.is_none() {
+                        self.written_next = self.written_next.wrapping_add(1);
+                    }
+                    if let Some(w) = self.written.get_mut(at) {
+                        *w = (x, own, id);
+                    }
+                    self.writing = if id == 0 { at as u8 + 1 } else { 0 };
+                }
             }
             b'T' => {
                 self.quarter = u16::from_le_bytes([x, y]);
@@ -984,6 +1001,10 @@ impl Node {
                 let id = u32at(b, 0);
                 self.last_id = self.last_id.max(id);
                 if kind == b'P' {
+                    let writing = core::mem::take(&mut self.writing).checked_sub(1);
+                    if let Some(w) = writing.and_then(|n| self.written.get_mut(n as usize)) {
+                        w.2 = id;
+                    }
                     self.place(Message { id, at, room: byte(b, 4), from: byte(b, 5), to: byte(b, 6), len: b.len() as u8 });
                     // On a channel, everybody's clock says something else
                     if byte(b, 5) != HEARD {
@@ -1191,7 +1212,12 @@ impl Node {
                 ok &= self.save(new, b'D', &[&[i], &u.used.to_le_bytes()]);
             }
             if u.sent > 0 || u.wrote > 0 {
-                ok &= self.save(new, b'W', &[&[i], &u.sent.to_le_bytes(), &u.wrote.to_le_bytes()]);
+                // The newest that this radio wrote, in case it asks again
+                let last = (0..sync::WRITTEN).map(|n| (self.written_next as usize + n) % sync::WRITTEN);
+                let last = last.filter_map(|n| self.written.get(n).copied()).rfind(|w| w.0 == i && w.2 > 0);
+                let (own, id) = last.map_or(([0; 4], [0; 4]), |w| (w.1.to_le_bytes(), w.2.to_le_bytes()));
+                let known = if last.is_some() { 4 } else { 0 };
+                ok &= self.save(new, b'W', &[&[i], &u.sent.to_le_bytes(), &u.wrote.to_le_bytes(), own.get(..known).unwrap_or(&[]), id.get(..known).unwrap_or(&[])]);
             }
             if let Some(x) = self.users.get_mut(i as usize) {
                 *x = User { noted: u.used, ..u };
@@ -1958,7 +1984,7 @@ impl Node {
         self.new_hour(now);
         let two = |m: &&Message| (m.room, m.from, m.to) == (room, from, to);
         let have = self.all().filter(two).count();
-        if (self.favours >= FAVOURS_HOUR * 2 && have > 0) || (self.favours >= FAVOURS_HOUR && have >= A_FEW) {
+        if have >= match self.favours / FAVOURS_HOUR { 0 => usize::MAX, 1 => A_FEW, 2 => 1, _ => 0 } {
             return false;
         }
         let any = || self.all().filter(|m| is_locked(m.room) && !is_mail(m.room));
