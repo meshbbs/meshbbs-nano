@@ -763,9 +763,9 @@ impl Node {
         let mut raw = Buf::new();
         // Those that could be it, those that are known to be, and whether one is from this time
         let (mut found, mut known, mut there, mut done) = ([0u32; crate::TRIES], [0u32; crate::TRIES], false, false);
-        // The latest one that is uncertain, and what came since. How many that is counts too if
-        // there is no room here
-        let (mut doubt, mut fresh, mut since) = (0, [0u32; crate::TRIES], 0);
+        // The latest one from this time that an earlier question was about, and what came since.
+        // How many that is counts too if there is no room here
+        let (mut before, mut fresh, mut since) = (0, [0u32; crate::TRIES], 0);
         for m in self.all().filter(|m| crate::is_locked(m.room) && (m.from, m.to) == (me, to)) {
             let Some(date) = self.read_record(m, disk, &mut raw) else {
                 // That could be the one, so nobody can say it's one of the others
@@ -786,8 +786,8 @@ impl Node {
                 }
                 // Asked already, but the answer got lost. If that was "send it again", it still is
                 there |= now && m.room & crate::UNSURE == 0;
-                if now && m.room & crate::UNSURE > 0 {
-                    (doubt, fresh, since) = (m.id, [0; crate::TRIES], 0);
+                if now {
+                    (before, fresh, since) = (m.id, [0; crate::TRIES], 0);
                 }
                 &mut known
             } else if now && (number == [0; 4] || receipts.as_chunks::<4>().0.iter().any(|r| r == number)) {
@@ -812,15 +812,16 @@ impl Node {
             KEPT
         } else {
             // If there are more than the app has sent, some are from somebody else. Those don't
-            // push out what is here, and nobody can say that the real one is there. If that was
-            // interrupted the last time, some are left, from before those that got a new number.
-            // Those stay uncertain, and say nothing about what came since
+            // push out what is here, and nobody can say that the real one is there. Some can be left
+            // from an earlier question, which had no place for them or was interrupted. They have
+            // lower numbers than those that got a new one. Those stay uncertain, and say nothing
+            // about what came since
             let few = since <= tries;
             let mut result = if there { KEPT } else { AGAIN };
             // Those that are certain come first, and then the first ones first
             let certain = if few { fresh } else { [0; crate::TRIES] };
             for id in certain.into_iter().chain(found).filter(|id| *id > 0) {
-                let sure = few && id > doubt;
+                let sure = few && id > before;
                 let Some(m) = self.numbered(id).copied() else { continue };
                 let Some(date) = self.read_record(&m, disk, &mut raw) else {
                     result = BROKEN;

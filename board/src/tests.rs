@@ -5182,7 +5182,6 @@ fn did_you_hear_it_if_the_chip_stops() {
             // Both are from the app. 0 only if both have their numbers
             assert!(result == 5 || (result == 0 && named(&mut w) == 2), "{nth} {bytes} {result}");
             assert_eq!((ask(&mut w), named(&mut w)), (0, 2), "{nth} {bytes}");
-            assert!(w.n.all().filter(|m| is_locked(m.room)).all(|m| m.room & UNSURE == 0), "{nth} {bytes}");
         } else {
             // One of them is something else, and that the other one can't be read doesn't change it
             assert!([5, 7].contains(&result), "{nth} {bytes} {result}");
@@ -5255,7 +5254,7 @@ fn eight_places_and_nothing_twice() {
         p[10] = i;
         p
     };
-    for (first, since, tries) in [(8, 0, 1), (9, 8, 8), (9, 8, 1), (10, 3, 3), (3, 8, 8)] {
+    for (first, since, tries) in [(8, 0, 1), (9, 8, 8), (9, 8, 1), (10, 3, 3), (3, 8, 8), (16, 8, 8), (12, 4, 4), (11, 1, 1)] {
         for (fail, time) in (0..60).flat_map(|f| [(f, [0, 60]), (f, [60, 0])]) {
             let mut w = casa();
             w.unreachable.insert(2);
@@ -5272,7 +5271,10 @@ fn eight_places_and_nothing_twice() {
             }
             w.disk.fail = 0;
             for ago in time {
-                heard(&mut w, 1, 1, ago, (tries, 1), &[6, 7, 8, 9]);
+                let result = heard(&mut w, 1, 1, ago, (tries, 1), &[6, 7, 8, 9]);
+                // The same question once more, because the answer got lost
+                let (there, end) = (waiting(&mut w, 1), w.n.log_end);
+                assert_eq!((heard(&mut w, 1, 1, ago, (tries, 1), &[6, 7, 8, 9]), waiting(&mut w, 1), w.n.log_end), (result, there, end), "{first} {since} {fail} {ago}");
                 let (mut all, mut out, mut named) = (vec![], Buf::new(), 0);
                 for m in waiting(&mut w, 1) {
                     assert!(w.n.locked(m.0, &mut w.disk, &mut out));
@@ -5284,6 +5286,11 @@ fn eight_places_and_nothing_twice() {
                 all.sort();
                 all.dedup();
                 assert_eq!(all.len(), many, "{first} {since} {fail} {ago}");
+                // All that the app has sent since are there, if it's so many
+                if fail == 0 && ago == 0 && since > 0 && since <= tries {
+                    assert_eq!(result, 0);
+                    assert!((first..first + since).all(|i| all.contains(&i)), "{all:?}");
+                }
             }
         }
     }
