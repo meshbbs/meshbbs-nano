@@ -262,7 +262,7 @@ What a board keeps, and when it stops:
 
 | | Kept | Until |
 |---|---|---|
-| No receipt | yes, and sent again: at the first sign of life, then every hour, later every 4 hours | the radio confirms it, or 90 days |
+| No receipt | yes, and sent again: twice at once, at the first sign of life, then every hour, later every 4 hours | the radio confirms it, or 90 days |
 | Receipt, and the other app said 1 in Hello | yes, but not sent again by itself | the app has it, or 30 days |
 | Receipt, any other app | no | |
 
@@ -274,9 +274,18 @@ What a board keeps, and when it stops:
   the two people with the most makes room. After 200 in an hour only those with less than 5 get
   one, after 400 only
   those with none, and after 600 nobody, so that a flood doesn't wear out the chip. None of it counts for a mailbox. What an app asked for does, and goes out first.
-- A receipt that comes as a packet with a way (`PATH`) can be made up too: it only shows between
-  whom it is. Whoever is near enough can make the board stop sending. With an app at the other
-  end nothing is lost by that, because the message stays until that app has it.
+- A receipt is only a number, and nobody but the sender can tell which message it is for. So the
+  board only takes it for a message if there is no other one that it could be for: in the last 15
+  seconds it heard no other private message from anybody, or the app named the number. If in
+  doubt, it sends the message again. That costs one transmission, and nothing gets lost.
+- A receipt that comes as a packet with a way (`PATH`) says between whom it is, but it can be made
+  up. Whoever is near enough can make the board stop sending. With an app at the other end nothing
+  is lost by that, because the message stays until that app has it.
+- **Which way:** a radio that gets a message by flood tells the sender the way it came, and the
+  sender uses that from then on. So the board never starts a flood in somebody else's name. It
+  sends the message directly, if it knows the way to the other radio. Otherwise, and also if that
+  didn't work, it goes on the way that the packet came: with the same repeaters in front, and its
+  own as the last one, as if the repeater had passed it on just now.
 
 **In Hello,** whoever has something in there gets a room with number 200, kind 8 and the name
 Queue. Nobody else hears about it.
@@ -285,9 +294,9 @@ Queue. Nobody else hears about it.
 |---|---|---|
 | 2 | **Missing**: 200 `u8`, 0 `u8`, up to `var` or 0 | more `u8`, then what waits for me and from me, the newest first |
 | 2 | **Missing**: 200 `u8`, 8 `u8`, 0 `u8`, how many `u8`, numbers `u32` each | 0 `u8`. The board sends these to my radio again |
-| 10 | **Hand in**: 200 `u8`, to whom `u8`, seconds since the first try `u16`, how many tries since then `u8`, length of the packet `u8`, how many receipts `u8` (1 to 4), receipts `u32` each | result `u8`: 0 the board has it, 7 send it again |
-| 11 | **Have**: how many `u8`, numbers `var` each | for how many of them that changed something `u8` |
-| 13 | **Radios**: account `u8` | how many `u8`, and their keys, 32 bytes each. The one used last comes first |
+| 10 | **Hand in**: 200 `u8`, to whom `u8`, seconds since the first try `u16`, seconds since the last try `u16`, how many tries that were `u8`, length of the packet `u8`, how many receipts `u8` (1 to 4), receipts `u32` each | result `u8`: 0 the board has it, 7 send it again |
+| 11 | **Have**: how many `u8`, numbers `var` each | for how many of them that changed something `u8`. If that is less than it should be, ask for the queue |
+| 13 | **Radios**: account `u8` | how many `u8`, and their keys, 32 bytes each. The one whose app asked the board last comes first. As many as fit: 4, or 2 if the question came by flood |
 
 **What waits:** distance to the number before `var` (for the first one, the number itself), author
 `u8`, to whom `u8`, state `u8`, seconds since the one before `var` as in messages, length of the
@@ -295,18 +304,22 @@ packet `u8`, receipt `u32`. In the state, 1 means that the other radio has confi
 that the app of the sender has asked about it. The date is when the board heard it. If the
 receipt is 0, nobody told the board. Otherwise it's the first one from Hand in.
 
-**One message, several entries:** the board keeps each try of a message of up to 11 letters,
-because they look different and it can't open them, and each late try of any message. After Hand in they have the same receipt, so
-an app shows them as one. Once one of them is confirmed, the board deletes the others. It takes
+**One message, several entries:** the board can't know which packets are tries of one message.
+Those of a message of up to 11 letters look all different, so it keeps each of them. Of a longer one
+only the first 16 bytes are different, but that is also so for "Come at 5pm tomorrow" and "Come at
+6pm tomorrow". So it keeps the first and the latest one of those. After Hand in all of them have the
+same receipt, so an app shows them as one. Once one of them is confirmed, the board deletes the others. It takes
 those from the time and with the length that the app names, the first ones first, 8 at most.
 
 **The length of the packet:** 4 + 16 × ⌈(5 + n) / 16⌉ for n bytes of text, and from try 4 on, where
-MeshCore adds two bytes, 4 + 16 × ⌈(7 + n) / 16⌉.
+MeshCore adds two bytes, 4 + 16 × ⌈(7 + n) / 16⌉. MeshCore allows 160 bytes, but only 158 from try 4 on.
+**So an app should allow 158,** or a message that waits for long can't be sent once more.
 
 **0 is no promise.** It means that the board has something that fits, and nobody but the two
 radios can check a packet. So it never means "Anna has it", and the app still sends it again
 now and then, see below. If more fits than the app says it has sent, the board keeps it all, but
-answers 7: some of it is from somebody else, and maybe the real one isn't there.
+answers 7: some of it is from somebody else, and maybe the real one isn't there. It stays 7 until the
+board has heard one more, however often the app asks.
 
 **Have** from the one who got it: my phone has it, delete it. From the one who sent it: my radio
 got a receipt, so stop sending it. The board can miss a receipt that comes another way.
@@ -320,7 +333,8 @@ What an app does:
 1. **Send** as usual, with a few tries. All of them have the same date and text, and the number of
    the try is different, so each has a receipt of its own. Any of them will do: "On Anna's radio".
 2. **No receipt:** ask with Hand in, before the next message to the same person, once for each
-   round of tries: 0 to 3, or a single late one. Always name the receipts of all four numbers,
+   round of tries: 0 to 3, or a single late one. The time of the last try matters: "OK" and "yes"
+   are equally long, and the board has to know that the second one isn't the first. Always name the receipts of all four numbers,
    in the same order, because the board knows the message by the first one. The app can
    calculate those it hasn't sent yet. 0 means "Waiting
    for Anna". For 7, send it once more by flood and ask again, but only once: after a second
@@ -373,8 +387,8 @@ so an app doesn't have to know who they are. The limits for private messages cou
 ### Writing
 
 The app makes up a number for each message and repeats the question until there is
-an answer. The board remembers the last 32 with their results, so a repeated one
-gets the same answer and isn't posted twice. The app's number is on the chip before the
+an answer. The board remembers the last 32 of all apps with their results, also when it has tidied
+the chip, so a repeated one gets the same answer and isn't posted twice. The app's number is on the chip before the
 message is, so that also holds after a restart, and the same words with another number are
 another message. (Until 2026-12-31, version 3, the board compared the words after a restart
 instead, and could take a second "ok" within ten minutes for the first one.)

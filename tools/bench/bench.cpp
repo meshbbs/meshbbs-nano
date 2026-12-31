@@ -156,11 +156,15 @@ static void ask(const char* name, uint32_t who, const uint8_t* q, uint32_t n) {
 // A private message from radio to radio, of five blocks. Nobody can open it here
 static uint32_t overhear(uint32_t to, uint32_t from, uint32_t number) {
   uint8_t* in = bbs_input();
-  memset(in, 0, 4);
-  in[4] = key(to)[0]; in[5] = key(from)[0];
-  for (int i = 2; i < 84; i++) in[4 + i] = i * 7;
-  memcpy(in + 4 + 40, &number, 4);
-  return bbs_overheard(4 + 84, 0, ms, now());
+  memset(in, 0, 5);
+  // Over three repeaters
+  const uint8_t way[] = {5, 0x09, 3, 1, 2, 3};
+  memcpy(in + 4, way, 6);
+  uint8_t* p = in + 10;
+  p[0] = key(to)[0]; p[1] = key(from)[0];
+  for (int i = 2; i < 84; i++) p[i] = i * 7;
+  memcpy(p + 40, &number, 4);
+  return bbs_overheard(10 + 84, 0, ms, now());
 }
 
 int main() {
@@ -203,12 +207,15 @@ int main() {
   ask("App: a sketch of one day", WHO, sketch, 10);
   measure("A message on #Public", [] { uint32_t d = now(); memcpy(bbs_input(), &d, 4); memcpy(bbs_input() + 4, "Zoe: is anybody there?", 22); counted([] { return bbs_heard(4, 26, ms, now()); }); });
   pass(3600000, 1000);
+  reachable = false;   // or it's gone before the app asks
   measure("A private message from radio to radio", [&] { counted([&] { return overhear(3, WHO, 1); }); });
-  uint8_t heard[14] = {10, 200, 3, 5, 0, 1, 84, 1, 9, 9, 9, 9};
-  ask("App: did you hear it", WHO, heard, 12);
+  // Which is a bit more than a minute ago, see ask()
+  uint8_t heard[14] = {10, 200, 3, 70, 0, 60, 0, 1, 84, 1, 9, 9}; heard[12] = heard[13] = 9;
+  // Found, but if all private messages have their places, there is none for this one
+  ask("App: did you hear it", WHO, heard, 14);
+  if (bbs_output()[0] != 10 || (bbs_output()[1] != 0 && bbs_output()[1] != 2)) say("NOT FOUND: %u %u\n", bbs_output()[0], bbs_output()[1]);
   // As many from strangers as the board keeps, between as many people as there are, and no
   // radio that takes one
-  reachable = false;
   uint32_t people = 0;
   while (key(people)[0] && bbs_account_of(key(people), 32)) people++;
   for (uint32_t i = 0; i < 900; i++) {

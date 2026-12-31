@@ -78,7 +78,7 @@ class Board:
 
     def overhear(self, to, by, packet, receipt=0, what=0):
         """A private message between two radios, as it is on the air."""
-        data = struct.pack("<I", receipt) + bytes([to + 1, by + 1]) + packet
+        data = struct.pack("<IB", receipt, 0) + bytes([to + 1, by + 1]) + packet
         ctypes.memmove(self.lib.bbs_input(), data, len(data))
         return self.lib.bbs_overheard(len(data), what, ctypes.c_uint64(self.ms), self.now())
 
@@ -246,27 +246,27 @@ class Tests(unittest.TestCase):
             for app in (alice, bob, carol):
                 app.queue = True
                 asyncio.run(app.hello())
-            # Thirty from Alice to Bob: each one his radio has, but his app only every other
-            for i in range(30):
+            # Eighty from Alice to Bob: each one his radio has, but his app only every other
+            for i in range(80):
                 self.assertEqual(board.overhear(1, 0, os.urandom(2 + 16 * (2 + i % 9)), 1000 + i, ON_RADIO), 1)
             waits = asyncio.run(bob.waiting())
-            self.assertEqual([(w[1], w[2], w[3], w[5]) for w in waits], [(0, 1, ON_RADIO, 1029 - i) for i in range(30)])
+            self.assertEqual([(w[1], w[2], w[3], w[5], w[6]) for w in waits], [(0, 1, ON_RADIO, 1079 - i, 4 + 16 * (2 + (79 - i) % 9)) for i in range(80)])
             self.assertEqual(asyncio.run(alice.waiting()), waits)
             self.assertEqual(asyncio.run(carol.waiting()), [])
             self.assertIn(QUEUE, asyncio.run(bob.hello()))
             asyncio.run(bob.have_these(w[0] for w in waits[::2]))
             left = asyncio.run(bob.waiting())
             self.assertEqual(left, waits[1::2])
-            asyncio.run(bob.send_again([left[0][0]]))
-            self.assertEqual([w[3] for w in asyncio.run(bob.waiting())[:2]], [0, ON_RADIO])
+            asyncio.run(bob.send_again(w[0] for w in left[1:]))
+            self.assertEqual([w[3] for w in asyncio.run(bob.waiting())], [ON_RADIO] + [0] * 39)
             asyncio.run(bob.have_these(w[0] for w in left))
             self.assertNotIn(QUEUE, asyncio.run(alice.hello()))
             # The board heard one, and another it didn't
             self.assertEqual(board.overhear(2, 0, os.urandom(18)), 1)
-            self.assertEqual(asyncio.run(alice.was_heard(2, 60, 1, "twelve chars", [77, 78, 79, 80])), "send it again")
-            self.assertEqual(asyncio.run(alice.was_heard(2, 60, 1, "short", [77, 78, 79, 80])), "kept")
-            self.assertEqual(asyncio.run(alice.was_heard(2, 60, 1, "short", [99])), "send it again")
-            self.assertEqual([w[3:4] + w[5:] for w in asyncio.run(alice.waiting())], [(ASKED_FOR, 77)])
+            self.assertEqual(asyncio.run(alice.was_heard(2, 60, 0, 1, "twelve chars", [77, 78, 79, 80])), "send it again")
+            self.assertEqual(asyncio.run(alice.was_heard(2, 60, 0, 1, "short", [77, 78, 79, 80])), "kept")
+            self.assertEqual(asyncio.run(alice.was_heard(2, 60, 0, 1, "short", [99])), "send it again")
+            self.assertEqual([w[3:4] + w[5:] for w in asyncio.run(alice.waiting())], [(ASKED_FOR, 77, 20)])
             self.assertEqual(asyncio.run(alice.radios(1)), [bytes([2]) * 32])
 
     def test_leaving_and_reporting(self):

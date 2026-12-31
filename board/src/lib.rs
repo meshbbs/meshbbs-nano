@@ -101,6 +101,9 @@ const HELPING: u8 = 16;
 const RETRY: u32 = 60;
 const RETRIES: u8 = 12;
 const RETRY_LATER: u32 = 240;
+/// A locked message may be rubbish that no radio confirms. So while somebody is here, so many
+/// may fail before the next ones wait too.
+const SOON: u8 = 4;
 /// Accounts of guests go when nobody uses them. This is counted in quarters of a
 /// day that the board was running, because after a restart its clock is wrong.
 const QUARTER: u64 = 6 * 3_600_000;
@@ -205,17 +208,26 @@ const ON_RADIO: u8 = 1;
 /// so many in an hour, only two people who have just a few get one, after twice as many only
 /// those who have none, and after three times as many nobody: the chip has to last.
 const ASKED_FOR: u8 = 2;
+/// With `ASKED_FOR`: there was more that fits than the app has sent, so it may be from
+/// somebody else, and nobody can say that the real one is there.
+const UNSURE: u8 = 4;
 const FAVOURS: usize = 20;
 const FAVOURS_ON_RADIO: usize = 100;
 const ALL_FAVOURS: usize = MESSAGES / 8;
 const FAVOURS_HOUR: u16 = 200;
 const A_FEW: usize = 5;
-/// In the record, after the date: the numbers of up to four receipts, or zeros, and then the
-/// packet. All of that without `MARK`, see `unmarked`, which takes one byte more.
+/// In the record, after the date: the numbers of up to four receipts, or zeros, then how long
+/// the way is and the way, which only the radio understands, and then the packet. All of that
+/// without `MARK`, see `unmarked`, which takes one byte more.
 const RECEIPTS: usize = 16;
 const LOCKED: usize = 11;
+/// So long can all of that be.
+const LOCK: usize = 255 - LOCKED - 1;
+const LOCKS: usize = if LINKS { USERS } else { 0 };
 /// As many tries of one message as an app can ask for at once.
 const TRIES: usize = 8;
+/// Among so many of the latest between two people the board looks for the same one.
+const LATEST: usize = 3 * TRIES;
 /// So many days it waits for a radio, and then for the app.
 const WAITS: u32 = 90 * 86_400;
 const WAITS_ON_RADIO: u32 = 30 * 86_400;
@@ -240,6 +252,21 @@ const _: () = assert!(core::mem::size_of::<Node>() <= BYTES);
 pub struct Now {
     pub ms: u64,
     pub unix: u32,
+}
+
+/// A private message from one person here to another, which the radio heard and can't open.
+#[derive(Clone, Copy)]
+pub struct Overheard<'a> {
+    /// Without its header and path.
+    pub packet: &'a [u8],
+    /// How it came, for the radio, which gets it back from `locked`.
+    pub way: &'a [u8],
+    /// The number of the receipt, or 0 if it isn't known.
+    pub receipt: u32,
+    /// The other radio confirmed it.
+    pub on_radio: bool,
+    /// So many seconds before now.
+    pub ago: u32,
 }
 
 /// Where the log lives: a file, or raw flash.
@@ -406,12 +433,12 @@ fn airtime(len: usize, sf: u8, bw: u32) -> u32 {
 
 /// The same bytes without `MARK`, so that nothing in there can pass for a record of the log,
 /// whoever made it up. "Consistent overhead byte stuffing", with the bits turned around.
-fn unmarked(raw: &[u8], out: &mut Buf<220>) -> bool {
+fn unmarked(raw: &[u8], out: &mut Buf<{ LOCK + 1 }>) -> bool {
     out.clear();
     raw.len() < 254 && raw.split(|b| *b == MARK).all(|part| out.put(&[!(part.len() as u8 + 1)]) && out.put(part))
 }
 
-fn marked(coded: &[u8], out: &mut Buf<220>) -> bool {
+fn marked(coded: &[u8], out: &mut Buf<{ LOCK + 1 }>) -> bool {
     out.clear();
     let mut rest = coded;
     while let Some((n, more)) = rest.split_first() {
@@ -424,8 +451,15 @@ fn marked(coded: &[u8], out: &mut Buf<220>) -> bool {
     out.n >= RECEIPTS
 }
 
+/// What `LOCKED` is about: the receipts, the way, and the packet.
+fn parts(raw: &[u8]) -> (&[u8], &[u8], &[u8]) {
+    let (receipts, rest) = raw.split_at_checked(RECEIPTS).unwrap_or_default();
+    let (way, packet) = rest.split_first().and_then(|(n, rest)| rest.split_at_checked(*n as usize)).unwrap_or_default();
+    (receipts, way, packet)
+}
+
 fn is_locked(room: u8) -> bool {
-    LINKS && room & !(ON_RADIO | ASKED_FOR) == QUEUE_ROOM
+    LINKS && room & !(ON_RADIO | ASKED_FOR | UNSURE) == QUEUE_ROOM
 }
 
 /// What counts for the limits of a mailbox. Not what anybody could have made up.
@@ -467,6 +501,8 @@ struct User {
     /// The quarter in which they last did something, and what the log says.
     used: u16,
     noted: u16,
+    /// Of an account: plus one, the radio whose app asked something last. 0 if none did.
+    last: u8,
     /// The date on their last message, by their own clock. Whatever is older was
     /// recorded and sent again.
     sent: u32,
@@ -628,6 +664,10 @@ pub struct Node {
     /// How often in a row they didn't confirm, and the minute of the next try.
     failed: [u8; USERS],
     retry: [u32; USERS],
+    /// The same for locked messages. Anybody can make those up, and what is on the board for
+    /// somebody must not wait because of that.
+    locked_failed: [u8; LOCKS],
+    locked_retry: [u32; LOCKS],
     /// Private rooms: guests don't get to know about them.
     closed: [bool; ROOMS],
     /// Logs of a channel, only for reading: `LOG_ON`, `LOG_OFF`, or 0 for other rooms. How
@@ -697,7 +737,7 @@ pub struct Node {
 impl Node {
     /// All zeros, so it takes no space in the program file. `boot` does the rest.
     pub const fn new() -> Node {
-        const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, of: 0, used: 0, noted: 0, sent: 0, wrote: 0 };
+        const NEW: User = User { key: [0; 32], name: [0; 12], level: BANNED, was: BANNED, room: LOBBY, clash: false, flags: 0, of: 0, last: 0, used: 0, noted: 0, sent: 0, wrote: 0 };
         const MESSAGE: Message = Message { id: 0, at: 0, room: 0, from: 0, to: 0, len: 0 };
         const OUT: Out = Out {
             to: [0; 32], text: Buf::new(), user: 0, room: 0, read: 0, more: false, report: false, from: 0, at: 0,
@@ -751,6 +791,8 @@ impl Node {
             helping: [0; USERS],
             failed: [0; USERS],
             retry: [0; USERS],
+            locked_failed: [0; LOCKS],
+            locked_retry: [0; LOCKS],
             closed: [false; ROOMS],
             logs: [0; ROOMS],
             log_hour: 0,
@@ -853,7 +895,7 @@ impl Node {
                     u.key = key_at(b, 2);
                     u.name = [0; 12];
                     copy(&mut u.name, b.get(34..).unwrap_or(&[]));
-                    (u.flags, u.used, u.noted, u.sent, u.wrote, u.of) = (0, self.quarter, self.quarter, sent, wrote, 0);
+                    (u.flags, u.used, u.noted, u.sent, u.wrote, u.of, u.last) = (0, self.quarter, self.quarter, sent, wrote, 0, 0);
                     self.user_count = self.user_count.max(x.saturating_add(1));
                 }
                 // Somebody else may have had this place before
@@ -870,6 +912,7 @@ impl Node {
                 if let Some(u) = self.users.get_mut(x as usize).filter(|_| x != y && x < HEARD) {
                     let (sent, wrote) = if u.key == key { (u.sent, u.wrote) } else { (0, 0) };
                     (u.key, u.name, u.level, u.was, u.of) = (key, [0; 12], BANNED, BANNED, y + 1);
+                    (u.flags, u.last) = (0, 0);
                     (u.used, u.noted, u.sent, u.wrote) = (self.quarter, self.quarter, sent, wrote);
                     self.user_count = self.user_count.max(x + 1);
                     if let Some(m) = self.marks.get_mut(x as usize) {
@@ -925,6 +968,10 @@ impl Node {
                     u.noted = u16::from_le_bytes([y, byte(b, 2)]);
                     u.used = u.noted;
                 }
+                let account = self.main(x);
+                if let Some(u) = self.users.get_mut(account as usize).filter(|_| LINKS && b.len() > 3) {
+                    u.last = x.saturating_add(1);
+                }
             }
             b'W' => {
                 if let Some(u) = self.users.get_mut(x as usize) {
@@ -935,7 +982,7 @@ impl Node {
                 }
                 // An app writes something: its own number for that. Ours comes with the message,
                 // which is the next one, or was here already when the log was tidied
-                if b.len() >= 13 {
+                if LINKS && b.len() >= 13 {
                     let (own, id) = (u32at(b, 9), if b.len() >= 17 { u32at(b, 13) } else { 0 });
                     let there = self.written.iter().position(|w| w.2 > 0 && (w.0, w.1) == (x, own));
                     let at = there.unwrap_or(self.written_next as usize % sync::WRITTEN);
@@ -1002,7 +1049,10 @@ impl Node {
                 self.last_id = self.last_id.max(id);
                 if kind == b'P' {
                     let writing = core::mem::take(&mut self.writing).checked_sub(1);
-                    if let Some(w) = writing.and_then(|n| self.written.get_mut(n as usize)) {
+                    let radio = writing.filter(|_| LINKS).and_then(|n| self.written.get(n as usize)).map_or(NOBODY, |w| w.0);
+                    // If the power failed before this one was written, the next one is another
+                    let theirs = self.main(radio) == byte(b, 5);
+                    if let Some(w) = writing.and_then(|n| self.written.get_mut(n as usize)).filter(|_| theirs) {
                         w.2 = id;
                     }
                     self.place(Message { id, at, room: byte(b, 4), from: byte(b, 5), to: byte(b, 6), len: b.len() as u8 });
@@ -1033,7 +1083,8 @@ impl Node {
             self.void_codes(account);
         }
         for u in self.users.iter_mut().take(self.user_count as usize).filter(|u| u.of == account.saturating_add(1)) {
-            u.flags = a.flags;
+            // Which app somebody has is different for each radio
+            u.flags = (a.flags & !APP) | (u.flags & APP);
             if a.is(GONE) {
                 (u.level, u.was, u.of) = (BANNED, BANNED, 0);
             } else if u.level == SYSOP && a.kept() != BANNED {
@@ -1133,7 +1184,9 @@ impl Node {
         if log {
             self.days_from = 0;
         }
-        let mut posts = MESSAGES / 64;
+        // What is deleted already may be enough
+        let gone = self.messages.iter().take(self.message_count as usize).filter(|m| LINKS && m.from == NOBODY).count();
+        let mut posts = (MESSAGES / 64).saturating_sub(gone);
         let mut count = 0;
         for i in 0..self.message_count as usize {
             let Some(m) = self.messages.get(i).copied() else { break };
@@ -1205,19 +1258,14 @@ impl Node {
             } else {
                 ok &= self.save(new, b'U', &[&[i, u.level], &u.key, &u.name]);
             }
-            if u.flags != 0 && u.of == 0 {
+            if u.flags != 0 && (u.of == 0 || u.is(APP)) {
                 ok &= self.save(new, b'F', &[&[i, u.flags]]);
             }
-            if u.used != self.quarter && u.of == 0 {
+            if u.used != self.quarter {
                 ok &= self.save(new, b'D', &[&[i], &u.used.to_le_bytes()]);
             }
             if u.sent > 0 || u.wrote > 0 {
-                // The newest that this radio wrote, in case it asks again
-                let last = (0..sync::WRITTEN).map(|n| (self.written_next as usize + n) % sync::WRITTEN);
-                let last = last.filter_map(|n| self.written.get(n).copied()).rfind(|w| w.0 == i && w.2 > 0);
-                let (own, id) = last.map_or(([0; 4], [0; 4]), |w| (w.1.to_le_bytes(), w.2.to_le_bytes()));
-                let known = if last.is_some() { 4 } else { 0 };
-                ok &= self.save(new, b'W', &[&[i], &u.sent.to_le_bytes(), &u.wrote.to_le_bytes(), own.get(..known).unwrap_or(&[]), id.get(..known).unwrap_or(&[])]);
+                ok &= self.save(new, b'W', &[&[i], &u.sent.to_le_bytes(), &u.wrote.to_le_bytes()]);
             }
             if let Some(x) = self.users.get_mut(i as usize) {
                 *x = User { noted: u.used, ..u };
@@ -1227,6 +1275,21 @@ impl Node {
                     ok &= self.save(new, b'M', &[&[i, r], &mark.to_le_bytes()]);
                 }
             }
+        }
+        for i in 0..self.user_count {
+            // Comes after all radios of the account
+            let Some(radio) = self.users.get(i as usize).filter(|_| LINKS).and_then(|u| u.last.checked_sub(1)) else { continue };
+            if self.main(radio) == i {
+                let used = self.users.get(radio as usize).map_or(0, |u| u.used);
+                ok &= self.save(new, b'D', &[&[radio], &used.to_le_bytes(), &[1]]);
+            }
+        }
+        // What apps wrote, the oldest first, in case one of them asks again
+        for n in (0..sync::WRITTEN).filter(|_| LINKS) {
+            let at = (self.written_next as usize + n) % sync::WRITTEN;
+            let Some(&(radio, own, id)) = self.written.get(at).filter(|w| w.2 > 0) else { continue };
+            let Some((sent, wrote)) = self.users.get(radio as usize).map(|u| (u.sent, u.wrote)) else { continue };
+            ok &= self.save(new, b'W', &[&[radio], &sent.to_le_bytes(), &wrote.to_le_bytes(), &own.to_le_bytes(), &id.to_le_bytes()]);
         }
         for i in 2..ROOMS as u8 {
             let Some(name) = self.rooms.get(i as usize).copied() else { break };
@@ -1415,7 +1478,7 @@ impl Node {
                 self.welcomes = 0;
             }
             // Time to try somebody again who wasn't there
-            for r in self.retry.iter_mut().filter(|r| (1..=minute).contains(*r)) {
+            for r in self.retry.iter_mut().chain(self.locked_retry.iter_mut().filter(|_| LINKS)).filter(|r| (1..=minute).contains(*r)) {
                 *r = 0;
                 self.fresh = true;
             }
@@ -1642,11 +1705,15 @@ impl Node {
                         self.next();
                         return;
                     };
-                    let cost = airtime((m.len as usize).saturating_sub(LOCKED + 1 + RECEIPTS + 9), self.sf, self.bw);
+                    let cost = airtime((m.len as usize).saturating_sub(LOCKED + 1 + RECEIPTS + 10), self.sf, self.bw);
                     if cost <= self.air {
                         self.air -= cost;
                         self.acks = if tries == 0 { [0; 4] } else { self.acks };
-                        self.command(SEND, &[&[2, AS_IT_IS, tries], &id.to_le_bytes(), &key], now, out);
+                        // First the way that the radio knows, then the one that this packet came. Later
+                        // one of them by chance: in turn, each packet might only ever get the same one
+                        let first = self.locked_failed.get(q.user as usize).is_none_or(|f| *f == 0);
+                        let turn = if first { tries } else { (hash(self.seed, &[&id.to_le_bytes(), &self.minute.to_le_bytes()]) >> 7) as u8 } & 1;
+                        self.command(SEND, &[&[2, AS_IT_IS, turn], &id.to_le_bytes(), &key], now, out);
                     }
                     return;
                 }
@@ -1680,11 +1747,19 @@ impl Node {
         }
         self.tries += 1;
         let Some(&Out { report, user, room, from, .. }) = self.queue.get(self.head as usize) else { return };
-        let failed = self.failed.get(user as usize).copied().unwrap_or(0);
-        let most = if failed > 0 { 1 } else if report || self.flooded { 2 } else { 4 };
+        let failed = if is_locked(room) { self.locked_failed.get(user as usize) } else { self.failed.get(user as usize) }.copied().unwrap_or(0);
+        // The same packet once more only helps on another way
+        let most = if failed > 0 { 1 } else if report || self.flooded || is_locked(room) { 2 } else { 4 };
         if self.tries >= most {
             // Skip the rest of this reply too, so nothing counts as read
             while self.next() {}
+            if is_locked(room) {
+                let wait = if failed < SOON && self.is_here(user) { 1 } else if failed < RETRIES { RETRY } else { RETRY_LATER };
+                if let (Some(f), Some(r)) = (self.locked_failed.get_mut(user as usize), self.locked_retry.get_mut(user as usize)) {
+                    (*f, *r) = (failed.saturating_add(1), self.minute + wait);
+                }
+                return;
+            }
             self.away(user, if failed < RETRIES { RETRY } else { RETRY_LATER });
             // Counted only for those who are tried again
             if let Some(f) = self.failed.get_mut(user as usize).filter(|_| self.retry.get(user as usize).is_some_and(|r| *r > 0)) {
@@ -1701,10 +1776,8 @@ impl Node {
     fn delivered(&mut self, disk: &mut impl Disk) {
         let Some(&Out { user, room, read, from, .. }) = self.queue.get(self.head as usize) else { return };
         self.next();
-        if let (Some(f), Some(r)) = (self.failed.get_mut(user as usize), self.retry.get_mut(user as usize)) {
-            self.fresh |= *f > 0;
-            (*f, *r) = (0, 0);
-        }
+        self.fresh |= self.failed.get(user as usize).is_some_and(|f| *f > 0) || self.locked_failed.get(user as usize).is_some_and(|f| *f > 0);
+        self.lives(user);
         if read == 0 {
             return;
         }
@@ -1762,10 +1835,18 @@ impl Node {
         if let (Some(h), Some(n)) = (self.here.get_mut(u as usize), self.helping.get_mut(u as usize)) {
             (*h, *n) = (self.minute + HERE + 1, HELPING);
         }
+        self.lives(u);
+        self.fresh = true;
+    }
+
+    /// Nothing has to wait for them any more.
+    fn lives(&mut self, u: u8) {
         if let (Some(f), Some(r)) = (self.failed.get_mut(u as usize), self.retry.get_mut(u as usize)) {
             (*f, *r) = (0, 0);
         }
-        self.fresh = true;
+        if let (Some(f), Some(r)) = (self.locked_failed.get_mut(u as usize), self.locked_retry.get_mut(u as usize)) {
+            (*f, *r) = (0, 0);
+        }
     }
 
     /// They don't confirm. Nothing more until they come back, and to users for
@@ -1889,18 +1970,18 @@ impl Node {
         for n in 0..4 * count {
             let turn = n.checked_div(count).unwrap_or(0);
             let (kind, last) = if turn < 2 { (ASKED_FOR, tried[0]) } else { (0, tried[1]) };
-            let waits = |m: &Message| m.from != NOBODY && m.room == QUEUE_ROOM | kind && (m.id > last) == turn.is_multiple_of(2);
+            let waits = |m: &Message| m.from != NOBODY && m.room & !UNSURE == QUEUE_ROOM | kind && (m.id > last) == turn.is_multiple_of(2);
             let Some(m) = self.messages.get(n.checked_rem(count).unwrap_or(0)).copied().filter(waits) else { continue };
             let may = |r: &u8| {
-                let later = self.retry.get(*r as usize).is_some_and(|r| *r > self.minute);
-                !later && self.is_member(*r) && (self.trusted(*r) || self.is_here(*r))
+                let later = |all: &[u32]| all.get(*r as usize).is_some_and(|r| *r > self.minute);
+                !later(&self.retry) && !later(&self.locked_retry) && self.is_member(*r) && (self.trusted(*r) || self.is_here(*r))
             };
             if !self.radios(m.to).any(|r| may(&r)) {
                 continue;
             }
             let mut raw = Buf::new();
-            let to = if self.unlocked_record(&m, disk, &mut raw).is_some() { raw.get().get(RECEIPTS).copied() } else { None };
-            let radio = self.radios(m.to).filter(may).find(|r| self.users.get(*r as usize).is_some_and(|x| x.key.first().copied() == to));
+            let known = self.unlocked_record(&m, disk, &mut raw).is_some();
+            let radio = self.radio_for(m.to, raw.get()).filter(|r| known && may(r));
             let Some((u, key)) = radio.and_then(|r| self.users.get(r as usize).map(|x| (r, x.key))) else { continue };
             let [asked, others] = &mut self.tried;
             *if kind > 0 { asked } else { others } = m.id;
@@ -1920,14 +2001,24 @@ impl Node {
         all.next().filter(|_| all.next().is_none())
     }
 
+    /// Which radio of this account can open what is in there.
+    fn radio_for(&self, account: u8, raw: &[u8]) -> Option<u8> {
+        let to = parts(raw).2.first()?;
+        self.radios(account).find(|r| self.users.get(*r as usize).is_some_and(|x| byte(&x.key, 0) == *to))
+    }
+
+    fn has_an_app(&self, radio: u8) -> bool {
+        self.users.get(radio as usize).is_some_and(|x| x.is(APP))
+    }
+
     /// Whether a packet with these two could be a private message between people here.
     pub fn between(&self, to: u8, from: u8) -> bool {
         let both = self.radio_by_hash(to).zip(self.radio_by_hash(from));
         LINKS && both.is_some_and(|(to, from)| self.main(to) != self.main(from))
     }
 
-    /// What is in the record of a locked message: its date, and the receipts and the packet.
-    fn unlocked_record(&self, m: &Message, disk: &mut impl Disk, raw: &mut Buf<220>) -> Option<u32> {
+    /// What is in the record of a locked message: its date, and in `raw` what `parts` is for.
+    fn unlocked_record(&self, m: &Message, disk: &mut impl Disk, raw: &mut Buf<{ LOCK + 1 }>) -> Option<u32> {
         let mut rec = [0u8; 260];
         disk.read(m.at, &mut rec);
         let body = rec.get(3..).and_then(|b| b.get(..m.len as usize)).filter(|b| is_locked(m.room) && u32at(b, 0) == m.id)?;
@@ -1939,10 +2030,10 @@ impl Node {
         unmarked(raw, &mut coded) && self.save(disk, b'P', &[&id.to_le_bytes(), &[room, from, to], &date.to_le_bytes(), coded.get()])
     }
 
-    /// The radio heard a private message from one person here to another, so many seconds ago:
-    /// the packet, without its header and path. It's locked, so all the board can do is keep
-    /// it and send it again. Returns whether that is taken care of.
-    pub fn overheard(&mut self, packet: &[u8], receipt: u32, on_radio: bool, ago: u32, now: Now, disk: &mut impl Disk) -> bool {
+    /// The radio heard a private message from one person here to another. It's locked, so all the
+    /// board can do is keep it and send it again. Returns whether that is taken care of.
+    pub fn overheard(&mut self, heard: &Overheard, now: Now, disk: &mut impl Disk) -> bool {
+        let Overheard { packet, way, receipt, on_radio, ago } = *heard;
         let now = self.dated(now);
         if !self.between(byte(packet, 0), byte(packet, 1)) || !(20..=184).contains(&packet.len()) {
             return false;
@@ -1950,24 +2041,24 @@ impl Node {
         let (Some(radio), Some(from)) = (self.radio_by_hash(byte(packet, 0)), self.radio_by_hash(byte(packet, 1))) else { return false };
         let (to, from) = (self.main(radio), self.main(from));
         let mut raw = Buf::new();
-        // Another try of the same message differs only in the first block, which has the time
-        // and which try it is. The first one stays: whoever wants to put rubbish in its place
-        // has to hear it before. If one block is all there is, nobody can tell it from another
-        // short message, so all of them stay: better twice than not at all. The same goes for
-        // the same text once more, after the app has asked about the first one
-        let same = |m: &&Message| is_locked(m.room) && (m.from, m.to) == (from, to) && m.len as usize == LOCKED + 1 + RECEIPTS + packet.len();
-        let mut there = None;
+        // Other tries of the same message differ only in the first block, which has the time and
+        // which try it is. But so do "Come at 5pm tomorrow" and "Come at 6pm tomorrow". So of
+        // those that look alike the first and the latest one stay: if the second one is another
+        // message, it's there too. If one block is all there is, all of them stay
+        let (mut there, mut alike, mut latest) = (None, 0, None);
         // Whoever plays a packet again can make up a receipt too. So only one with a number
         // that the app of the sender named says that the radio has it
         let mut sure = false;
-        for m in self.all().rev().filter(same).take(TRIES) {
+        for m in self.all().rev().filter(|m| is_locked(m.room) && (m.from, m.to) == (from, to)).take(LATEST) {
             let Some(date) = self.unlocked_record(m, disk, &mut raw) else { continue };
-            let (numbers, packed) = raw.get().split_at_checked(RECEIPTS).unwrap_or((&[], &[]));
+            let (numbers, _, packed) = parts(raw.get());
             let known = receipt > 0 && numbers.as_chunks::<4>().0.contains(&receipt.to_le_bytes());
-            let alike = packet.len() > 20 && m.room & ASKED_FOR == 0 && now.unix.saturating_sub(date) < 600 && packed.get(20..) == packet.get(20..);
-            if known || alike || packed == packet {
+            if known || packed == packet {
                 (there, sure) = (Some(m.id), known);
                 break;
+            }
+            if m.room == QUEUE_ROOM && packet.len() > 20 && now.unix.saturating_sub(date) < 600 && packed.get(20..) == packet.get(20..) {
+                (alike, latest) = (alike + 1, latest.or(Some(m.id)));
             }
         }
         if let Some(id) = there {
@@ -1977,7 +2068,7 @@ impl Node {
             return true;
         }
         // Without an app that says what it has, the receipt of the radio is all there is
-        if on_radio && !self.users.get(to as usize).is_some_and(|x| x.is(APP)) {
+        if on_radio && !self.has_an_app(radio) {
             return true;
         }
         let room = QUEUE_ROOM | if on_radio { ON_RADIO } else { 0 };
@@ -1988,7 +2079,9 @@ impl Node {
             return false;
         }
         let any = || self.all().filter(|m| is_locked(m.room) && !is_mail(m.room));
-        let oldest = if have >= if on_radio { FAVOURS_ON_RADIO } else { FAVOURS } {
+        let oldest = if alike > 1 && !on_radio {
+            latest.and_then(|id| self.numbered(id))
+        } else if have >= if on_radio { FAVOURS_ON_RADIO } else { FAVOURS } {
             self.all().find(two)
         } else if any().count() >= ALL_FAVOURS {
             // With more than 16 people some share a place, so the ones there are counted again
@@ -2011,22 +2104,23 @@ impl Node {
         } else {
             None
         };
-        if let Some(oldest) = oldest.copied() {
-            self.erase(&oldest, disk);
-        }
+        let oldest = oldest.copied();
         self.favours = self.favours.saturating_add(1);
+        // The way is only good to have
+        let way = Some(way).filter(|w| RECEIPTS + 1 + w.len() + packet.len() <= LOCK).unwrap_or(&[]);
         raw.clear();
-        let kept = raw.put(&receipt.to_le_bytes()) && raw.put(&[0; RECEIPTS - 4]) && raw.put(packet)
-            && self.save_locked(room, from, to, now.unix.saturating_sub(ago), raw.get(), disk);
-        // Whoever sent it has tried already. So not now, unless there is a sign of life
-        if self.retry.get(radio as usize) == Some(&0) && !self.is_here(radio) {
-            self.away(radio, RETRY);
+        let whole = raw.put(&receipt.to_le_bytes()) && raw.put(&[0; RECEIPTS - 4]) && raw.put(&[way.len() as u8]) && raw.put(way) && raw.put(packet);
+        let kept = whole && self.save_locked(room, from, to, now.unix.saturating_sub(ago), raw.get(), disk);
+        // Only now, or a power cut in between would take both
+        if let Some(oldest) = oldest.filter(|_| kept) {
+            self.erase(&oldest, disk);
         }
         self.fresh = true;
         kept
     }
 
-    /// A locked message to be sent as it is: the numbers of its receipts, and the packet.
+    /// A locked message to be sent as it is: the numbers of its receipts, 16 bytes, how long the
+    /// way is and the way as the radio gave it to `overheard`, and the packet.
     pub fn locked(&self, id: u32, disk: &mut impl Disk, out: &mut Buf<512>) -> bool {
         let mut raw = Buf::new();
         let there = self.numbered(id).copied().is_some_and(|m| self.unlocked_record(&m, disk, &mut raw).is_some());
@@ -2034,21 +2128,26 @@ impl Node {
         there && out.put(raw.get())
     }
 
-    /// The radio has it. Then other tries of the same message are of no use any more.
-    fn on_radio(&mut self, id: u32, disk: &mut impl Disk) {
-        let Some(m) = self.numbered(id).copied().filter(|m| is_locked(m.room)) else { return };
+    /// The radio has it. Then other tries of the same message are of no use any more. False if
+    /// the chip doesn't work, or it is gone.
+    fn on_radio(&mut self, id: u32, disk: &mut impl Disk) -> bool {
+        let Some(m) = self.numbered(id).copied().filter(|m| is_locked(m.room)) else { return false };
         let (mut raw, mut other) = (Buf::new(), Buf::new());
-        let receipts = self.unlocked_record(&m, disk, &mut raw).and_then(|_| raw.get().get(..RECEIPTS)).filter(|r| r.iter().any(|b| *b > 0) && m.room & ASKED_FOR > 0);
+        if self.unlocked_record(&m, disk, &mut raw).is_none() {
+            return false;
+        }
+        let receipts = parts(raw.get()).0;
+        let asked = |x: &Message| (x.from, x.to) == (m.from, m.to) && is_locked(x.room) && x.room & ASKED_FOR > 0;
         for n in 0..self.message_count as usize {
-            let Some(x) = self.messages.get(n).copied().filter(|x| x.id != id && (x.room, x.from, x.to) == (m.room, m.from, m.to)) else { continue };
-            if receipts.is_some() && self.unlocked_record(&x, disk, &mut other).is_some() && other.get().get(..RECEIPTS) == receipts {
+            let Some(x) = self.messages.get(n).copied().filter(|x| x.id != id && asked(&m) && asked(x)) else { continue };
+            if self.unlocked_record(&x, disk, &mut other).is_some() && parts(other.get()).0 == receipts {
                 self.erase(&x, disk);
             }
         }
-        if self.users.get(m.to as usize).is_some_and(|x| x.is(APP)) {
-            self.save(disk, b'H', &[&id.to_le_bytes(), &[m.room | ON_RADIO]]);
+        if self.radio_for(m.to, raw.get()).is_some_and(|r| self.has_an_app(r)) {
+            self.save(disk, b'H', &[&id.to_le_bytes(), &[m.room | ON_RADIO]])
         } else {
-            self.erase(&m, disk);
+            self.erase(&m, disk)
         }
     }
 
@@ -3282,8 +3381,10 @@ impl Node {
                     *x = of;
                 }
             }
-            if let Some(f) = self.failed.get_mut(account as usize) {
-                *f = 0;
+            let of = self.retry.get(account as usize).copied().unwrap_or(0);
+            self.lives(account);
+            if let Some(r) = self.retry.get_mut(account as usize) {
+                *r = of;
             }
         }
         // What is on its way to one of them says nothing about the other
@@ -3452,7 +3553,9 @@ impl Node {
                 return false;
             }
         }
-        self.save(disk, b'X', &[&m.id.to_le_bytes()]) && wipe(disk, m.at) && disk.forget()
+        // An older copy of what nobody can read may stay until the chip is swept anyway: doing
+        // that at once can take seconds, and the radio hears nothing meanwhile
+        self.save(disk, b'X', &[&m.id.to_le_bytes()]) && wipe(disk, m.at) && (is_locked(m.room) || disk.forget())
     }
 
     // Network statistics: adverts from repeaters and room servers only

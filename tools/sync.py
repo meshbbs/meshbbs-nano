@@ -503,7 +503,8 @@ class App:
     # Private messages from radio to radio, of which the board only has the locked packet
 
     async def waiting(self):
-        """What the board keeps for me or from me: number, from, to, state, time, receipt."""
+        """What the board keeps for me or from me: number, from, to, state, time, receipt, and how
+        long the packet is. Without a receipt, sender, time and length say which one it could be."""
         found, to = [], 0
         while True:
             a = await self.question(MISSING, bytes([QUEUE, 0]) + var(to))
@@ -514,8 +515,8 @@ class App:
                 number = number - step if number else step
                 author, reader, state = a.u8(), a.u8(), a.u8()
                 date = (date + a.signed()) & 0xFFFFFFFF
-                a.u8()   # how long the packet is
-                found.append((number, author, reader, state, date, a.u32()))
+                length = a.u8()
+                found.append((number, author, reader, state, date, a.u32(), length))
             if not more:
                 return found
             to = number - 1
@@ -531,14 +532,17 @@ class App:
 
     async def send_again(self, numbers):
         """My radio lost these before the phone had them. They come as usual, from the radio."""
-        await self.question(MISSING, bytes([QUEUE, PICK, 0, len(numbers)]) + b"".join(struct.pack("<I", n) for n in numbers))
+        numbers = list(numbers)
+        while numbers:
+            some, numbers = numbers[:34], numbers[34:]
+            await self.question(MISSING, bytes([QUEUE, PICK, 0, len(some)]) + b"".join(struct.pack("<I", n) for n in some))
 
-    async def was_heard(self, to, ago, tries, text, receipts, late=False):
-        """There was no receipt for a message to this account. The first of these tries was so
-        many seconds ago, and any of these receipts would have done. Tries after the fourth are
-        two bytes longer."""
+    async def was_heard(self, to, first, last, tries, text, receipts, late=False):
+        """There was no receipt for a message to this account. The first and the last of these
+        tries were so many seconds ago, and any of these receipts would have done. Tries after
+        the fourth are two bytes longer."""
         length = 4 + (5 + len(text.encode()) + 2 * late + 15) // 16 * 16
-        a = await self.question(HAND_IN, struct.pack("<BBHBBB", QUEUE, to, ago, tries, length, len(receipts)) + b"".join(struct.pack("<I", r) for r in receipts))
+        a = await self.question(HAND_IN, struct.pack("<BBHHBBB", QUEUE, to, first, last, tries, length, len(receipts)) + b"".join(struct.pack("<I", r) for r in receipts))
         return RESULTS[a.u8()]
 
     async def radios(self, account):
