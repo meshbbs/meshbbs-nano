@@ -2105,19 +2105,26 @@ impl Node {
         // those that look alike the first and the latest one stay: if the second one is another
         // message, it's there too. If one block is all there is, all of them stay
         let (mut there, mut alike, mut latest) = (None, 0, None);
-        // Whoever plays a packet again can make up a receipt too. So only one with a number
-        // that the app of the sender named says that the radio has it. If several have that
-        // number, it's the one with this packet, if that is here
+        // Whoever plays a packet again can make up a receipt too. So only one with that number
+        // says that the radio has it. What fits best counts: the same packet with that number, then
+        // the number if the app of the sender named it, then the same packet, and then the number
         let mut best = 0;
         for m in self.all().rev().filter(|m| is_locked(m.room) && (m.from, m.to) == (from, to)).take(LATEST) {
             let Some(date) = self.unlocked_record(m, disk, &mut raw) else { continue };
             let (numbers, _, packed) = parts(raw.get());
             let known = receipt > 0 && numbers.as_chunks::<4>().0.contains(&receipt.to_le_bytes());
-            let fits = 2 * known as u8 + (packed == packet) as u8;
+            let fits = match (packed == packet, known) {
+                (true, true) => 4,
+                (false, true) if m.room & ASKED_FOR > 0 => 3,
+                (true, false) => 2,
+                (false, true) => 1,
+                _ => 0,
+            };
             if fits > best {
                 (there, best) = (Some(m.id), fits);
             }
-            if fits == 3 {
+            // Without a receipt it doesn't matter which one it is
+            if fits == 4 || (fits > 0 && !(on_radio && receipt > 0)) {
                 break;
             }
             if m.room & !WANTED == QUEUE_ROOM && packet.len() > 20 && now.unix.saturating_sub(date) < 600 && packed.get(20..) == packet.get(20..) {
@@ -2125,8 +2132,8 @@ impl Node {
             }
         }
         if let Some(id) = there {
-            if on_radio && best > 1 {
-                self.on_radio(id, best == 3, disk);
+            if on_radio && best != 2 {
+                self.on_radio(id, best == 4, disk);
             }
             return true;
         }

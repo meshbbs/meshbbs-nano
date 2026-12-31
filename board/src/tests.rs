@@ -5334,6 +5334,37 @@ fn what_is_confirmed_is_certain() {
     assert_eq!(heard(&mut w, 1, 1, 9, (1, 2), &[6, 7, 8, 9]), 7);
 }
 
+/// Two messages without an app, and a receipt with the number of one comes with the packet of the
+/// other one. Nobody can say which one that is about, so nothing changes.
+#[test]
+fn a_number_of_another_one_confirms_nothing() {
+    for app in [false, true] {
+        let mut w = casa();
+        if app {
+            has_app(&mut w, 2);
+        }
+        w.unreachable.insert(2);
+        assert!(w.overhears(&locked(2, 1, 2, 0x31), 7, false));
+        assert!(w.overhears(&locked(2, 1, 3, 0x41), 0, false));
+        let before = waiting(&mut w, 1);
+        assert!(w.overhears(&locked(2, 1, 3, 0x41), 7, true));
+        assert_eq!((waiting(&mut w, 1), before.len()), (before, 2));
+        // A later try of the first one can have the same number, because there are only four
+        assert!(w.overhears(&locked(2, 1, 2, 0x35), 7, true));
+        assert_eq!(waiting(&mut w, 1).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), if app { vec![(0, 0), (1, 7)] } else { vec![(0, 0)] });
+    }
+    // Packets that are here already cost one look, as long as they come without a receipt
+    let mut w = casa();
+    for i in 0..15 {
+        assert!(w.overhears(&locked(2, 1, 1 + i % 5, i as u8 * 16), 0, false));
+    }
+    w.disk.read = 0;
+    assert!(w.overhears(&locked(2, 1, 5, 14 * 16), 0, false));
+    assert!(w.overhears(&locked(2, 1, 5, 14 * 16), 0, true));
+    assert!(w.overhears(&locked(2, 1, 5, 14 * 16), 9, false));
+    assert!(w.disk.read <= 3 * 260, "{}", w.disk.read);
+}
+
 /// The mailbox has few places left. If not all that could be it get one, the real one may be
 /// without. But what is left from an interrupted question doesn't matter.
 #[test]
