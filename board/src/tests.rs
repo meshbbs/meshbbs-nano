@@ -5204,24 +5204,46 @@ fn did_you_hear_it_if_the_chip_stops() {
 }
 
 /// Somebody makes up more packets of that length than there are places for one message. The next
-/// one that the app sends still counts, and gets its place.
+/// one that the app sends still counts, and gets its place. But not if there is another one again.
 #[test]
 fn more_than_there_are_places_for() {
-    let mut w = casa();
-    w.unreachable.insert(2);
-    for what in 0..=TRIES as u8 {
-        assert!(w.overhears(&locked(2, 1, 1, 0x11 + what * 16), 0, false));
+    for (before, since) in (TRIES - 1..19).flat_map(|b| (1..4).map(move |s| (b, s))) {
+        let mut w = casa();
+        w.unreachable.insert(2);
+        let packet = |i: usize| {
+            let mut p = locked(2, 1, 1, 0x11);
+            p[10] = i as u8;
+            p
+        };
+        for i in 0..before {
+            assert!(w.overhears(&packet(i), 0, false));
+        }
+        let ask = |w: &mut World, tries: u8| heard(w, 1, 1, 9, (tries, 1), &[6, 7, 8, 9]);
+        let named = |w: &mut World| waiting(w, 1).iter().filter(|m| m.4 == 6).map(|m| m.0).collect::<Vec<_>>();
+        let what = |w: &mut World, id: u32| {
+            let mut out = Buf::new();
+            assert!(w.n.locked(id, &mut w.disk, &mut out));
+            parts(out.get()).2[10] as usize
+        };
+        for _ in 0..4 {
+            // Even if the app says that it sent as many as there are places for
+            let tries = if before > TRIES { TRIES as u8 } else { 1 };
+            assert_eq!((ask(&mut w, tries), named(&mut w).len()), (7, before.min(TRIES)), "{before}");
+        }
+        // Whoever plays packets again comes later than the real one, so the first ones get a place
+        let all = named(&mut w).into_iter().rev().map(|id| what(&mut w, id)).collect::<Vec<_>>();
+        assert!(all.into_iter().eq(0..before.min(TRIES)), "{before}");
+        for i in 0..since {
+            assert!(w.overhears(&packet(before + i), 0, false));
+        }
+        if since > 1 {
+            assert_eq!(ask(&mut w, since as u8 - 1), 7, "{before} {since}");
+            continue;
+        }
+        assert_eq!((ask(&mut w, 1), named(&mut w).len()), (0, TRIES), "{before}");
+        let id = named(&mut w)[0];
+        assert_eq!(what(&mut w, id), before);
     }
-    let ask = |w: &mut World| heard(w, 1, 1, 9, (1, 1), &[6, 7, 8, 9]);
-    let named = |w: &mut World| waiting(w, 1).iter().filter(|m| m.4 == 6).count();
-    for _ in 0..3 {
-        assert_eq!((ask(&mut w), named(&mut w)), (7, TRIES));
-    }
-    let new = locked(2, 1, 1, 0xF1);
-    assert!(w.overhears(&new, 0, false));
-    assert_eq!((ask(&mut w), named(&mut w)), (0, TRIES));
-    let (id, mut out) = (waiting(&mut w, 1).iter().find(|m| m.4 == 6).unwrap().0, Buf::new());
-    assert!(w.n.locked(id, &mut w.disk, &mut out) && parts(out.get()).2 == new);
 }
 
 /// Nobody answered for the first round, so the app asks for both after the second one. What is
