@@ -12,6 +12,10 @@ struct Mem {
     power: Option<usize>,
     /// The same on a bare flash chip.
     flash: Option<Flash<Sim>>,
+    /// Bytes that were read.
+    read: usize,
+    /// The write that fails, counted from now. The next one works again.
+    fail: usize,
 }
 
 /// A small chip that behaves like a real one, and complains if misused.
@@ -96,6 +100,7 @@ impl Mem {
 
 impl Disk for Mem {
     fn read(&mut self, at: u32, buf: &mut [u8]) -> usize {
+        self.read += buf.len();
         if let Some(f) = &mut self.flash {
             return f.read(at, buf);
         }
@@ -105,6 +110,10 @@ impl Disk for Mem {
         n
     }
     fn write(&mut self, at: u32, data: &[u8]) -> bool {
+        self.fail = self.fail.saturating_sub(1);
+        if self.fail == 1 {
+            return false;
+        }
         if let Some(f) = &mut self.flash {
             return f.write(at, data);
         }
@@ -506,7 +515,7 @@ fn power_failure_at_any_moment() {
     w.dm(1, "first");
     let safe = w.disk.clone();
     for power in 0..40 {
-        let mut w = World::on(Mem { data: safe.data.clone(), power: Some(power), flash: None });
+        let mut w = World::on(Mem { data: safe.data.clone(), power: Some(power), flash: None, ..Mem::default() });
         let posted = w.dm(2, "second").contains("Posted");
         w.disk.power = None;
         let mut w = w.restart();
@@ -517,7 +526,7 @@ fn power_failure_at_any_moment() {
     }
     // Also while overwriting a deleted message
     for power in 0..30 {
-        let mut w = World::on(Mem { data: safe.data.clone(), power: Some(power), flash: None });
+        let mut w = World::on(Mem { data: safe.data.clone(), power: Some(power), flash: None, ..Mem::default() });
         w.dm(1, "D 1");
         w.disk.power = None;
         let mut w = w.restart();
@@ -802,7 +811,7 @@ fn rubbish() {
     // Random bytes as a log
     for _ in 0..300 {
         let data = (0..rnd(3_000)).map(|_| if rnd(4) == 0 { MARK } else { rnd(256) as u8 }).collect();
-        World::on(Mem { data, power: None, flash: None }).dm(1, "REGISTER alice");
+        World::on(Mem { data, power: None, flash: None, ..Mem::default() }).dm(1, "REGISTER alice");
     }
 }
 
@@ -2027,7 +2036,7 @@ fn a_private_room_is_never_open() {
     let mut w = World::hall();
     join(&mut w, 2);
     for power in 0..30 {
-        let mut w = World::room(Mem { data: w.disk.data.clone(), power: Some(power), flash: None });
+        let mut w = World::room(Mem { data: w.disk.data.clone(), power: Some(power), flash: None, ..Mem::default() });
         w.n.close(None, b"Casa", &mut w.disk);
         w.disk.power = None;
         let mut w = w.restart();
@@ -2047,7 +2056,7 @@ fn a_private_room_is_never_open() {
 #[test]
 fn a_log_from_before_there_were_users() {
     let old = include_bytes!("testdata/2026-12-29.log").to_vec();
-    let mut w = World::room(Mem { data: old, power: None, flash: None });
+    let mut w = World::room(Mem { data: old, power: None, flash: None, ..Mem::default() });
     w.login(1);
     assert_eq!(w.dm(1, "U"), "dora waiting, 0d\nalice sysop, 0d\nBob guest, 0d\ncarol guest, 0d\nevil banned, 0d\n");
     assert!(w.dm(2, "K").contains("3 Net") && w.dm(2, "M").contains("Bring a spoon"));
@@ -3106,7 +3115,7 @@ fn a_channel_is_logged_and_never_pushed() {
     assert_eq!(w.n.in_room(0, room).count(), 3);
     // Cut the power after every byte: a log is never a room to write in, or the reverse
     for power in 0..30 {
-        let mut w = World::room(Mem { data: casa().disk.data, power: Some(power), flash: None });
+        let mut w = World::room(Mem { data: casa().disk.data, power: Some(power), flash: None, ..Mem::default() });
         w.n.set_log(true, &mut w.disk);
         w.disk.power = None;
         let mut w = w.restart();
@@ -3580,7 +3589,7 @@ fn a_power_failure_never_splits_an_account() {
     let before = everybody(&w.n);
     for what in ["UNLINK 1", "UNLINK 2", "UNLINK"] {
         for power in 0..60 {
-            let mut w = World::room(Mem { data: start.clone(), power: Some(power), flash: None });
+            let mut w = World::room(Mem { data: start.clone(), power: Some(power), flash: None, ..Mem::default() });
             w.dm(2, what);
             w.disk.power = None;
             let mut w = w.restart();
@@ -5016,25 +5025,157 @@ fn one_try_on_the_phone_is_enough() {
     // Only Alice's app says what belongs together, so that one stays
     assert!(w.overhears(&locked(2, 1, 2, 0x70), 0, false));
     let id = w.n.last_id;
-    assert!(w.overhears(&locked(2, 1, 6, 0x71), 38, true));
+    assert!(w.overhears(&locked(2, 1, 6, 0x71), 37, true));
     assert_eq!(heard(&mut w, 1, 1, 9, (1, 2), &[37, 38, 39, 40]), 0);
     let id = waiting(&mut w, 2).iter().map(|m| m.0).find(|x| *x > id + 1).unwrap();
     assert_eq!(have(&mut w, 2, id), 1);
-    assert_eq!(waiting(&mut w, 2).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(1, 38)]);
-    // Alice knows about that number already, so she doesn't hear it twice
-    assert_eq!(states(&mut w), [(4, 37), (1, 38), (4, 27), (4, 9), (4, 0)]);
+    assert_eq!(waiting(&mut w, 2).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(1, 37)]);
+    // Alice hears it for that one too. For her app the number is the same
+    assert_eq!(states(&mut w), [(4, 37), (1, 37), (4, 27), (4, 9), (4, 0)]);
     let id = waiting(&mut w, 2)[0].0;
     assert_eq!(have(&mut w, 2, id), 1);
-    assert_eq!(states(&mut w), [(4, 37), (4, 27), (4, 9), (4, 0)]);
+    assert_eq!(states(&mut w), [(4, 37), (4, 37), (4, 27), (4, 9), (4, 0)]);
+    // The other way round: what Alice has named stays if he only has the one with that receipt
+    assert!(w.overhears(&locked(2, 1, 2, 0x72), 0, false));
+    let real = w.n.last_id;
+    assert!(w.overhears(&locked(2, 1, 6, 0x73), 47, true));
+    let other = w.n.last_id;
+    assert!(real < other);
+    assert_eq!(heard(&mut w, 1, 1, 9, (1, 2), &[47, 48, 49, 50]), 0);
+    assert_eq!(have(&mut w, 2, other), 1);
+    assert_eq!(waiting(&mut w, 2).iter().map(|m| (m.3, m.4)).collect::<Vec<_>>(), [(2, 47)]);
     // The chip can't be read for a moment. Then it's still there, and the app says it again
-    assert!(w.overhears(&locked(2, 1, 5, 0x60), 50, true));
+    assert!(w.overhears(&locked(2, 1, 5, 0x60), 60, true));
     let id = w.n.last_id;
     let at = w.n.numbered(id).unwrap().at as usize;
     let was = w.disk.data[at + 3];
     w.disk.data[at + 3] = !was;
     assert_eq!(have(&mut w, 2, id), 0);
     w.disk.data[at + 3] = was;
-    assert_eq!((have(&mut w, 2, id), states(&mut w)[0]), (1, (4, 50)));
+    assert_eq!((have(&mut w, 2, id), states(&mut w)[0]), (1, (4, 60)));
+}
+
+/// Hundreds can wait after a holiday, and while the board reads the radio hears nothing.
+#[test]
+fn many_at_once_are_one_pass() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    has_app(&mut w, 2);
+    let many = MAILBOX as u32 - 10;
+    // Two tries of each message, and the numbers have bytes that the log takes apart
+    let receipt = |i: u32| [0xFF00_00FF, 0xFFFF_0000, 0x00FF_FF00, 0xFFFF_FF00, 0x0100_FFFF, 0x0101_0101][i as usize % 6] ^ (i / 6) << 9;
+    for i in 0..many {
+        let mut raw = [0u8; RECEIPTS + 1 + 36];
+        raw[..4].copy_from_slice(&receipt(i / 2).to_le_bytes());
+        raw[4..8].copy_from_slice(&[9; 4]);
+        raw[RECEIPTS + 1..].copy_from_slice(&locked(2, 1, 2, i as u8));
+        assert!(w.n.save_locked(QUEUE_ROOM | ASKED_FOR | ON_RADIO, 0, 1, w.now.unix, &raw, &mut w.disk));
+        let m = *w.n.numbered(w.n.last_id).unwrap();
+        assert_eq!(first_receipt(&m, &mut w.disk), receipt(i / 2));
+    }
+    let first = w.n.last_id + 1 - many;
+    let all = |w: &World| w.n.all().filter(|m| is_locked(m.room)).map(|m| (m.id - first, m.room & DONE > 0)).collect::<Vec<_>>();
+    // Of messages 0 to 9 both tries, once the later one first, and of 10 to 14 only one
+    let ids = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 25, 26, 28];
+    let q = |ids: &[u32]| [&[11, ids.len() as u8][..], &ids.iter().flat_map(|i| var(first + i)).collect::<Vec<_>>()].concat();
+    w.disk.read = 0;
+    assert_eq!(asks(&mut w, 2, &q(&ids), 156).take(2), [11, 15]);
+    assert!(w.disk.read < many as usize * 20 * 2 + 25 * 600, "{}", w.disk.read);
+    let left = all(&w);
+    assert_eq!(left[..15], [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 25, 26, 28].map(|i| (i, true)));
+    assert_eq!((left[15], left.len()), ((30, false), many as usize - 15));
+    // So many and no more, and the answer says that
+    let ids: Vec<u32> = (0..40).map(|i| 30 + 2 * i).collect();
+    assert_eq!(asks(&mut w, 2, &q(&ids), 156).take(2), [11, 32]);
+    // The same from Alice, whose radio got the receipts
+    let ids: Vec<u32> = (0..5).map(|i| 95 + 2 * i).collect();
+    let before = all(&w).len();
+    assert_eq!((asks(&mut w, 1, &q(&ids), 156).take(2), all(&w).len()), (vec![11, 0], before - 5), "they are on the radio already");
+}
+
+/// The power fails while the other try goes. The board only says that all is done if it is.
+#[test]
+fn no_other_try_is_left_behind() {
+    for power in 0..200 {
+        let mut w = casa();
+        has_app(&mut w, 1);
+        has_app(&mut w, 2);
+        w.unreachable.insert(2);
+        for what in [0x31, 0x32] {
+            assert!(w.overhears(&locked(2, 1, 2, what), 0, false));
+        }
+        assert_eq!(heard(&mut w, 1, 1, 9, (2, 2), &[27, 28, 29, 30]), 0);
+        let id = waiting(&mut w, 2)[0].0;
+        w.disk.power = Some(power);
+        let done = asks(&mut w, 2, &[&[11, 1][..], &var(id)].concat(), 156).take(2)[1];
+        w.disk.power = None;
+        *w.n = Node::new();
+        w.n.boot(&mut w.disk, 7);
+        w.n.hall = true;
+        let left = waiting(&mut w, 2);
+        assert!(done == 0 || left.is_empty(), "{power} {left:?}");
+        for m in left {
+            asks(&mut w, 2, &[&[11, 1][..], &var(m.0)].concat(), 156);
+        }
+        assert_eq!(waiting(&mut w, 1).iter().map(|m| (m.0, m.3)).collect::<Vec<_>>(), [(id, 4)], "{power}");
+    }
+}
+
+/// Alice and Carol both wrote to Bob, two tries each, and somehow their apps name the same number.
+#[test]
+fn only_their_own_tries_go() {
+    let mut w = casa();
+    for who in [1, 2, 3] {
+        has_app(&mut w, who);
+    }
+    w.unreachable.insert(2);
+    for (from, what) in [(1, 0x31), (1, 0x32), (3, 0x51), (3, 0x52)] {
+        assert!(w.overhears(&locked(2, from, 2, what), 0, false));
+    }
+    for who in [1, 3] {
+        assert_eq!(heard(&mut w, who, 1, 9, (2, 2), &[27, 28, 29, 30]), 0);
+    }
+    let all = |w: &mut World| waiting(w, 2).iter().map(|m| (m.0, m.1)).collect::<Vec<_>>();
+    let before = all(&mut w);
+    assert_eq!(before.iter().map(|m| m.1).collect::<Vec<_>>(), [2, 2, 0, 0]);
+    let say = |w: &mut World, who: u8, what: u8, id: u32| asks(w, who, &[&[what, 1][..], &var(id)].concat(), 156).take(2)[1];
+    let start = w.disk.data.clone();
+    // It's none of Carol's business what Alice wrote, and nobody has seen what isn't there yet
+    assert_eq!((say(&mut w, 3, 11, before[2].0), say(&mut w, 1, 14, before[2].0), say(&mut w, 2, 14, before[2].0)), (0, 0, 0));
+    assert_eq!(all(&mut w), before);
+    assert_eq!(say(&mut w, 2, 11, before[0].0), 1);
+    assert_eq!(all(&mut w), before[2..]);
+    // The chip fails once, at any moment. The board only says that all is done if it is
+    let safe = w.disk.data.clone();
+    let mut failed = 0;
+    for fail in 2..12 {
+        w.disk.data = safe.clone();
+        *w.n = Node::new();
+        w.n.boot(&mut w.disk, 7);
+        w.n.hall = true;
+        assert_eq!(all(&mut w), before[2..]);
+        w.disk.fail = fail;
+        let done = say(&mut w, 2, 11, before[3].0);
+        w.disk.fail = 0;
+        assert!(done == 0 || all(&mut w).is_empty(), "{fail}");
+        failed += (done == 0) as u8;
+        for m in all(&mut w) {
+            say(&mut w, 2, 11, m.0);
+        }
+        assert!(all(&mut w).is_empty());
+        // Whichever of the two it is
+        assert_eq!(waiting(&mut w, 1).iter().map(|m| m.3).collect::<Vec<_>>(), [4], "{fail}");
+    }
+    assert!((3..10).contains(&failed), "{failed}");
+    // One from each of them in the same question
+    w.disk.data = start;
+    *w.n = Node::new();
+    w.n.boot(&mut w.disk, 7);
+    w.n.hall = true;
+    assert_eq!(asks(&mut w, 2, &[&[11, 2][..], &var(before[0].0), &var(before[2].0)].concat(), 156).take(2), [11, 2]);
+    for (who, id) in [(3, before[0].0), (1, before[2].0)] {
+        assert_eq!(waiting(&mut w, who).iter().map(|m| (m.0, m.3)).collect::<Vec<_>>(), [(id, 4)]);
+    }
 }
 
 /// The power fails at any moment while Bob's app says that it has it.

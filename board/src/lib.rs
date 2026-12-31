@@ -234,6 +234,8 @@ const LOCKED: usize = 11;
 const LOCK: usize = 255 - LOCKED - 1;
 /// As many tries of one message as an app can ask for at once.
 const TRIES: usize = 8;
+/// So many messages in one Have.
+const AT_ONCE: usize = 32;
 /// Among so many of the latest between two people the board looks for the same one.
 const LATEST: usize = 3 * TRIES;
 /// So many days it waits for a radio, and then for the app.
@@ -464,6 +466,24 @@ fn parts(raw: &[u8]) -> (&[u8], &[u8], &[u8]) {
     let (receipts, rest) = raw.split_at_checked(RECEIPTS).unwrap_or_default();
     let (way, packet) = rest.split_first().and_then(|(n, rest)| rest.split_at_checked(*n as usize)).unwrap_or_default();
     (receipts, way, packet)
+}
+
+/// The first number in there, by which the board knows a message that the app of the sender asked
+/// about, or 0. Without reading all of it.
+fn first_receipt(m: &Message, disk: &mut impl Disk) -> u32 {
+    let mut rec = [0u8; 3 + LOCKED + 5];
+    disk.read(m.at, &mut rec);
+    let (head, coded) = rec.split_at(3 + LOCKED);
+    if u32at(head, 3) != m.id {
+        return 0;
+    }
+    // The same as in `marked`
+    let mut left = (!byte(coded, 0)).wrapping_sub(1);
+    let mut number = [0u8; 4];
+    for (to, from) in number.iter_mut().zip(coded.iter().skip(1)) {
+        (*to, left) = if left == 0 { (MARK, (!*from).wrapping_sub(1)) } else { (*from, left - 1) };
+    }
+    u32::from_le_bytes(number)
 }
 
 /// Whether two lists of receipts have one in common. 0 means that nobody knows it.
@@ -2159,13 +2179,14 @@ impl Node {
     /// The radio has it. Then other tries of the same message are of no use any more. False if
     /// the chip doesn't work, or it is gone.
     fn on_radio(&mut self, id: u32, disk: &mut impl Disk) -> bool {
+        self.erase_tries(&[id], disk) && self.only_on_radio(id, disk)
+    }
+
+    fn only_on_radio(&mut self, id: u32, disk: &mut impl Disk) -> bool {
         let Some(m) = self.numbered(id).copied().filter(|m| is_locked(m.room) && m.room & DONE == 0) else { return false };
         let mut raw = Buf::new();
         if self.unlocked_record(&m, disk, &mut raw).is_none() {
             return false;
-        }
-        if m.room & ASKED_FOR > 0 {
-            self.erase_tries(&m, parts(raw.get()).0, disk);
         }
         if self.radio_for(m.to, raw.get()).is_some_and(|r| self.has_an_app(r)) {
             self.save(disk, b'H', &[&id.to_le_bytes(), &[(m.room | ON_RADIO) & !WANTED]])
@@ -2174,25 +2195,38 @@ impl Node {
         }
     }
 
-    /// The other tries of the same message, as far as the app of the sender said which they are.
-    fn erase_tries(&mut self, m: &Message, receipts: &[u8], disk: &mut impl Disk) {
-        let mut other = Buf::new();
-        let asked = |x: &Message| x.id != m.id && (x.from, x.to) == (m.from, m.to) && is_locked(x.room) && x.room & ASKED_FOR > 0;
-        for n in 0..self.message_count as usize {
-            let Some(x) = self.messages.get(n).copied().filter(asked) else { continue };
-            if self.unlocked_record(&x, disk, &mut other).is_some() && share(parts(other.get()).0, receipts) {
-                self.erase(&x, disk);
+    /// The other tries of these messages go, as far as the app of the sender said which they are:
+    /// anybody near can make up a receipt. Of those that are in the list themselves the first one
+    /// stays. All at once, because hundreds can wait, and the radio hears nothing meanwhile. False
+    /// if the chip doesn't work.
+    fn erase_tries(&mut self, ids: &[u32], disk: &mut impl Disk) -> bool {
+        let named = |m: &Message| is_locked(m.room) && m.room & ASKED_FOR > 0;
+        let mut these = [(0, (0, 0), 0); AT_ONCE];
+        for (this, id) in these.iter_mut().zip(ids) {
+            if let Some(m) = self.numbered(*id).copied().filter(named) {
+                *this = (m.id, (m.from, m.to), first_receipt(&m, disk));
             }
         }
+        let mut fine = true;
+        for n in 0..self.message_count as usize {
+            let Some(x) = self.messages.get(n).copied().filter(named) else { continue };
+            if these.iter().all(|t| t.2 == 0 || t.1 != (x.from, x.to)) {
+                continue;
+            }
+            let number = first_receipt(&x, disk);
+            if these.iter().find(|t| t.2 == number && t.1 == (x.from, x.to)).is_some_and(|t| number > 0 && t.0 != x.id) {
+                fine &= self.erase(&x, disk);
+            }
+        }
+        fine
     }
 
     /// The app of the recipient has it, so the packet goes. If the sender has an app too, it
-    /// gets to know that from what is left, once for each message.
+    /// gets to know that from what is left.
     fn on_phone(&mut self, m: &Message, disk: &mut impl Disk) -> bool {
-        let (mut raw, mut other, mut coded) = (Buf::new(), Buf::new(), Buf::new());
+        let mut raw = Buf::new();
         // If the chip can't be read just now, the app says it again later
         let Some(date) = self.unlocked_record(m, disk, &mut raw) else { return false };
-        self.erase_tries(m, parts(raw.get()).0, disk);
         if !self.radios(m.from).any(|r| self.has_an_app(r)) {
             return self.erase(m, disk);
         }
@@ -2203,13 +2237,9 @@ impl Node {
             *len = packet.len() as u8;
         }
         let done = |x: &&Message| is_locked(x.room) && x.room & DONE > 0;
-        let mut same = |x: &Message| self.unlocked_record(x, disk, &mut other).is_some() && share(parts(other.get()).0, receipts);
-        if self.all().filter(done).any(|x| (x.from, x.to) == (m.from, m.to) && same(x)) {
-            return self.erase(m, disk);
-        }
         // With the same number, so it takes the place of the other one
         let what = [QUEUE_ROOM | DONE | ON_RADIO, m.from, m.to];
-        if !(unmarked(&rest, &mut coded) && self.save(disk, b'P', &[&m.id.to_le_bytes(), &what, &date.to_le_bytes(), coded.get()])) {
+        if !(unmarked(&rest, &mut raw) && self.save(disk, b'P', &[&m.id.to_le_bytes(), &what, &date.to_le_bytes(), raw.get()])) {
             return false;
         }
         let gone = wipe(disk, m.at);

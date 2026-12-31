@@ -226,6 +226,30 @@ int main() {
   measure("... and when somebody has flooded the board", [&] { counted([&] { return overhear(WHO, 4, 2); }); });
   const uint8_t waits[] = {2, 200, 0, 0};
   ask("App: what is waiting", WHO, waits, 4);
+  // After a long holiday: as many messages from one to another as there is room for, and then
+  // the app of the recipient has some of them
+  const uint8_t app[] = {1, 0, 1};
+  uint32_t waiting = 0;
+  for (uint32_t i = 0; i < 700; i++) {
+    pass(40000, 2000);
+    overhear(3, WHO, 5000 + i);
+    uint8_t h[18] = {10, 200, 3, 1, 0, 0, 0, 1, 84, 2}; uint32_t r = 70000 + i; memcpy(h + 10, &r, 4); h[17] = 1;
+    memcpy(bbs_input(), h, 18);
+    if (bbs_ask(key(WHO), 18, now(), 156, ms, now()) && bbs_output()[0] == 10 && bbs_output()[1] == 0) waiting++;
+  }
+  pass(3600000, 1000);
+  ask("App: hello", 3, app, 3);
+  pass(600000, 1000);
+  ask("App: what is waiting, after a holiday", 3, waits, 4);
+  uint8_t have[156] = {11}; uint32_t n = 2, id = 0;
+  auto number = [](const uint8_t*& p) { uint32_t v = 0, s = 0; do { v |= (*p & 127u) << s; s += 7; } while (*p++ & 128); return v; };
+  for (const uint8_t* p = bbs_output() + 2; have[1] < 10; have[1]++) {
+    uint32_t step = number(p); id = id ? id - step : step;
+    p += 3; number(p); p += 5;
+    uint32_t v = id; do { have[n++] = (v & 127) | (v > 127) << 7; v >>= 7; } while (v);
+  }
+  ask("App: ten of them are on the phone", 3, have, n);
+  say("of %u waiting, %u are on the phone\n", (unsigned)waiting, (unsigned)bbs_output()[1]);
   reachable = true;
   while (bbs_sweep());   // which happened long ago
   bbs_tidy();

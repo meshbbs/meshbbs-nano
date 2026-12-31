@@ -760,7 +760,7 @@ impl Node {
         let me = self.main(u);
         // The board may have heard it a bit later, and this question took a moment too
         let time = now.unix.saturating_sub(first.min(3600) + 5)..=now.unix.saturating_sub(last.min(first)).saturating_add(5);
-        let (mut raw, mut other) = (Buf::new(), Buf::new());
+        let mut raw = Buf::new();
         // Those that could be it, those that are known to be, and whether one is from this time
         let (mut found, mut known, mut there, mut done) = ([0u32; crate::TRIES], [0u32; crate::TRIES], false, false);
         for m in self.all().filter(|m| crate::is_locked(m.room) && (m.from, m.to) == (me, to)) {
@@ -804,8 +804,7 @@ impl Node {
                 let Some(m) = self.numbered(id).copied() else { continue };
                 let Some(date) = self.unlocked_record(&m, disk, &mut raw) else { continue };
                 // The power failed after the new one was there, and before this one went
-                let twin = |id: &u32| *id > m.id && self.numbered(*id).is_some_and(|x| self.unlocked_record(x, disk, &mut other).is_some()) && crate::parts(other.get()).2 == crate::parts(raw.get()).2;
-                if known.iter().any(twin) {
+                if known.iter().any(|id| *id > m.id && self.is_twin(*id, crate::parts(raw.get()).2, disk)) {
                     self.erase(&m, disk);
                     continue;
                 }
@@ -843,19 +842,33 @@ impl Node {
         Some(())
     }
 
+    /// Whether it has the same packet. By itself, because the stack is small.
+    #[inline(never)]
+    fn is_twin(&self, id: u32, packet: &[u8], disk: &mut impl Disk) -> bool {
+        let mut other = Buf::new();
+        self.numbered(id).is_some_and(|x| self.unlocked_record(x, disk, &mut other).is_some()) && crate::parts(other.get()).2 == packet
+    }
+
     /// The app has these now, so nobody needs them here any more. If the sender's app says it,
     /// the other radio has confirmed them there, which the board can miss. That can come late, so
     /// that it knows what is on the other phone is a question of its own.
     fn have(&mut self, u: u8, mut q: Reader, what: u8, disk: &mut impl Disk, out: &mut Buf<ANSWER>) -> Option<()> {
         let (count, me) = (q.u8()?, self.main(u));
-        let mut done = 0;
-        for _ in 0..count {
-            let id = q.var()?;
+        let (mut ids, mut done) = ([0; crate::AT_ONCE], 0);
+        for (id, _) in ids.iter_mut().zip(0..count) {
+            *id = q.var()?;
+            if self.numbered(*id).is_none_or(|m| !self.is_waiting(m, me)) {
+                *id = 0;
+            }
+        }
+        // If that doesn't work, the app says all of it again
+        let fine = what == SEEN || self.erase_tries(&ids, disk);
+        for id in ids.into_iter().filter(|id| fine && *id > 0) {
             let Some(m) = self.numbered(id).copied().filter(|m| self.is_waiting(m, me)) else { continue };
             done += match (what, m.room & crate::DONE > 0) {
                 (SEEN, true) => self.erase(&m, disk),
                 (HAVE, false) if m.to == me => self.on_phone(&m, disk),
-                (HAVE, false) if m.room & crate::ON_RADIO == 0 => self.on_radio(id, disk),
+                (HAVE, false) if m.room & crate::ON_RADIO == 0 => self.only_on_radio(id, disk),
                 _ => false,
             } as u8;
         }
