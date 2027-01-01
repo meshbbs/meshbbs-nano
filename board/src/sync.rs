@@ -224,7 +224,7 @@ impl Node {
                 self.has_app(u, byte(q.0, 1) & 1 > 0, disk);
                 self.hello(u, q, most, now, out)
             }
-            Some(MISSING) if crate::is_locked(byte(q.0, 0)) => self.waiting_for(u, q, most, disk, out),
+            Some(MISSING) if crate::LINKS && byte(q.0, 0) == crate::QUEUE_ROOM => self.waiting_for(u, q, most, disk, out),
             Some(MISSING) => self.missing(u, q, most, disk, out),
             Some(REST) => self.rest(u, q, most, disk, out),
             Some(WRITE) => self.written(u, q, sent, now, disk, out),
@@ -233,7 +233,7 @@ impl Node {
             Some(DAYS) => self.days(u, q, most, disk, out),
             Some(SKETCH) => self.sketch(u, q, most, disk, out),
             Some(KEY) => self.key(u, q, out),
-            Some(HAND_IN) if crate::is_locked(byte(q.0, 0)) => self.was_heard(u, q, now, disk, out),
+            Some(HAND_IN) if crate::LINKS && byte(q.0, 0) == crate::QUEUE_ROOM => self.was_heard(u, q, now, disk, out),
             Some(HAND_IN) => self.hand_in(u, q, now, disk, out),
             Some(what @ (HAVE | SEEN)) => self.have(u, q, what, disk, out),
             Some(RADIOS) => self.radios_of(q, most, out),
@@ -449,7 +449,7 @@ impl Node {
         }
         let id = if report {
             // With the same limits as any other private message
-            let mut last = Err(NOWHERE);
+            let (mut last, posted) = (Err(NOWHERE), self.posted);
             for i in (0..self.user_count).filter(|i| *i != d.from) {
                 if self.in_charge(i) {
                     last = match last {
@@ -459,6 +459,8 @@ impl Node {
                     };
                 }
             }
+            // One, however many get it
+            self.posted = posted.wrapping_add(last.is_ok() as u32);
             last
         } else {
             self.keep(u, room, to, text, now, disk).ok_or(BROKEN)
@@ -710,15 +712,29 @@ impl Node {
         out.put(&[MISSING, 0]);
         if how & PICK != 0 {
             let count = q.u8()? as usize;
-            for id in q.0.get(..count * 4)?.as_chunks::<4>().0 {
+            let ids = q.0.get(..count * 4)?.as_chunks::<4>().0;
+            self.arrive(u, disk);
+            let mut radios = [crate::NOBODY; crate::RADIOS];
+            for id in ids {
                 let id = u32::from_le_bytes(*id);
                 let mine = self.numbered(id).copied().filter(|m| self.is_waiting(m, me) && m.to == me);
-                let wanted = |m: &Message| (m.room & !crate::ON_RADIO) | crate::WANTED;
-                if let Some(m) = mine.filter(|m| m.room != wanted(m)) {
-                    self.save(disk, b'H', &[&id.to_le_bytes(), &[wanted(&m)]]);
+                let Some(m) = mine else { continue };
+                let wanted = crate::on_chip(m.room & !crate::ON_RADIO) | crate::WANTED;
+                // What is only in memory is no reason to write to the chip. And if it still has to go out,
+                // it does that also if the chip can't be written
+                let known = crate::on_chip(m.room) == wanted || self.save(disk, b'H', &[&id.to_le_bytes(), &[wanted]]);
+                self.mark(id, crate::WANTED, true);
+                if known || m.room & crate::ON_RADIO == 0 {
+                    let radio = self.wants(u, &m, disk).filter(|r| !radios.contains(r));
+                    if let (Some(r), Some(free)) = (radio, radios.iter_mut().find(|r| **r == crate::NOBODY)) {
+                        *free = r;
+                    }
                 }
             }
-            self.arrive(u);
+            // What else was in vain gets a chance now and then, or it would always be only these
+            if self.one_in_eight(u as u32) {
+                self.new_chance(&radios, disk);
+            }
             return Some(());
         }
         let to = if to == 0 { u32::MAX } else { to };
@@ -853,6 +869,7 @@ impl Node {
                     result = BROKEN;
                     break;
                 }
+                self.renumber(&m);
                 match oldest.map(core::mem::take).and_then(|id| self.numbered(id).copied()) {
                     Some(oldest) => {
                         self.erase(&oldest, disk);
@@ -860,8 +877,11 @@ impl Node {
                     None => old += 1,
                 }
                 if sure {
-                    // It's real, so it was no favour
+                    // It's real, so it was no favour, and it doesn't wait behind others
                     self.favours = self.favours.saturating_sub(1);
+                    if let Some(r) = self.radio_for(to, raw.get()).filter(|_| m.room & crate::ON_RADIO == 0) {
+                        self.once_more(r);
+                    }
                     result = KEPT;
                 }
             }

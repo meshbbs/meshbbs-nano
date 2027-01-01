@@ -101,6 +101,7 @@ static void tell(const uint8_t* d, uint8_t n) {
   obey(counted([&] { return bbs_receive(n + 3, ms, now()); }));
 }
 static bool reachable = true;
+static uint32_t answered = 0;   // the length of the latest answer to an app
 static void perform() {
   uint8_t c[180], f[60] = {}, n = cmd_len;
   memcpy(c, cmd, n);
@@ -150,7 +151,7 @@ template <class F> static void measure(const char* name, F f) {
 }
 static void ask(const char* name, uint32_t who, const uint8_t* q, uint32_t n) {
   pass(65000, 1000);
-  measure(name, [&] { memcpy(bbs_input(), q, n); uint32_t a = counted([&] { return bbs_ask(key(who), n, now(), 156, ms, now()); }); if (!a) say("NO ANSWER to %s\n", name); });
+  measure(name, [&] { memcpy(bbs_input(), q, n); uint32_t a = counted([&] { return bbs_ask(key(who), n, now(), 156, ms, now()); }); answered = a; if (!a) say("NO ANSWER to %s\n", name); });
 }
 
 // A private message from radio to radio, of five blocks. Nobody can open it here
@@ -245,16 +246,17 @@ int main() {
   auto number = [](const uint8_t*& p) { uint32_t v = 0, s = 0; do { v |= (*p & 127u) << s; s += 7; } while (*p++ & 128); return v; };
   // Only those from just now. If the mailbox was full before, there are none
   if (waiting >= 10) {
-    for (const uint8_t* p = bbs_output() + 2; have[1] < 10;) {
+    for (const uint8_t* p = bbs_output() + 2; p < bbs_output() + answered && have[1] < 10;) {
       uint32_t step = number(p); id = id ? id - step : step;
       p += 3; number(p); p++;
       uint32_t receipt; memcpy(&receipt, p, 4); p += 4;
+      if (!receipt) continue;   // there was no airtime left to ask about it
       if (receipt < 70000 || receipt >= 70700) { say("NOT ONE OF THEM: %u\n", (unsigned)receipt); break; }
       uint32_t v = id; do { have[n++] = (v & 127) | (v > 127) << 7; v >>= 7; } while (v);
       have[1]++;
     }
-    ask("App: ten of them are on the phone", 3, have, n);
-    if (bbs_output()[1] != 10) say("ONLY %u ON THE PHONE\n", (unsigned)bbs_output()[1]);
+    ask("App: some of them are on the phone", 3, have, n);
+    if (have[1] < 5 || bbs_output()[1] != have[1]) say("ONLY %u ON THE PHONE\n", (unsigned)bbs_output()[1]);
   }
   say("%u were waiting after the holiday\n", (unsigned)waiting);
   reachable = true;

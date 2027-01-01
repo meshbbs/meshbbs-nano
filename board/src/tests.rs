@@ -144,6 +144,8 @@ struct World {
     contacts: Vec<[u8; 32]>,
     inbox: VecDeque<Vec<u8>>,
     unreachable: HashSet<u8>,
+    /// Nobody confirms a text that begins like this.
+    lost: Option<&'static str>,
     /// Confirm the previous attempt while the radio is accepting the next.
     late: bool,
     dead: bool,
@@ -157,6 +159,8 @@ struct World {
     turns: Vec<u8>,
     /// No radio can open these, so none confirms them.
     rubbish: Vec<Vec<u8>>,
+    /// The radio here doesn't take these.
+    refused: Vec<Vec<u8>>,
     /// The date on the last of them.
     when: u32,
     acks: u32,
@@ -186,6 +190,7 @@ impl World {
             contacts: (1..=40).map(|n| [n; 32]).collect(),
             inbox: VecDeque::new(),
             unreachable: HashSet::new(),
+            lost: None,
             late: false,
             dead: false,
             sent: vec![],
@@ -193,6 +198,7 @@ impl World {
             passed: vec![],
             turns: vec![],
             rubbish: vec![],
+            refused: vec![],
             when: 0,
             acks: 0,
             clock: 0,
@@ -307,6 +313,9 @@ impl World {
                 let mut packet = Buf::new();
                 assert!(c.len() == 13 && self.n.locked(u32at(c, 3), &mut self.disk, &mut packet));
                 let known = u32at(packet.get(), 0);
+                if self.refused.iter().any(|r| r == parts(packet.get()).2) {
+                    return vec![vec![1, 3]];
+                }
                 self.passed.push((self.now.ms, c[7], parts(packet.get()).2.to_vec()));
                 self.turns.push(c[2]);
                 self.acks += 1;
@@ -331,6 +340,7 @@ impl World {
                 let own = text.strip_prefix("» ").filter(|_| self.n.hall && author.is_empty());
                 self.signs.push(own.is_some());
                 let text = author + own.unwrap_or(text);
+                let lost = self.lost.is_some_and(|l| text.starts_with(l));
                 self.when = u32at(c, 3);
                 self.sent.push((self.now.ms, c[7], c[2], text));
                 let before = self.acks;
@@ -344,7 +354,7 @@ impl World {
                 f.extend(self.acks.to_le_bytes());
                 f.extend(4000u32.to_le_bytes());
                 v.push(f);
-                if !self.late && !self.unreachable.contains(&c[7]) {
+                if !self.late && !lost && !self.unreachable.contains(&c[7]) {
                     v.push(ack(self.acks));
                 }
                 v
@@ -861,7 +871,7 @@ fn rubbish_for(mut w: World, rnd: &mut impl FnMut(usize) -> usize) {
             _ => {
                 let role = [Role::Guest, Role::Guest, Role::User, Role::Owner][rnd(4)];
                 w.n.login(&[1 + rnd(40) as u8; 32], role, &mut w.disk);
-                w.n.stay(&[1 + rnd(40) as u8; 32]);
+                w.n.stay(&[1 + rnd(40) as u8; 32], &mut w.disk);
                 // Now and then a week, so that accounts go too
                 w.pass(if rnd(20) == 0 { 600_000_000 } else { rnd(100_000) as u64 })
             }
@@ -1254,7 +1264,7 @@ fn posts_keep_coming_while_the_room_is_open() {
     w.login(3);
     let open = |w: &mut World, who: u8, minutes: u32| {
         for _ in 0..minutes * 2 / 3 {
-            w.n.stay(&[who; 32]);
+            w.n.stay(&[who; 32], &mut w.disk);
             w.pass(90_000);
         }
     };
@@ -1288,7 +1298,7 @@ fn posts_keep_coming_while_the_room_is_open() {
     }
     // Nobody else gets anything out of it
     for who in [2, 9] {
-        w.n.stay(&[who; 32]);
+        w.n.stay(&[who; 32], &mut w.disk);
     }
     w.dm(4, "REGISTER dora");
     w.pass(60_000);
@@ -4384,8 +4394,10 @@ fn a_report_reaches_those_in_charge() {
         let mut a = asks(w, who, &[&[4, MAIL, NOBODY][..], &own.to_le_bytes(), b"Report of #12: spam"].concat(), 156);
         (a.u8(), a.u8())
     };
+    let posted = w.n.posted;
     assert_eq!(report(&mut w, 2, 77), (4, 0));
     assert_eq!(report(&mut w, 2, 77), (4, 0), "the same again is the same");
+    assert_eq!(w.n.posted, posted + 1, "one, however many get it");
     let got: Vec<_> = w.n.all().filter(|m| m.room == MAIL && m.from == 1).map(|m| m.to).collect();
     assert_eq!(got, [0, 2]);
     w.pass(HOUR);
@@ -4648,6 +4660,126 @@ fn a_locked_message_waits_for_the_radio() {
     sound(&mut w);
 }
 
+/// Bob's radio doesn't know Alice's, so it can't open what she writes, and doesn't say so either.
+/// He has no app that adds her by itself, so the board says once how to do it.
+#[test]
+fn who_has_no_app_hears_how_to_add_somebody() {
+    let hint = "alice wants to write to you, but your radio may not know alice yet. Copy the next message to add alice to your contacts.";
+    let link = format!("meshcore://contact/add?name=alice&public_key={}&type=1", "01".repeat(32));
+    let one = locked(2, 1, 3, 0x10);
+    let start = |app: bool, asks: bool| {
+        let mut w = casa();
+        has_app(&mut w, 1);
+        if app {
+            has_app(&mut w, 2);
+        }
+        w.rubbish.push(one.clone());
+        assert!(w.overhears(&one, 0, false));
+        if asks {
+            assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+        }
+        w.sent.clear();
+        w
+    };
+    // Whoever has our app needs no hint. And without the app of the sender it may be made up
+    for (app, asks) in [(true, true), (false, false)] {
+        let mut w = start(app, asks);
+        days(&mut w, 3);
+        assert_eq!((to(&w, 2), w.passed.len() > 5), (vec![], true));
+    }
+    let mut w = start(false, true);
+    let before = w.signs.len();
+    days(&mut w, 3);
+    assert_eq!((to(&w, 2), &w.signs[before..]), (vec![hint.to_string(), link.clone()], &[true, false][..]));
+    // Also after many other answers
+    for _ in 0..20 {
+        w.dm(2, "PING");
+    }
+    w.sent.clear();
+    days(&mut w, 1);
+    assert_eq!(to(&w, 2), [""; 0]);
+    assert!(w.sent.iter().all(|s| s.3.len() <= PART));
+    // Once he did it, the message comes
+    w.rubbish.clear();
+    w.pass(5 * HOUR);
+    assert!(!w.n.all().any(|m| is_locked(m.room)));
+    // The next one from her needs no hint, but one from somebody else does
+    for (from, what) in [(1, 0x20), (3, 0x30)] {
+        has_app(&mut w, from);
+        let next = locked(2, from, 3, what);
+        w.rubbish.push(next.clone());
+        assert!(w.overhears(&next, 0, false));
+        assert_eq!(heard(&mut w, from, 1, 5, (1, 3), &[what as u32, 1, 2, 3]), 0);
+    }
+    w.sent.clear();
+    days(&mut w, 2);
+    let got = to(&w, 2);
+    assert!(got.len() == 2 && got[0].starts_with("carol wants") && got[1].contains(&"03".repeat(32)), "{got:?}");
+    // If the radio is off, that costs a few more transmissions, and never the link. And if it
+    // knows her, the message is there before any hint
+    let mut w = start(false, true);
+    // Nor if it may be somebody else's
+    for i in 0..w.n.message_count as usize {
+        let m = w.n.messages[i];
+        w.n.messages[i].room |= if is_locked(m.room) { UNSURE } else { 0 };
+    }
+    days(&mut w, 2);
+    assert_eq!(to(&w, 2), [""; 0]);
+    let mut w = start(false, true);
+    w.rubbish.clear();
+    w.unreachable.insert(2);
+    days(&mut w, 1);
+    let (tries, hints) = (w.passed.len(), to(&w, 2));
+    assert!((1..=5).contains(&hints.len()) && (11..=16).contains(&tries) && hints.iter().all(|h| h == hint), "{tries} {hints:?}");
+    w.unreachable.clear();
+    w.sent.clear();
+    days(&mut w, 1);
+    assert!(to(&w, 2).is_empty() && w.passed.len() == tries + 1 && !w.n.all().any(|m| is_locked(m.room)));
+    // If he's back, the words go out twice, like any message, and not once more after that
+    let mut w = start(false, true);
+    w.lost = Some("alice wants");
+    w.n.wait(1, true, BACK, 0);
+    w.pass(40_000);
+    assert_eq!(to(&w, 2), [hint; 2]);
+    // The first one arrived, but not the link: then both once more
+    let mut w = start(false, true);
+    while w.passed.len() < 4 && w.now.ms < DAY as u64 * 60_000 {
+        w.pass(1000);
+    }
+    assert_eq!(to(&w, 2), [""; 0], "both ways, and twice more");
+    w.lost = Some("meshcore:");
+    days(&mut w, 1);
+    let got = to(&w, 2);
+    assert!(got[0] == hint && got.iter().filter(|s| **s == hint).count() == 1 && got[1..].iter().all(|s| *s == link) && (3..16).contains(&got.len()), "{got:?}");
+    w.lost = None;
+    w.sent.clear();
+    days(&mut w, 1);
+    assert_eq!(to(&w, 2), [link.as_str()], "he has the words already");
+    w.sent.clear();
+    days(&mut w, 2);
+    assert!(to(&w, 2).is_empty());
+    sound(&mut w);
+    // A name with other letters, as long as it can be
+    let mut w = start(false, true);
+    w.n.users[0].name = *b"Zo\xC3\xAB \xF0\x9F\x98\x80&=x";
+    w.n.users[0].key[1] = 0xAB;
+    let id = w.n.all().find(|m| is_locked(m.room)).unwrap().id;
+    // Not by halves
+    w.n.waiting = QUEUE as u8 - 4;
+    assert!(!w.n.introduce(1, id, &mut w.disk));
+    w.n.waiting = 0;
+    // Not to somebody who was thrown out, and not with the key of somebody else
+    w.n.users[1].level = BANNED;
+    assert!(!w.n.introduce(1, id, &mut w.disk));
+    w.n.users[1].level = MEMBER;
+    (w.n.users[0].key[0], w.n.users[2].key[0]) = (3, 1);
+    assert!(!w.n.introduce(1, id, &mut w.disk));
+    (w.n.users[0].key[0], w.n.users[2].key[0]) = (1, 3);
+    days(&mut w, 1);
+    let got = to(&w, 2);
+    assert!(got[1].starts_with("meshcore://contact/add?name=Zo%C3%AB%20%F0%9F%98%80%26%3Dx&public_key=01ab01") && got.len() == 2 && got.iter().all(|s| s.len() <= PART), "{got:?}");
+}
+
 /// The radio has it, but goes off before the phone comes.
 #[test]
 fn a_locked_message_waits_for_the_app() {
@@ -4876,7 +5008,8 @@ fn rubbish_does_not_block_what_is_real() {
     assert!(!sent.contains("Not sent") && w.n.mails_to(1) == 2, "{sent}");
     // It's the first to go, and gets through
     w.pass(2 * HOUR);
-    assert!(!w.passed.is_empty() && w.passed.iter().all(|p| p.2 == real));
+    let first = w.passed.iter().filter(|p| p.2 == real).count();
+    assert!(first > 0 && 4 * first >= 3 * w.passed.len(), "{first} of {}", w.passed.len());
     w.unreachable.clear();
     w.passed.clear();
     w.pass(5 * HOUR);
@@ -4895,8 +5028,14 @@ fn rubbish_does_not_block_what_is_real() {
     assert_eq!(heard(&mut w, 1, 1, 0, (1, 4), &[10]), 0);
     w.unreachable.clear();
     w.passed.clear();
-    w.pass(24 * HOUR);
-    assert!(w.passed.iter().any(|p| p.2 == other));
+    // He gives no sign of life, so that is every four hours after a while
+    let mut hours = 0;
+    while !w.passed.iter().any(|p| p.2 == other) {
+        w.pass(HOUR);
+        hours += 1;
+        assert!(hours <= 36);
+    }
+    w.pass(HOUR);
     assert!(!w.n.all().any(|m| is_locked(m.room) && m.room & (ASKED_FOR | ON_RADIO) == ASKED_FOR), "the rubbish with the same receipts goes too");
     sound(&mut w);
 }
@@ -5798,7 +5937,7 @@ fn mail_does_not_wait_for_a_locked_message() {
         w.rubbish.push(p.clone());
         assert!(w.overhears(&p, 0, false));
         w.pass(HOUR);
-        assert!(!w.n.is_here(1) && w.passed.len() > i as usize);
+        assert!(!w.n.is_here(1) && w.n.failures(1, true) > 0);
         w.dm(1, &format!("M bob dinner number {i}"));
         w.pass(60_000);
         assert!(to(&w, 2).iter().any(|t| t.contains(&format!("dinner number {i}"))));
@@ -5828,6 +5967,2480 @@ fn whoever_is_here_gets_the_next_one_soon() {
     let had = w.passed.len();
     w.pass(50 * 60_000);
     assert!(w.passed.len() <= had + 2, "{had} {}", w.passed.len());
+}
+
+/// Bob has the room open, so his app gives a sign of life every minute. But his radio doesn't open
+/// this message, or heard it already, and says nothing. That used to take all of the airtime: 44
+/// tries an hour, day and night. Found by a review.
+#[test]
+fn an_open_room_is_no_reason_to_try_again_and_again() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    let one = locked(2, 1, 3, 0x10);
+    w.rubbish.push(one.clone());
+    assert!(w.overhears(&one, 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+    w.sent.clear();
+    let open = |w: &mut World, minutes: u32| {
+        w.passed.clear();
+        for _ in 0..minutes {
+            w.n.stay(&[2; 32], &mut w.disk);
+            w.pass(60_000);
+        }
+        w.passed.len()
+    };
+    let first = open(&mut w, 10);
+    // He opened the room while the first one was on its way, so that one is one more
+    assert!(first == 5 && to(&w, 2).len() == 2, "{first} {:?}", to(&w, 2));
+    // Neither do messages that he gets meanwhile change that, nor what he writes
+    w.sent.clear();
+    let mut hours = 0;
+    for hour in 0..5 {
+        for i in 0..4 {
+            w.dm(1, &format!("Something else {hour} {i}"));
+        }
+        w.dm(2, &format!("I see {hour}"));
+        let more = open(&mut w, 60);
+        assert!(more <= 2, "{more} in hour {hour}");
+        hours += more;
+    }
+    assert!(hours >= 4 && !w.sent.iter().any(|s| s.3.contains("contacts")), "{hours}");
+    assert_eq!(w.n.introduced.iter().filter(|i| **i > 0).count(), 1);
+    // The next one goes at once, also if Alice writes it, and one from Carol, who has no app, when
+    // Bob comes back after a while
+    let next = locked(2, 1, 3, 0x20);
+    assert!(w.overhears(&next, 0, false));
+    // Also if his app asks a while later, when the board did all it had to do
+    w.pass(30_000);
+    assert_eq!(heard(&mut w, 1, 1, 35, (1, 3), &[17, 18, 19, 20]), 0);
+    w.passed.clear();
+    w.pass(3 * 60_000);
+    assert_eq!(w.passed.iter().filter(|p| p.2 == next).count(), 1);
+    open(&mut w, 20);
+    let hers = locked(2, 3, 3, 0x30);
+    assert!(w.overhears(&hers, 0, false));
+    w.pass(4 * 60_000);
+    w.passed.clear();
+    w.pass(2 * 60_000);
+    assert!(w.passed.is_empty());
+    open(&mut w, 5);
+    assert_eq!(w.passed.iter().filter(|p| p.2 == hers).count(), 1);
+    // His radio is off for a quarter of an hour, and then it all arrives
+    open(&mut w, 20);
+    w.rubbish.clear();
+    w.unreachable.insert(2);
+    let last = locked(2, 1, 3, 0x50);
+    assert!(w.overhears(&last, 0, false));
+    w.pass(15 * 60_000);
+    w.unreachable.clear();
+    open(&mut w, 4);
+    assert!(w.passed.iter().any(|p| p.2 == last) && w.passed.iter().any(|p| p.2 == one), "{:?}", w.passed.len());
+    assert!(!w.n.all().any(|m| is_locked(m.room)) && w.n.failures(1, true) == 0);
+    // Both ways, whenever he comes back
+    w.rubbish.push(one.clone());
+    assert!(w.overhears(&one, 0, false));
+    open(&mut w, 30);
+    w.pass(10 * 60_000);
+    w.turns.clear();
+    open(&mut w, 1);
+    assert!(w.turns[..2] == [0, 1] && w.passed[1].0 - w.passed[0].0 < 30_000);
+    // What no app asked for only goes out every four hours, also if there is something real for
+    // somebody else
+    has_app(&mut w, 1);
+    w.unreachable.insert(3);
+    assert!(w.overhears(&locked(3, 1, 3, 0x60), 0, false));
+    assert_eq!(heard(&mut w, 1, 2, 5, (1, 3), &[27, 28, 29, 30]), 0);
+    open(&mut w, 30);
+    open(&mut w, 12 * 60);
+    let more = w.passed.iter().filter(|p| p.1 == 2).count();
+    assert!((2..=3).contains(&more), "{more}");
+    // His app asks for one that his radio heard already: at once
+    let mut w = casa();
+    has_app(&mut w, 2);
+    w.rubbish.push(one.clone());
+    assert!(w.overhears(&one, 0, false));
+    open(&mut w, 30);
+    let id = waiting(&mut w, 2)[0].0;
+    w.rubbish.clear();
+    open(&mut w, 2);
+    assert!(w.passed.is_empty());
+    asks(&mut w, 2, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156);
+    w.pass(20_000);
+    assert_eq!(w.passed.len(), 1);
+}
+
+/// Bob's radio is there, but nobody hears that from it. Alice, whom it doesn't know, has our app, and
+/// Carol, whom it knows, has the usual one.
+#[test]
+fn one_that_cannot_be_opened_does_not_stop_the_others() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    let bad = |i: u8| {
+        let mut p = locked(2, 1, 3, 0x10);
+        p[30] = i;
+        p
+    };
+    let good = |i: u8| locked(2, 3, 3, 0x20 + 16 * i);
+    w.rubbish.push(bad(0));
+    assert!(w.overhears(&bad(0), 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+    let keep = |w: &mut World, minutes: u32| (0..minutes).for_each(|_| {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(60_000);
+    });
+    keep(&mut w, 30);
+    // He is there all the time, so there is no other reason to try hers
+    assert!(w.overhears(&good(0), 0, false));
+    w.passed.clear();
+    keep(&mut w, 60);
+    assert!(w.passed.iter().any(|p| p.2 == good(0)));
+    keep(&mut w, 23 * 60);
+    assert!(w.passed.len() < 30, "{}", w.passed.len());
+    // Then his radio is off. A message on the board shows that, and later that it's back
+    w.unreachable.insert(2);
+    w.dm(1, "M bob Dinner is ready");
+    w.pass(10 * 60_000);
+    assert!(w.overhears(&good(1), 0, false));
+    w.pass(40 * 60_000);
+    w.unreachable.clear();
+    w.passed.clear();
+    w.sent.clear();
+    while to(&w, 2).is_empty() {
+        w.pass(60_000);
+        assert!(w.now.ms < 40 * HOUR);
+    }
+    w.pass(5 * 60_000);
+    assert!(w.passed.iter().any(|p| p.2 == good(1)));
+    // A lot of rubbish in between: whatever arrives shows that the radio is there
+    let mut w = casa();
+    w.unreachable.insert(2);
+    for i in 0..6 {
+        assert!(w.overhears(&bad(i), 0, false) && w.overhears(&good(i), 0, false));
+        w.rubbish.push(bad(i));
+    }
+    w.pass(3 * HOUR);
+    w.unreachable.clear();
+    w.passed.clear();
+    w.pass(90 * 60_000);
+    let got = (0..6).filter(|i| w.passed.iter().any(|p| p.2 == good(*i))).count();
+    assert_eq!(got, 6);
+    // Bob has a second radio, which can't open one of them. That says nothing about the first one
+    let mut w = casa();
+    has_app(&mut w, 1);
+    link(&mut w, 2, 5);
+    let (stuck, fine) = (locked(5, 1, 3, 0x10), locked(5, 3, 3, 0x30));
+    w.rubbish.push(stuck.clone());
+    assert!(w.overhears(&stuck, 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+    let both = |w: &mut World, minutes: u32| (0..minutes).for_each(|_| {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.n.stay(&[5; 32], &mut w.disk);
+        w.pass(60_000);
+    });
+    both(&mut w, 30);
+    assert!(w.overhears(&fine, 0, false));
+    // It isn't new any more
+    w.n.mark(w.n.last_id, TURN, false);
+    w.passed.clear();
+    both(&mut w, 24 * 60);
+    assert!(w.passed.iter().any(|p| p.2 == fine), "{}", w.passed.len());
+}
+
+/// Bob's radio can't open one, and what else waits for it goes through at once, without trying that
+/// one again after each of them. Found by a review.
+#[test]
+fn what_was_in_vain_comes_last() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    let bad = |i: u8| locked(2, 1, 3, 0x10 * i);
+    let good = |i: u8| {
+        let mut p = locked(2, 3, 3, 0x77);
+        p[25] = i;
+        p
+    };
+    w.unreachable.insert(2);
+    w.rubbish.push(bad(1));
+    assert!(w.overhears(&bad(1), 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+    (0..15).for_each(|i| assert!(w.overhears(&good(i), 0, false)));
+    w.pass(2 * HOUR);
+    w.unreachable.clear();
+    w.passed.clear();
+    w.n.stay(&[2; 32], &mut w.disk);
+    w.pass(10 * 60_000);
+    let count = |w: &World, p: &[u8]| w.passed.iter().filter(|x| x.2 == p).count();
+    assert!((0..15).all(|i| count(&w, &good(i)) == 1) && count(&w, &bad(1)) <= 4, "{}", w.passed.len());
+    // Whenever something else for him gets through, that is hardly a reason to try the bad one
+    w.passed.clear();
+    let open = |w: &mut World, minutes: u32| (0..minutes).for_each(|_| {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(60_000);
+    });
+    has_app(&mut w, 3);
+    for i in 20..60 {
+        if i == 30 {
+            w.passed.clear();
+        }
+        open(&mut w, 9);
+        let one = locked(2, 3, 3, i * 4);
+        assert!(w.overhears(&one, 0, false));
+        w.n.stay(&[2; 32], &mut w.disk);
+        assert_eq!(heard(&mut w, 3, 1, 5, (1, 3), &[i as u32, 8, 9, 10]), 0);
+        w.pass(30_000);
+        assert_eq!(count(&w, &one), 1, "{i}");
+    }
+    assert!((1..15).contains(&count(&w, &bad(1))), "{}", count(&w, &bad(1)));
+    w.passed.clear();
+    open(&mut w, 5 * 60);
+    assert!((4..=6).contains(&w.passed.len()), "{}", w.passed.len());
+    // He added Alice. As soon as one gets through, so do the others
+    for i in 2..7 {
+        w.rubbish.push(bad(i));
+        assert!(w.overhears(&bad(i), 0, false));
+    }
+    open(&mut w, 9 * 60);
+    let left: Vec<_> = w.n.all().filter(|m| is_locked(m.room)).map(|m| w.n.is_vain(m.id)).collect();
+    assert_eq!(left, [true; 6]);
+    w.rubbish.clear();
+    w.passed.clear();
+    open(&mut w, 4 * 60 + 5);
+    assert!((1..7).all(|i| count(&w, &bad(i)) == 1) && !w.n.all().any(|m| is_locked(m.room)), "{}", w.passed.len());
+    // His app wants the last one of many that his radio can't open. That goes first
+    let mut w = casa();
+    has_app(&mut w, 2);
+    for i in 1..9 {
+        w.rubbish.push(bad(i));
+        assert!(w.overhears(&bad(i), 0, false));
+        w.pass(1000);
+    }
+    let ids: Vec<u32> = waiting(&mut w, 2).iter().map(|m| m.0).collect();
+    for id in [ids[0], ids[5]] {
+        w.pass(30 * 60_000);
+        w.passed.clear();
+        asks(&mut w, 2, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156);
+        w.pass(90_000);
+        // He still wants the one before too
+        let at = ids.iter().rev().position(|i| *i == id).unwrap() as u8;
+        assert!(count(&w, &bad(at + 1)) > 0 && w.passed.len() <= 4, "{id}");
+    }
+    // If it asks again, that one gets its turn like the others
+    w.passed.clear();
+    for _ in 0..3 {
+        w.pass(30 * 60_000);
+        asks(&mut w, 2, &[&[2, 200, 8, 0, 1][..], &ids[0].to_le_bytes()].concat(), 156);
+    }
+    w.pass(5 * 60_000);
+    let counts: Vec<_> = (1..9).map(|i| count(&w, &bad(i))).collect();
+    assert!(counts.iter().all(|n| (2..=6).contains(n)) && counts.iter().sum::<usize>() <= 28, "{counts:?}");
+    // The chip only knows what an older version knows too
+    assert!(w.n.all().any(|m| is_locked(m.room) && m.room & UNTRIED == 0));
+    let mut new = Mem::default();
+    assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+    for disk in [w.disk, new] {
+        let w = World::room(disk);
+        assert!(w.n.all().filter(|m| is_locked(m.room)).count() == 8 && w.n.all().all(|m| !is_locked(m.room) || m.room == on_chip(m.room)));
+    }
+}
+
+/// What was in vain is still the same message, for everything else that the board does with it.
+#[test]
+fn what_was_in_vain_is_a_message_like_others() {
+    let bad = |i: u8, what: u8| {
+        let mut p = locked(2, 1, 3, what);
+        p[30] = i;
+        p
+    };
+    let start = |app: bool, how_many: u8| {
+        let mut w = casa();
+        has_app(&mut w, 1);
+        if app {
+            has_app(&mut w, 2);
+        }
+        for i in 0..how_many {
+            w.rubbish.push(bad(i, 0x10));
+            assert!(w.overhears(&bad(i, 0x10), 0, false));
+        }
+        for _ in 0..80 * how_many as u32 {
+            w.n.stay(&[2; 32], &mut w.disk);
+            w.pass(60_000);
+        }
+        assert!(w.n.all().filter(|m| is_locked(m.room)).count() == how_many as usize && w.n.all().all(|m| !is_locked(m.room) || w.n.is_vain(m.id)));
+        assert_eq!(w.n.failures(1, true), STUCK);
+        w
+    };
+    let on_chip = |mut w: World| {
+        let mut n = Box::new(Node::new());
+        n.boot(&mut w.disk, 7);
+        n.all().map(|m| m.room).collect::<Vec<_>>()
+    };
+    // The app of the sender had a receipt after all
+    let mut w = start(true, 1);
+    let id = w.n.last_id;
+    assert_eq!(asks(&mut w, 1, &[&[11, 1][..], &var(id)].concat(), 156).take(2), [11, 1]);
+    assert_eq!(on_chip(w), [QUEUE_ROOM | ON_RADIO]);
+    // It only asks now. That's new, so it isn't in vain any more
+    let mut w = start(false, 1);
+    assert!(w.overhears(&bad(0, 0x10), 0, false));
+    w.n.wait(1, true, STUCK, 240);
+    assert_eq!((heard_between(&mut w, 1, 1, (3600, 0), (1, 3), &[7, 8]), w.n.failures(1, true)), (7, STUCK), "longer ago");
+    let mut w = start(false, 1);
+    let ago = w.now.unix - 1_800_000_000;
+    assert!(ago > 3600);
+    let m = *w.n.all().last().unwrap();
+    let mut raw = Buf::new();
+    w.n.unlocked_record(&m, &mut w.disk, &mut raw).unwrap();
+    assert!(w.n.save_locked(m.room | ASKED_FOR, m.from, m.to, w.now.unix, raw.get(), &mut w.disk) && w.n.erase(&m, &mut w.disk));
+    assert!(!w.n.is_vain(w.n.last_id));
+    assert_eq!(on_chip(w), [QUEUE_ROOM | ASKED_FOR]);
+    // Of several tries, the first and the latest one stay
+    let mut w = casa();
+    for what in [0x10, 0x11, 0x12, 0x13] {
+        assert!(w.overhears(&bad(0, what), 0, false));
+        w.n.mark(w.n.last_id, UNTRIED | TURN, false);
+    }
+    assert_eq!(w.n.all().filter(|m| is_locked(m.room)).count(), 2);
+    // No more than so many that nobody asked about
+    let mut w = start(false, 3);
+    for i in 3..FAVOURS as u8 + 5 {
+        assert!(w.overhears(&bad(i, 0x10), 0, false));
+        w.n.mark(w.n.last_id, UNTRIED | TURN, false);
+    }
+    assert_eq!(w.n.all().filter(|m| is_locked(m.room)).count(), FAVOURS);
+    // One that his radio has already is no reason to try the others
+    let mut w = start(true, 1);
+    let other = locked(2, 1, 2, 0x50);
+    assert!(w.overhears(&other, 77, true));
+    assert_eq!((heard(&mut w, 1, 1, 5, (1, 2), &[77, 78]), w.n.failures(1, true)), (0, STUCK));
+    // Nor is one for his other radio
+    let mut w = start(false, 1);
+    link(&mut w, 2, 5);
+    let five = w.n.who(&[5; 32]).unwrap();
+    w.unreachable.insert(5);
+    w.n.wait(1, true, STUCK, 240);
+    w.n.wait(five, true, STUCK, 240);
+    assert!(w.overhears(&locked(5, 1, 2, 0x50), 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 2), &[87, 88]), 0);
+    let for_five = w.n.last_id;
+    assert_eq!((w.n.failures(1, true), w.n.failures(five, true)), (STUCK, 0), "nothing else waited for that one");
+    // What waits for that one doesn't stop what is for this one
+    w.pass(5 * 60_000);
+    let mine = locked(2, 3, 2, 0x60);
+    assert!(w.n.waits(five, true) && w.overhears(&mine, 0, false));
+    w.n.wait(1, true, 0, 0);
+    w.n.mark(for_five, UNTRIED | TURN, true);
+    w.passed.clear();
+    w.pass(10_000);
+    assert!(w.passed.iter().any(|p| p.2 == mine));
+    // Bob is back, and that says nothing about Carol. If he doesn't get what is on the board, he's gone
+    let mut w = start(false, 1);
+    let hers = locked(3, 1, 3, 0x40);
+    assert!(w.overhears(&hers, 0, false));
+    let id = w.n.last_id;
+    w.n.mark(id, UNTRIED, false);
+    w.n.back(1, &mut w.disk);
+    assert!(w.n.is_vain(id) && !w.n.is_vain(id - 1));
+    w.n.wait(1, true, STUCK, 240);
+    w.n.silent(1, 1, 60, &mut w.disk);
+    assert!(w.n.failures(1, true) == SOON && w.n.waits(1, true));
+    w.n.lives(1, true, &mut w.disk);
+    assert!(w.n.failures(1, true) == BACK && !w.n.waits(1, true));
+}
+
+/// Two were in vain, one that an app asked for and one that nobody did. Both get their turn. Found
+/// by a review: the second one never did.
+#[test]
+fn all_that_were_in_vain_take_turns() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    let all = [locked(2, 3, 3, 0x20), locked(2, 1, 3, 0x30), locked(2, 3, 3, 0x40), locked(2, 1, 3, 0x50)];
+    for (i, p) in all.iter().enumerate() {
+        w.rubbish.push(p.clone());
+        assert!(w.overhears(p, 0, false));
+        if p[1] == 1 {
+            assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[i as u32 + 1, 8, 9, 10]), 0);
+        }
+    }
+    for hours in [10, 24] {
+        w.passed.clear();
+        for _ in 0..hours * 60 {
+            w.n.stay(&[2; 32], &mut w.disk);
+            w.pass(60_000);
+        }
+    }
+    let tries: Vec<_> = all.iter().map(|p| w.passed.iter().filter(|x| x.2 == *p).count()).collect();
+    assert!(tries.iter().all(|n| (5..=7).contains(n)), "{tries:?}");
+}
+
+/// What waits for Carol changes nothing about whose turn it is for Bob. Found by a review: his second
+/// message never got a turn, because hers came in between.
+#[test]
+fn everybody_has_an_order_of_their_own() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    let bobs = [locked(2, 3, 3, 0x20), locked(2, 3, 3, 0x40), locked(2, 1, 3, 0x70)];
+    let hers = [locked(3, 1, 3, 0x30), locked(3, 1, 3, 0x50)];
+    for (i, p) in bobs.iter().chain(&hers).enumerate() {
+        w.rubbish.push(p.clone());
+        assert!(w.overhears(p, 0, false));
+        if p[0] == 3 {
+            assert_eq!(heard(&mut w, 1, 2, 5, (1, 3), &[i as u32 + 1, 8, 9, 10]), 0);
+        }
+    }
+    let open = |w: &mut World, minutes: u32| (0..minutes).for_each(|_| {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.n.stay(&[3; 32], &mut w.disk);
+        w.pass(60_000);
+    });
+    open(&mut w, 10 * 60);
+    w.passed.clear();
+    open(&mut w, 48 * 60);
+    let count = |all: &[Vec<u8>]| all.iter().map(|p| w.passed.iter().filter(|x| x.2 == *p).count()).collect::<Vec<_>>();
+    let (his, hers) = (count(&bobs), count(&hers));
+    // Nobody asked for his, so that's every four hours
+    assert!(his.iter().all(|n| (3..=5).contains(n)) && hers.iter().all(|n| (22..=26).contains(n)), "{his:?} {hers:?}");
+}
+
+/// Bob's radio was off, and nobody noticed. It confirms something else, so it's back.
+#[test]
+fn a_receipt_can_be_the_first_sign_of_life() {
+    let mut w = casa();
+    let one = locked(2, 1, 3, 0x20);
+    w.rubbish.push(one.clone());
+    assert!(w.overhears(&one, 0, false));
+    for _ in 0..20 {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(60_000);
+    }
+    assert!(w.n.is_vain(w.n.last_id) && w.n.failures(1, true) == STUCK);
+    w.rubbish.clear();
+    w.passed.clear();
+    let mut mails = 0;
+    while w.passed.is_empty() {
+        w.n.wait(1, true, STUCK, 240);
+        w.dm(1, &format!("M bob number {mails}"));
+        w.pass(3 * 60_000);
+        mails += 1;
+        assert!(mails < 40);
+    }
+    assert!(!w.n.all().any(|m| is_locked(m.room)));
+    // If it was there all the time, that is one more try for several of them
+    w.rubbish.push(one.clone());
+    assert!(w.overhears(&one, 0, false));
+    for _ in 0..20 {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(60_000);
+    }
+    w.passed.clear();
+    for i in 0..40 {
+        w.n.wait(1, true, STUCK, 240);
+        w.dm(1, &format!("M bob again {i}"));
+        w.pass(3 * 60_000);
+    }
+    assert!((1..=12).contains(&w.passed.len()), "{}", w.passed.len());
+}
+
+/// The app of the recipient wants a message that the radio ignores, so the app of the sender sends a
+/// new try. That has to go out, although the first one is still wanted.
+#[test]
+fn what_is_wanted_goes_first_but_only_once() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    has_app(&mut w, 2);
+    let (old, new) = (locked(2, 1, 3, 0x20), locked(2, 1, 3, 0x60));
+    w.rubbish.push(old.clone());
+    w.unreachable.insert(2);
+    assert!(w.overhears(&old, 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+    let id = w.n.last_id;
+    let want = |w: &mut World, ids: &[u32]| {
+        let numbers: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+        asks(w, 2, &[&[2, 200, 8, 0, ids.len() as u8][..], &numbers].concat(), 156);
+    };
+    for there in [true, false] {
+        want(&mut w, &[id]);
+        if !there {
+            // His radio is off again before it went out
+            w.n.wait(1, true, 1, 0);
+        }
+        w.passed.clear();
+        w.pass(30_000);
+        assert!(w.passed[0].2 == old && w.n.is_vain(id) == there);
+    }
+    w.unreachable.clear();
+    assert!(w.overhears(&new, 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[17, 18, 19, 20]), 0);
+    w.passed.clear();
+    w.pass(2 * HOUR);
+    assert_eq!(w.passed.iter().filter(|p| p.2 == new).count(), 1);
+    // One that no app asked for has to wait longer, but not for ever, also if he gives no sign of life
+    let hers = locked(2, 3, 3, 0x70);
+    w.n.back(1, &mut w.disk);
+    w.n.wait(1, true, 1, 0);
+    assert!(w.overhears(&hers, 0, false));
+    w.passed.clear();
+    let mut hours = 0;
+    while !w.passed.iter().any(|p| p.2 == hers) {
+        w.pass(HOUR);
+        hours += 1;
+        assert!(hours < 7 * 24);
+    }
+    // Asking once more writes nothing to the chip, and it goes first again
+    let end = w.n.log_end;
+    w.passed.clear();
+    want(&mut w, &[id]);
+    assert_eq!(w.n.log_end, end);
+    w.pass(30_000);
+    assert!(w.passed[0].2 == old && w.passed.len() == 2);
+    // Nothing that is there: no reason to try anything
+    w.n.wait(1, true, STUCK, 240);
+    w.passed.clear();
+    for ids in [&[][..], &[id + 50], &[0]] {
+        want(&mut w, ids);
+        w.pass(60_000);
+        assert!(w.passed.is_empty() && w.n.failures(1, true) == STUCK, "{ids:?}");
+    }
+}
+
+/// Bob is back every ten minutes, and wants five that his radio can't open. That doesn't stop what it
+/// can open. Found by a review.
+#[test]
+fn what_is_wanted_does_not_stop_the_others() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    has_app(&mut w, 2);
+    let old = |i: u8| {
+        let mut p = locked(2, 1, 3, 0x20);
+        p[25] = i;
+        p
+    };
+    w.unreachable.insert(2);
+    for i in 0..5 {
+        w.rubbish.push(old(i));
+        assert!(w.overhears(&old(i), 0, false));
+        assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[i as u32 + 1, 8, 9, 10]), 0);
+    }
+    let numbers: Vec<u8> = waiting(&mut w, 2).iter().flat_map(|m| m.0.to_le_bytes()).collect();
+    asks(&mut w, 2, &[&[2, 200, 8, 0, 5][..], &numbers].concat(), 156);
+    w.pass(HOUR);
+    let new = locked(2, 1, 3, 0x70);
+    assert!(w.overhears(&new, 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[17, 18, 19, 20]), 0);
+    w.pass(HOUR);
+    w.unreachable.clear();
+    w.passed.clear();
+    for _ in 0..2 {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(10 * 60_000);
+    }
+    assert_eq!(w.passed.iter().filter(|p| p.2 == new).count(), 1, "one more round at most");
+    // There is only one queue
+    for q in [[2, 128, 0, 0], [2, 201, 0, 0], [2, 255, 8, 0]] {
+        assert_eq!(asks(&mut w, 2, &q, 156).take(1), [0xFF], "{q:?}");
+    }
+    for room in [128, 201, 208] {
+        let question = [&[10, room, 1, 100, 0, 0, 0, 5, 52, 4][..], &[0; 16]].concat();
+        assert_eq!(asks(&mut w, 1, &question, 156).take(2), [10, 4], "{room}");
+    }
+    // Nobody reads what is deleted
+    let m = *w.n.all().find(|m| is_locked(m.room)).unwrap();
+    assert!(w.n.radio_of(&m, &mut w.disk) == Some(1));
+    let other = Message { id: m.id + 1, ..m };
+    assert!(w.n.radio_of(&other, &mut w.disk).is_none(), "something else is there, and that stays so");
+    w.n.drop_message(m.id);
+    let gone = *w.n.messages.iter().find(|x| x.id == m.id).unwrap();
+    assert!(gone.from == NOBODY && w.n.radio_of(&gone, &mut w.disk).is_none());
+}
+
+/// His app wants the same six every hour, and his radio can't open the first five. The last one gets
+/// its turn too. Found by a review.
+#[test]
+fn asking_for_the_same_ones_again_changes_no_order() {
+    let mut w = casa();
+    has_app(&mut w, 2);
+    let one = |i: u8| {
+        let mut p = locked(2, 1, 3, 0x20);
+        p[25] = i;
+        p
+    };
+    w.unreachable.insert(2);
+    for i in 0..6 {
+        w.rubbish.extend((i < 5).then(|| one(i)));
+        assert!(w.overhears(&one(i), 0, false));
+    }
+    w.unreachable.clear();
+    let numbers: Vec<u8> = waiting(&mut w, 2).iter().flat_map(|m| m.0.to_le_bytes()).collect();
+    let mut hours = 0;
+    w.passed.clear();
+    while !w.passed.iter().any(|p| p.2 == one(5)) {
+        // He gives no other sign of life
+        w.n.here[1] = w.n.minute + HERE + 1;
+        asks(&mut w, 2, &[&[2, 200, 8, 0, 6][..], &numbers].concat(), 156);
+        w.pass(HOUR);
+        hours += 1;
+        assert!(hours <= 2);
+    }
+    // The same if his other radio asks for them
+    let mut x = casa();
+    link(&mut x, 2, 5);
+    has_app(&mut x, 5);
+    for i in 0..6 {
+        x.rubbish.extend((i < 5).then(|| one(i)));
+        x.n.wait(1, true, 1, 200);
+        assert!(x.overhears(&one(i), 0, false));
+    }
+    let ids: Vec<u8> = waiting(&mut x, 5).iter().flat_map(|m| m.0.to_le_bytes()).collect();
+    x.passed.clear();
+    for hour in 0..3 {
+        x.n.wait(1, true, STUCK, 240);
+        asks(&mut x, 5, &[&[2, 200, 8, 0, 6][..], &ids].concat(), 156);
+        x.pass(HOUR);
+        assert!(hour < 2 || x.passed.iter().any(|p| p.2 == one(5)), "{hour}");
+    }
+    // And so does a new one
+    let new = one(6);
+    w.rubbish.push(new.clone());
+    assert!(w.overhears(&new, 0, false));
+    let numbers: Vec<u8> = waiting(&mut w, 2).iter().flat_map(|m| m.0.to_le_bytes()).collect();
+    w.passed.clear();
+    for _ in 0..2 {
+        w.n.here[1] = w.n.minute + HERE + 1;
+        asks(&mut w, 2, &[&[2, 200, 8, 0, 6][..], &numbers].concat(), 156);
+        w.pass(HOUR);
+    }
+    assert!(w.passed.iter().any(|p| p.2 == new));
+    // Tidying up changes nothing either
+    let before: Vec<_> = w.n.all().map(|m| (m.id, m.room)).collect();
+    assert!(before.iter().any(|m| m.1 & UNTRIED == 0) && before.iter().any(|m| m.1 & TURN == 0));
+    let mut new = Mem::default();
+    assert!(w.n.compact(&mut w.disk, &mut new, u32::MAX));
+    assert_eq!(w.n.all().map(|m| (m.id, m.room)).collect::<Vec<_>>(), before);
+}
+
+/// His radio confirms a message every minute, and he writes something himself now and then. So it was
+/// there all the time, and what it can't open isn't tried again each time. Found by a review.
+#[test]
+fn a_receipt_is_a_sign_of_life_too() {
+    let mut w = casa();
+    let one = locked(2, 1, 3, 0x20);
+    w.rubbish.push(one.clone());
+    assert!(w.overhears(&one, 0, false));
+    for receipts in [true, false] {
+        let mut bursts = 0;
+        for i in 0..60 {
+            w.passed.clear();
+            if i % 6 == 0 {
+                w.dm(2, "PING");
+            }
+            if receipts {
+                w.dm(1, &format!("M bob number {i}"));
+            }
+            w.pass(60_000);
+            bursts += (i > 10 && w.passed.len() > 1) as u32;
+        }
+        assert!(if receipts { bursts <= 1 } else { bursts >= 3 }, "{receipts} {bursts}");
+    }
+    // It was off, and its first sign of life is a receipt. Then he opens the room
+    let id = w.n.all().find(|m| is_locked(m.room)).unwrap().id;
+    for minutes in [3, 5, 60, 300] {
+        w.pass(12 * HOUR);
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.n.mark(id, UNTRIED, false);
+        w.pass(minutes * 60_000);
+        for _ in 0..3 {
+            w.n.sign(1, true);
+            w.pass(2 * 60_000);
+        }
+        w.n.wait(1, true, STUCK, 240);
+        w.n.stay(&[2; 32], &mut w.disk);
+        assert_eq!(w.n.failures(1, true), if minutes < 5 { STUCK } else { BACK }, "{minutes}");
+        // But only once
+        w.n.wait(1, true, STUCK, 240);
+        w.n.mark(id, UNTRIED, false);
+        w.n.stay(&[2; 32], &mut w.disk);
+        assert_eq!(w.n.failures(1, true), STUCK);
+    }
+    // If the receipt is a reason to try again already, opening the room isn't another one
+    w.pass(HOUR);
+    w.n.wait(1, true, 5, 240);
+    let (first, back) = w.n.sign(1, true);
+    assert!(first && back);
+    w.n.lives(1, first, &mut w.disk);
+    assert_eq!((w.n.failures(1, true), w.n.quiet[1]), (BACK, 0));
+    w.n.wait(1, true, STUCK, 240);
+    w.n.mark(id, UNTRIED, false);
+    w.n.stay(&[2; 32], &mut w.disk);
+    assert_eq!(w.n.failures(1, true), STUCK);
+    // And such a receipt counts as a sign of life for everything else
+    w.pass(5 * HOUR);
+    w.n.sign(1, true);
+    assert_eq!(w.n.quiet[1], RETURNED);
+    w.pass(31 * 60_000);
+    assert_eq!(w.n.quiet[1], RETURNED + 31);
+    w.pass(5 * HOUR);
+    assert_eq!(w.n.quiet[1], 255);
+}
+
+/// What nobody asked about gets its turn by chance, and which way it goes is another chance. Found by
+/// a review: some only ever got the same way.
+#[test]
+fn chances_have_nothing_to_do_with_each_other() {
+    let mut n = Box::new(Node::new());
+    let mut ways = [[0u32; 2]; 2];
+    for seed in 0..50 {
+        n.seed = seed;
+        for id in (1u32..2000).step_by(37) {
+            let mut had = [0; 2];
+            for minute in (0..60 * 61).step_by(61) {
+                n.minute = minute;
+                let way = n.chance(id) & 1;
+                for (what, by_chance) in [(0, n.one_in_eight(0)), (1, n.one_in_eight(id))] {
+                    if by_chance {
+                        ways[what][way as usize] += 1;
+                        had[what] |= 1 << way;
+                    }
+                }
+            }
+            assert!(had != [0, 0]);
+        }
+    }
+    // With one try an hour, hardly any message goes the same way eight times
+    let mut same = 0;
+    for i in 0..4000u32 {
+        n.seed = i.wrapping_mul(0x9E37_79B1);
+        let mut way = |hour: u32| {
+            n.minute = 60 * hour + i % 60;
+            n.chance(415) & 1
+        };
+        let first = way(0);
+        same += (1..8).all(|h| way(h) == first) as u32;
+    }
+    assert!((10..60).contains(&same), "{same}");
+    for [a, b] in ways {
+        // One in eight of 60 times for 50 seeds and 55 messages, half of them each way
+        assert!((18_000..24_000).contains(&(a + b)) && a.abs_diff(b) < 1500, "{ways:?}");
+    }
+}
+
+/// His app always wants the same four, which his radio can't open. That doesn't stop a fifth one, which
+/// nobody asked for. Found by a review.
+#[test]
+fn always_the_same_four_do_not_stop_the_fifth() {
+    let mut w = casa();
+    has_app(&mut w, 2);
+    let bad = |i: u8| {
+        let mut p = locked(2, 1, 3, 0x20);
+        p[25] = i;
+        p
+    };
+    for i in 0..4 {
+        w.rubbish.push(bad(i));
+        assert!(w.overhears(&bad(i), 0, false));
+    }
+    let numbers: Vec<u8> = waiting(&mut w, 2).iter().flat_map(|m| m.0.to_le_bytes()).collect();
+    let ask = |w: &mut World, numbers: &[u8]| {
+        // No other sign of life, and no return after a silence
+        (w.n.here[1], w.n.quiet[1]) = (w.n.minute + HERE + 1, 0);
+        asks(w, 2, &[&[2, 200, 8, 0, numbers.len() as u8 / 4][..], numbers].concat(), 156);
+    };
+    for _ in 0..3 {
+        ask(&mut w, &numbers);
+        w.pass(HOUR);
+    }
+    let good = locked(2, 3, 3, 0x70);
+    assert!(w.overhears(&good, 0, false));
+    w.passed.clear();
+    ask(&mut w, &numbers);
+    w.pass(HOUR / 2);
+    assert_eq!(w.passed.iter().filter(|p| p.2 == good).count(), 1);
+    // Also if the apps of those who wrote the four asked for them too. Only by chance then
+    let mut x = casa();
+    has_app(&mut x, 1);
+    has_app(&mut x, 2);
+    for i in 0..4 {
+        x.rubbish.push(bad(i));
+        assert!(x.overhears(&bad(i), 0, false));
+        assert_eq!(heard(&mut x, 1, 1, 5, (1, 3), &[i as u32 + 1, 8, 9, 10]), 0);
+    }
+    // They have other numbers now
+    let numbers: Vec<u8> = waiting(&mut x, 2).iter().flat_map(|m| m.0.to_le_bytes()).collect();
+    assert_eq!(numbers.len(), 16);
+    ask(&mut x, &numbers);
+    x.pass(HOUR);
+    assert!(x.overhears(&good, 0, false));
+    let mut hours = 0;
+    while !x.passed.iter().any(|p| p.2 == good) {
+        ask(&mut x, &numbers);
+        x.pass(HOUR);
+        hours += 1;
+        assert!(hours < 24);
+    }
+    // What he wants again goes out right after what is new, not an hour later
+    let mut x = casa();
+    has_app(&mut x, 2);
+    x.rubbish.push(bad(0));
+    assert!(x.overhears(&bad(0), 0, false));
+    let id = x.n.last_id;
+    ask(&mut x, &id.to_le_bytes());
+    x.pass(HOUR / 2);
+    assert!(x.n.is_vain(id));
+    x.n.wait(1, true, STUCK, 240);
+    assert!(x.overhears(&good, 0, false));
+    x.rubbish.clear();
+    x.passed.clear();
+    ask(&mut x, &id.to_le_bytes());
+    x.pass(5 * 60_000);
+    assert_eq!(x.passed.iter().map(|p| &p.2).collect::<Vec<_>>(), [&good, &bad(0)]);
+    // One that he didn't want before goes first, although it had its turn and another one didn't
+    let (had, new) = (locked(2, 3, 3, 0x40), locked(2, 3, 3, 0x50));
+    w.rubbish.extend([had.clone(), new.clone()]);
+    assert!(w.overhears(&had, 0, false));
+    let id = w.n.last_id;
+    w.n.mark(id, UNTRIED | TURN, false);
+    assert!(w.overhears(&new, 0, false));
+    w.passed.clear();
+    ask(&mut w, &id.to_le_bytes());
+    w.pass(5_000);
+    assert_eq!(w.passed[0].2, had);
+    // All five had their turn while his radio was off, and then it can take the fifth
+    let mut x = casa();
+    has_app(&mut x, 2);
+    x.unreachable.insert(2);
+    for p in [bad(0), bad(1), bad(2), bad(3), good.clone()] {
+        assert!(x.overhears(&p, 0, false));
+        x.n.mark(x.n.last_id, TURN, false);
+    }
+    x.rubbish.extend((0..4).map(bad));
+    ask(&mut x, &numbers);
+    x.n.all().filter(|m| m.room & TURN > 0).map(|m| m.id).collect::<Vec<_>>().iter().for_each(|i| x.n.mark(*i, TURN, false));
+    x.unreachable.clear();
+    let mut hours = 0;
+    while !x.passed.iter().any(|p| p.2 == good) {
+        ask(&mut x, &numbers);
+        x.pass(HOUR);
+        hours += 1;
+        assert!(hours <= 3);
+    }
+    // A new round of one kind changes nothing for another kind
+    let mut w = casa();
+    let all: Vec<_> = (1..5).map(|i| locked(2, 3, 3, 0x10 * i)).collect();
+    w.rubbish.extend(all.clone());
+    w.n.wait(1, true, BACK - 1, 200);
+    for (i, p) in all.iter().enumerate() {
+        assert!(w.overhears(p, 0, false));
+        w.n.mark(w.n.last_id, TURN | if i < 2 { UNTRIED } else { 0 }, i == 1);
+    }
+    let turns = |w: &World| w.n.all().map(|m| (m.room & UNTRIED > 0, m.room & TURN > 0)).collect::<Vec<_>>();
+    assert_eq!(turns(&w), [(false, false), (true, true), (true, false), (true, false)]);
+    w.n.mark(w.n.last_id - 2, TURN, false);
+    w.n.wait(1, true, 1, 0);
+    w.n.hand_on(&mut w.disk);
+    assert_eq!(turns(&w), [(false, false), (true, false), (true, true), (true, true)]);
+}
+
+/// How long somebody was away counts, also if it was very long. And many receipts in a minute are one
+/// sign of life. Found by a review.
+#[test]
+fn signs_of_life_are_counted_right() {
+    let mut w = casa();
+    let one = locked(2, 1, 3, 0x20);
+    w.rubbish.push(one.clone());
+    assert!(w.overhears(&one, 0, false));
+    let open = |w: &mut World, minutes: u32| (0..minutes).for_each(|_| {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(60_000);
+    });
+    open(&mut w, 20);
+    // The last sign of life was a minute before that
+    for away in [3, 4, 200, 255, 256, 258, 512, 3000] {
+        w.pass(away * 60_000);
+        w.n.wait(1, true, STUCK, 240);
+        w.n.stay(&[2; 32], &mut w.disk);
+        assert_eq!(w.n.failures(1, true), if away < 4 { STUCK } else { BACK }, "{away}");
+        w.n.wait(1, true, STUCK, 240);
+        w.pass(60_000);
+    }
+    // Also if the clock jumps, because the radio slept or did something else
+    for jump in [3, 4, 10, 255, 256, 257, 100_000] {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.n.wait(1, true, STUCK, 240);
+        w.now.ms += jump * 60_000;
+        w.now.unix += jump as u32 * 60;
+        w.n.tick(w.now, true, &mut w.disk, &mut Buf::new());
+        assert_eq!(w.n.quiet[1] as u64, jump.min(127));
+    }
+    // Two silences are one longer one
+    w.n.stay(&[2; 32], &mut w.disk);
+    for quiet in [100, 127, 127] {
+        w.now.ms += 100 * 60_000;
+        w.n.tick(w.now, true, &mut w.disk, &mut Buf::new());
+        assert_eq!(w.n.quiet[1], quiet);
+    }
+    // Two receipts in a minute are one, also after a silence
+    assert_eq!((w.n.sign(1, true), w.n.sign(1, true), w.n.sign(1, false)), ((true, true), (false, true), (false, true)));
+    assert_eq!(w.n.quiet[1], 0, "after that it is there, and doesn't come back a second time");
+    // It only had a receipt after a silence, so it is there, and not gone for hours
+    for (quiet, gone) in [(RETURNED, false), (RETURNED | 30, false), (31, true), (RETURNED | 31, true)] {
+        let mut w = casa();
+        w.unreachable.insert(2);
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+        let id = w.n.last_id;
+        w.n.wait(1, true, BACK, 0);
+        while w.n.next() {}
+        w.n.waiting = 0;
+        assert!(w.n.hand_on(&mut w.disk));
+        (w.n.tries, w.n.both, w.n.went) = (1, true, true);
+        w.n.quiet[1] = quiet;
+        w.n.missed(&mut w.disk);
+        assert_eq!((w.n.is_vain(id), w.n.failures(1, true) < BACK), (!gone, gone), "{quiet}");
+    }
+    // With something new for him, the first sign of life in a minute is a reason to try again by
+    // chance. The next ones aren't
+    for i in 0..5 {
+        let mut p = locked(2, 1, 3, 0x60);
+        p[25] = i;
+        w.rubbish.push(p.clone());
+        assert!(w.overhears(&p, 0, false));
+    }
+    w.n.wait(1, false, 1, 240);
+    let mut woken = 0;
+    for _ in 0..80 {
+        w.pass(60_000);
+        w.n.wait(1, false, 1, 240);
+        for first in [true, false] {
+            w.n.wait(1, true, STUCK, 240);
+            let (new, _) = w.n.sign(1, false);
+            w.n.lives(1, new, &mut w.disk);
+            w.n.wait(1, false, 1, 240);
+            let now = w.n.failures(1, true) == BACK;
+            assert!(first || !now);
+            woken += now as u32;
+        }
+        w.n.wait(1, true, STUCK, 240);
+    }
+    assert!((3..=22).contains(&woken), "{woken}");
+    w.n.wait(1, false, 0, 0);
+    while w.n.all().any(|m| is_locked(m.room) && m.room & UNTRIED > 0) {
+        open(&mut w, 1);
+    }
+    // A minute in which a receipt is a reason to try again
+    while !w.n.one_in_eight(1) {
+        open(&mut w, 1);
+    }
+    w.n.wait(1, true, STUCK, 240);
+    w.passed.clear();
+    let minute = w.n.minute;
+    for _ in 0..8 {
+        w.dm(2, "PING");
+    }
+    assert!(w.n.minute == minute || w.n.minute == minute + 1);
+    assert!(w.passed.len() <= 1 + (w.n.minute > minute) as usize, "{}", w.passed.len());
+    // Something new comes for him while he is there, and nobody asks about any of them. It takes
+    // some minutes, not hours
+    let mut minutes = 0;
+    for what in [0x30, 0x40, 0x50] {
+        w.n.wait(1, true, STUCK, 240);
+        let new = locked(2, 3, 3, what);
+        assert!(w.overhears(&new, 0, false));
+        w.passed.clear();
+        while !w.passed.iter().any(|p| p.2 == new) {
+            open(&mut w, 1);
+            minutes += 1;
+            assert!(minutes < 90);
+        }
+    }
+}
+
+/// There is only airtime for one of them each time. All radios get their turn, not always the ones with
+/// the oldest messages. Found by a review.
+#[test]
+fn all_radios_get_their_turn() {
+    let mut w = casa();
+    for (to, from) in [(2, 1), (2, 1), (2, 3), (3, 1), (1, 3)] {
+        w.unreachable.insert(to);
+        assert!(w.overhears(&locked(to, from, 3, 0x10 * w.n.last_id as u8), 0, false));
+    }
+    let mut order = vec![];
+    for _ in 0..9 {
+        for u in 0..3 {
+            w.n.wait(u, true, 1, 0);
+        }
+        let (read, before) = (w.disk.read, w.n.all().copied().collect::<Vec<_>>());
+        assert!(w.n.hand_on(&mut w.disk));
+        order.push(w.n.handed);
+        // Nothing changes for the others, and each of the five is read twice at most
+        assert!(w.n.all().zip(&before).all(|(m, b)| m.to == w.n.handed || m.room == b.room));
+        assert!((w.disk.read - read) / 260 <= 10);
+        while w.n.next() {}
+    }
+    assert_eq!(order, [1, 2, 0, 1, 2, 0, 1, 2, 0]);
+    // Guests only while they are here, and nobody who was banned
+    for (level, minutes, goes) in [(MEMBER, 0, false), (MEMBER, 9, true), (BANNED, 9, false), (MEMBER, 9, true)] {
+        w.n.wait(0, true, 1, 60);
+        w.n.wait(1, true, 1, 60);
+        w.n.wait(2, true, 1, 0);
+        (w.n.users[2].level, w.n.here[2]) = (level, if minutes > 0 { w.n.minute + minutes } else { 0 });
+        assert_eq!(w.n.hand_on(&mut w.disk), goes, "{level} {minutes}");
+        while w.n.next() {}
+    }
+    (0..3).for_each(|u| w.n.wait(u, true, 1, 0));
+    // Whoever has to wait is left out, and so are those for whom nothing waits
+    w.n.wait(2, true, 1, 10);
+    w.n.wait(0, false, 1, 10);
+    for _ in 0..2 {
+        assert!(w.n.hand_on(&mut w.disk) && w.n.handed == 1);
+        while w.n.next() {}
+    }
+    w.n.wait(1, true, 1, 10);
+    assert!(!w.n.hand_on(&mut w.disk));
+}
+
+/// Bob's radio was there and couldn't open one that Alice's app asked about. Then it is off for days:
+/// that is every four hours after a while, not every hour. Found by a review.
+#[test]
+fn who_was_there_and_left_is_tried_less_often() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    let one = locked(2, 1, 3, 0x20);
+    w.rubbish.push(one.clone());
+    assert!(w.overhears(&one, 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[1, 2, 3, 4]), 0);
+    let open = |w: &mut World, minutes: u32| (0..minutes).for_each(|_| {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(60_000);
+    });
+    open(&mut w, 30);
+    assert_eq!(w.n.failures(1, true), STUCK);
+    // As long as it is there, every hour
+    w.passed.clear();
+    open(&mut w, 24 * 60);
+    assert!((22..=26).contains(&w.passed.len()), "{}", w.passed.len());
+    w.pass(12 * HOUR);
+    w.passed.clear();
+    w.pass(48 * HOUR);
+    assert!((10..=26).contains(&w.passed.len()), "{}", w.passed.len());
+    // And at once when it is back
+    w.rubbish.clear();
+    w.passed.clear();
+    w.n.stay(&[2; 32], &mut w.disk);
+    w.pass(10_000);
+    assert_eq!(w.passed.len(), 1);
+}
+
+/// One was in vain while Bob's radio was there. Then it goes, and another one comes that it can't open
+/// either. Both get their turn while nobody knows that it's back. Found by a review.
+#[test]
+fn what_was_in_vain_is_not_forgotten_when_the_radio_goes() {
+    for noticed in [false, true] {
+        let mut w = casa();
+        let (old, new) = (locked(2, 1, 3, 0x20), locked(2, 1, 3, 0x40));
+        w.rubbish.extend([old.clone(), new.clone()]);
+        assert!(w.overhears(&old, 0, false));
+        for _ in 0..30 {
+            w.n.stay(&[2; 32], &mut w.disk);
+            w.pass(60_000);
+        }
+        assert!(w.n.is_vain(w.n.last_id));
+        w.unreachable.insert(2);
+        if noticed {
+            // Something else isn't confirmed, and he reads it somewhere else then
+            w.dm(1, "M bob hello");
+            w.pass(10 * 60_000);
+            w.n.drop_message(w.n.last_id);
+        } else {
+            w.pass(5 * HOUR);
+        }
+        assert!(w.n.failures(1, true) < BACK);
+        assert!(w.overhears(&new, 0, false));
+        w.pass(8 * HOUR);
+        // His radio can open the old one now, but doesn't say anything
+        w.unreachable.clear();
+        w.rubbish.retain(|p| *p == new);
+        w.passed.clear();
+        let mut hours = 0;
+        while !w.passed.iter().any(|p| p.2 == old) {
+            w.pass(HOUR);
+            hours += 1;
+            assert!(hours <= 24, "{noticed}");
+        }
+    }
+}
+
+/// Five that his app wanted before get their turn again. The sixth one, which it wants for the first
+/// time, still goes before them. Found by a review.
+#[test]
+fn what_is_new_goes_before_what_was_wanted_again() {
+    let mut w = casa();
+    has_app(&mut w, 2);
+    w.unreachable.insert(2);
+    let one = |i: u8| {
+        let mut p = locked(2, 1, 3, 0x20);
+        p[25] = i;
+        p
+    };
+    let ask = |w: &mut World, ids: &[u32]| {
+        let numbers: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+        asks(w, 2, &[&[2, 200, 8, 0, ids.len() as u8][..], &numbers].concat(), 156);
+    };
+    let mut ids = vec![];
+    for i in 0..6 {
+        assert!(w.overhears(&one(i), 0, false));
+        ids.push(w.n.last_id);
+    }
+    ask(&mut w, &ids[..5]);
+    w.pass(6 * HOUR);
+    assert_eq!(w.n.wanted, [0; 8]);
+    ids[..5].iter().for_each(|i| w.n.mark(*i, TURN, true));
+    w.passed.clear();
+    ask(&mut w, &ids);
+    w.pass(5_000);
+    assert_eq!(w.passed[0].2, one(5));
+    // Also if her app says then that it was from her, and it gets another number
+    let mut x = casa();
+    has_app(&mut x, 1);
+    has_app(&mut x, 2);
+    x.unreachable.insert(2);
+    for i in 0..3 {
+        assert!(x.overhears(&locked(2, 1, 3 + i, 0x20), 0, false));
+        assert_eq!(heard(&mut x, 1, 1, 5, (1, 3 + i as u8), &[i as u32 + 1, 8, 9, 10]), 0);
+        x.pass(60_000);
+    }
+    x.pass(6 * HOUR);
+    let mine = locked(2, 1, 7, 0x20);
+    assert!(x.overhears(&mine, 0, false));
+    let id = x.n.last_id;
+    x.n.wait(1, false, 1, 1);
+    ask(&mut x, &[id]);
+    x.n.wait(1, false, 1, 1);
+    assert_eq!(heard(&mut x, 1, 1, 5, (1, 7), &[77, 8, 9, 10]), 0);
+    assert!(x.n.last_id > id && x.n.wanted.contains(&x.n.last_id) && !x.n.wanted.contains(&id));
+    x.passed.clear();
+    x.pass(70_000);
+    assert_eq!(x.passed[0].2, mine);
+    // Also if it was on his radio once. And more of them than the board keeps in mind do no harm
+    w.pass(6 * HOUR);
+    for id in [ids[3], ids[4]] {
+        w.n.on_radio(id, true, &mut w.disk);
+    }
+    w.passed.clear();
+    ask(&mut w, &[ids[4]]);
+    w.pass(5_000);
+    assert_eq!(w.passed[0].2, one(4));
+    for i in 6..18 {
+        assert!(w.overhears(&one(i), 0, false));
+        ids.push(w.n.last_id);
+    }
+    ask(&mut w, &ids[6..]);
+    assert!(ids[10..].iter().all(|i| w.n.wanted.contains(i)));
+}
+
+/// A message is on its way to a radio that is off, on one of the two ways by chance. Then the radio
+/// comes back: both ways count again, and it isn't in vain. Found by a review.
+#[test]
+fn coming_back_while_one_is_on_its_way() {
+    let mut ways = [false; 2];
+    for seed in 0..12 {
+        let mut w = casa();
+        w.n.seed = seed;
+        let one = locked(2, 1, 3, 0x20);
+        w.unreachable.insert(2);
+        assert!(w.overhears(&one, 0, false));
+        let id = w.n.last_id;
+        w.pass(3 * HOUR);
+        assert!((2..BACK).contains(&w.n.failures(1, true)));
+        w.n.wait(1, true, 5, 0);
+        w.n.fresh = true;
+        w.passed.clear();
+        w.turns.clear();
+        while w.passed.is_empty() {
+            w.pass(500);
+        }
+        ways[w.turns[0] as usize] = true;
+        assert!(w.n.in_air);
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.passed.clear();
+        w.turns.clear();
+        while w.passed.len() < 2 {
+            w.pass(500);
+            assert!(w.n.failures(1, true) == BACK && !w.n.is_vain(id));
+        }
+        // He really got neither. Only then it was in vain
+        assert_eq!(w.turns, [0, 1]);
+        w.pass(60_000);
+        assert!(w.n.is_vain(id) && w.passed.len() == 2);
+    }
+    assert_eq!(ways, [true; 2]);
+}
+
+/// Two were in vain. His app asks for the first one again every hour, and never for the second one,
+/// which his radio can open by now. He has the room open all the time. Found by a review.
+#[test]
+fn asking_for_one_does_not_stop_another_one() {
+    let mut w = casa();
+    has_app(&mut w, 2);
+    let (one, two) = (locked(2, 1, 3, 0x20), locked(2, 1, 3, 0x40));
+    w.rubbish.extend([one.clone(), two.clone()]);
+    assert!(w.overhears(&one, 0, false));
+    let id = w.n.last_id;
+    assert!(w.overhears(&two, 0, false));
+    let open = |w: &mut World, minutes: u32| (0..minutes).for_each(|_| {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(60_000);
+    });
+    open(&mut w, 60);
+    assert!(w.n.is_vain(id) && w.n.is_vain(id + 1));
+    w.rubbish.retain(|p| *p == one);
+    w.passed.clear();
+    let mut hours = 0;
+    while !w.passed.iter().any(|p| p.2 == two) {
+        asks(&mut w, 2, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156);
+        open(&mut w, 60);
+        hours += 1;
+        assert!(hours <= 36);
+    }
+    // That is no reason to send everything all the time
+    for i in 5..10 {
+        w.rubbish.push(locked(2, 1, 3, 0x10 * i));
+        assert!(w.overhears(&locked(2, 1, 3, 0x10 * i), 0, false));
+    }
+    open(&mut w, 60);
+    w.passed.clear();
+    for _ in 0..24 {
+        asks(&mut w, 2, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156);
+        open(&mut w, 60);
+    }
+    // With all of them each time it would be 288
+    assert!((48..150).contains(&w.passed.len()), "{}", w.passed.len());
+}
+
+/// His app asks for one again each time that it is on its way, and his radio can't open it. That is no
+/// reason to go before one that never had its turn. And one that waits for his other radio keeps its
+/// place while there are free ones. Found by a review.
+#[test]
+fn asking_at_the_right_moment_gives_no_turn() {
+    let mut w = casa();
+    has_app(&mut w, 2);
+    let (old, new) = (locked(2, 1, 3, 0x20), locked(2, 1, 3, 0x40));
+    w.rubbish.push(old.clone());
+    assert!(w.overhears(&old, 0, false));
+    let id = w.n.last_id;
+    let ask = |w: &mut World| {
+        asks(w, 2, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156);
+    };
+    ask(&mut w);
+    w.pass(HOUR);
+    w.n.wait(1, true, BACK, 0);
+    w.n.mark(id, UNTRIED, true);
+    w.n.fresh = true;
+    while !w.n.in_air {
+        w.pass(500);
+    }
+    assert!(w.overhears(&new, 0, false));
+    w.passed.clear();
+    ask(&mut w);
+    while w.passed.is_empty() {
+        w.pass(500);
+    }
+    assert_eq!(w.passed[0].2, new);
+    // Places
+    let mut w = casa();
+    w.unreachable.insert(2);
+    let mut ids = vec![];
+    for i in 0..12 {
+        let mut p = locked(2, 1, 3, 0x20);
+        p[25] = i;
+        assert!(w.overhears(&p, 0, false));
+        ids.push(*w.n.numbered(w.n.last_id).unwrap());
+    }
+    w.n.wants(1, &ids[0], &mut w.disk);
+    for m in &ids[1..9] {
+        w.n.wants(1, m, &mut w.disk);
+        assert!(w.n.wanted.contains(&ids[0].id) && w.n.wanted.contains(&m.id));
+        w.n.wanted.iter_mut().filter(|x| **x == m.id).for_each(|x| *x = 0);
+    }
+    for m in &ids[1..8] {
+        w.n.wants(1, m, &mut w.disk);
+    }
+    assert!(w.n.wanted.iter().all(|i| *i > 0) && w.n.wanted.contains(&ids[0].id));
+    // One is on his radio by now, and one was deleted. Those need no place any more
+    let mut x = casa();
+    has_app(&mut x, 2);
+    x.unreachable.insert(2);
+    let mut some = vec![];
+    for i in 0..10 {
+        let mut p = locked(2, 1, 3, 0x20);
+        p[25] = i;
+        assert!(x.overhears(&p, 0, false));
+        some.push(*x.n.numbered(x.n.last_id).unwrap());
+    }
+    for m in &some[..8] {
+        x.n.wants(1, m, &mut x.disk);
+    }
+    assert!(x.n.on_radio(some[3].id, true, &mut x.disk) && x.n.erase(&some[5], &mut x.disk));
+    for m in &some[8..] {
+        x.n.wants(1, m, &mut x.disk);
+    }
+    assert!([0, 1, 2, 4, 6, 7, 8, 9].iter().all(|i| x.n.wanted.contains(&some[*i as usize].id)));
+    // Then the oldest ones make room, one after the other. Also if a place got free in between
+    for (i, m) in ids[8..].iter().enumerate() {
+        if i == 2 {
+            w.n.wanted.iter_mut().filter(|x| **x == ids[2].id).for_each(|x| *x = 0);
+        }
+        w.n.wants(1, m, &mut w.disk);
+    }
+    let left: Vec<_> = [3, 4, 5, 6, 7, 8, 9, 10, 11].iter().map(|i| ids[*i as usize].id).collect();
+    assert_eq!(w.n.wanted.to_vec(), left[1..], "{left:?}");
+}
+
+/// One that was in vain goes one way, by chance. Meanwhile it isn't in vain any more, because the app
+/// asks for something else. That changes nothing for this try: it doesn't go the same way twice.
+/// Found by a review.
+#[test]
+fn the_ways_are_decided_once() {
+    for seed in 0..12 {
+        let mut w = casa();
+        w.n.seed = seed;
+        w.unreachable.insert(2);
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+        let id = w.n.last_id;
+        w.n.mark(id, UNTRIED, false);
+        w.n.wait(1, true, BACK, 0);
+        w.n.fresh = true;
+        w.turns.clear();
+        while !w.n.in_air {
+            w.pass(500);
+        }
+        assert!(!w.n.both);
+        w.n.new_chance(&[1], &mut w.disk);
+        assert!(!w.n.is_vain(id));
+        w.pass(60_000);
+        assert!(w.turns.len() == 1 || w.turns[1..] == [0, 1], "{:?}", w.turns);
+        // Two that count go both ways, whatever happens in between
+        w.n.back(1, &mut w.disk);
+        w.turns.clear();
+        while w.turns.is_empty() {
+            w.pass(500);
+        }
+        w.n.mark(id, UNTRIED, false);
+        w.pass(60_000);
+        assert_eq!(w.turns, [0, 1]);
+    }
+}
+
+/// The radio here doesn't take a message, or doesn't answer. Bob got nothing, so that says nothing about
+/// him. Found by a review.
+#[test]
+fn what_never_went_out_was_not_in_vain() {
+    for went in [false, true] {
+        let mut w = casa();
+        has_app(&mut w, 1);
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+        assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+        let id = w.n.last_id;
+        w.n.wait(1, true, BACK, 0);
+        w.n.new_chance(&[1], &mut w.disk);
+        while w.n.next() {}
+        w.n.waiting = 0;
+        assert!(w.n.hand_on(&mut w.disk));
+        (w.n.tries, w.n.both, w.n.went) = (1, true, went);
+        w.n.missed(&mut w.disk);
+        assert_eq!((w.n.is_vain(id), w.n.waiting), if went { (true, 2) } else { (false, 0) }, "{went}");
+        if !went {
+            // It stays as it was, and the next try is in a minute. If the radio doesn't take it for
+            // hours, that is once an hour, also if his radio is there all the time
+            assert!(w.n.failures(1, true) == BACK && !w.n.waits(1, true) && !w.n.went);
+            let (mut minutes, mut last, now) = (vec![], w.n.minute, w.n.minute);
+            while minutes.len() < 9 {
+                w.n.minute += 1;
+                w.n.stay(&[2; 32], &mut w.disk);
+                if w.n.hand_on(&mut w.disk) {
+                    minutes.push(w.n.minute - last);
+                    last = w.n.minute;
+                    w.n.tries = 1;
+                    w.n.missed(&mut w.disk);
+                    assert!(!w.n.is_vain(id));
+                }
+            }
+            assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+            // The radio takes something again, so nothing waits any more
+            (w.n.refused, w.n.minute) = (0, now);
+            w.passed.clear();
+            w.pass(2 * 60_000);
+            assert!(!w.passed.is_empty());
+        }
+    }
+    // His app wants one, and the chip can't be read just then. It goes out anyway, not hours later
+    let mut w = casa();
+    has_app(&mut w, 2);
+    assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, true));
+    let m = *w.n.numbered(w.n.last_id).unwrap();
+    w.n.wait(1, true, STUCK, 240);
+    w.n.fresh = false;
+    w.disk.stop = (2, 0);
+    assert_eq!(w.n.wants(1, &m, &mut w.disk), None);
+    assert!(w.disk.stop == (0, 0) && w.n.failures(1, true) == BACK && w.n.fresh);
+    // But if it's for a radio that isn't his any more, there is nothing to wake up for
+    w.n.wait(1, true, STUCK, 240);
+    w.n.fresh = false;
+    w.n.users[1].key[0] = 0x77;
+    assert_eq!(w.n.wants(1, &m, &mut w.disk), None);
+    assert!(w.n.failures(1, true) == STUCK && !w.n.fresh);
+    // Two wait, one was in vain, and the chip can't be read for the other one: that one goes soon
+    for unread in [false, true] {
+        let mut w = casa();
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+        let first = w.n.last_id;
+        let mut other = locked(2, 1, 3, 0x20);
+        other[25] = 9;
+        assert!(w.overhears(&other, 0, false));
+        let m = *w.n.numbered(w.n.last_id).unwrap();
+        w.n.mark(first, UNTRIED, false);
+        assert!(w.n.any_for(1, UNTRIED, &mut w.disk));
+        w.n.mark(m.id, UNTRIED, false);
+        assert!(!w.n.any_for(1, UNTRIED, &mut w.disk));
+        w.n.mark(m.id, UNTRIED, true);
+        if unread {
+            w.disk.stop = (2, 0);
+        } else {
+            w.n.users[1].key[0] = 0x77;
+        }
+        assert_eq!(w.n.any_for(1, UNTRIED, &mut w.disk), unread);
+        assert_eq!(w.disk.stop, (0, 0));
+    }
+    // What the radio takes went out
+    let mut w = casa();
+    w.unreachable.insert(2);
+    assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+    w.n.wait(1, true, 0, 0);
+    (w.n.fresh, w.n.refused, w.n.refused_at) = (true, 5, w.n.minute);
+    let before = w.n.minute;
+    for _ in 0..2 * 3600 {
+        if !w.n.in_air {
+            w.pass(500);
+        }
+    }
+    assert!(w.n.went && w.n.refused == 0);
+    assert_eq!(w.n.minute - before, 16, "it goes on by itself after the pause");
+    while w.n.waiting > 0 {
+        w.pass(500);
+    }
+    assert!(!w.n.went && w.n.failures(1, true) == 1);
+}
+
+/// The radio takes something else during the pause, so the pause is over.
+#[test]
+fn the_pause_ends_when_the_radio_takes_something() {
+    let mut w = casa();
+    w.pass(60_000);
+    assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+    w.n.wait(1, true, 0, 0);
+    (w.n.refused, w.n.refused_at) = (7, w.n.minute);
+    w.passed.clear();
+    w.pass(5 * 60_000);
+    assert!(w.passed.is_empty() && w.n.refused == 7);
+    w.n.reply(&[3; 32], b"Hello", ANSWER);
+    w.pass(30_000);
+    assert!(w.passed.len() == 1 && w.n.refused == 0, "{:?}", w.passed.len());
+}
+
+/// The chip can't be read just now for a normal message. That is no reason to try the locked ones
+/// again that were in vain. Found by a review.
+#[test]
+fn a_chip_that_does_not_answer_is_not_a_radio_that_is_gone() {
+    let mut failed = 0;
+    for read in 1.. {
+        let mut w = casa();
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+        let id = w.n.last_id;
+        w.n.mark(id, UNTRIED, false);
+        w.n.wait(1, true, STUCK, 240);
+        w.n.quiet[1] = 0;
+        let written = w.n.posted;
+        w.clock += 1;
+        w.disk.stop = (read + 1, 0);
+        w.queue(1, w.clock, b"Hello");
+        w.pass(3_000);
+        let all = w.disk.stop.0 > 1;
+        w.disk.stop = (0, 0);
+        assert_eq!(w.n.posted, written + 1);
+        failed += w.n.waits(1, false) as u32;
+        assert_eq!((w.n.is_vain(id), w.n.failures(1, true)), (true, STUCK), "{read}");
+        if all {
+            break;   // it didn't read that often
+        }
+        // But if the radio doesn't confirm, it is gone
+        w.n.silent(1, 1, 60, &mut w.disk);
+        assert_eq!((w.n.is_vain(id), w.n.failures(1, true)), (false, SOON));
+    }
+    assert!(failed > 0, "the chip has to fail for the normal message at least once");
+    // What couldn't be written down isn't counted
+    let mut w = casa();
+    w.disk.fail = 2;
+    let written = w.n.posted;
+    assert!(w.n.keep(1, 1, NOBODY, b"Hello", w.now, &mut w.disk).is_none() && w.n.posted == written);
+}
+
+/// The chip can't be read when the only locked message should go out. It goes a minute later, and not
+/// only when something else happens. Found by a review.
+#[test]
+fn a_locked_message_that_could_not_be_read_goes_out_later() {
+    let mut w = casa();
+    assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+    w.n.wait(1, true, 0, 0);
+    w.passed.clear();
+    w.disk.stop = (2, 0);
+    assert!(!w.n.hand_on(&mut w.disk) && w.n.unread);
+    w.n.fresh = false;
+    w.pass(2 * 60_000);
+    assert!(w.passed.len() == 1 && !w.n.unread, "{}", w.passed.len());
+    // If it's for nobody here any more, it isn't looked for every minute
+    let mut w = casa();
+    assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+    w.n.wait(1, true, 0, 0);
+    w.n.users[1].key[0] = 0x77;
+    assert!(!w.n.hand_on(&mut w.disk) && !w.n.unread);
+}
+
+/// The radio here doesn't take a normal message. That says nothing about the locked ones that were in
+/// vain. Found by a review.
+#[test]
+fn a_normal_message_that_never_went_out_says_nothing() {
+    for went in [false, true] {
+        let mut w = casa();
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+        let id = w.n.last_id;
+        w.n.mark(id, UNTRIED, false);
+        w.n.wait(1, true, STUCK, 240);
+        while w.n.next() {}
+        w.n.waiting = 0;
+        w.n.reply(&[2; 32], b"Hello", About { user: 1, ..ANSWER });
+        (w.n.tries, w.n.went) = (3, went);
+        w.n.missed(&mut w.disk);
+        assert!(w.n.waiting == 0 && w.n.waits(1, false) && w.n.failures(1, false) == 1);
+        assert_eq!((w.n.is_vain(id), w.n.failures(1, true)), if went { (false, SOON) } else { (true, STUCK) });
+    }
+}
+
+/// Wanted again while it is in the list already: it is there once, and no other one has to go.
+#[test]
+fn wanted_twice_is_once_in_the_list() {
+    let mut w = casa();
+    has_app(&mut w, 2);
+    w.unreachable.insert(2);
+    let mut all = vec![];
+    for i in 0..8 {
+        let mut p = locked(2, 1, 3, 0x20);
+        p[25] = i;
+        assert!(w.overhears(&p, 0, false));
+        all.push(*w.n.numbered(w.n.last_id).unwrap());
+    }
+    for m in &all {
+        w.n.wants(1, m, &mut w.disk);
+    }
+    w.n.wants(1, &all[3], &mut w.disk);
+    let ids = |i: &[usize]| i.iter().map(|i| all[*i].id).collect::<Vec<_>>();
+    assert_eq!(w.n.wanted.to_vec(), ids(&[0, 1, 2, 4, 5, 6, 7, 3]));
+}
+
+/// Somebody wants to join. Each of those in charge gets that, but nobody wrote it.
+#[test]
+fn a_request_is_not_a_post() {
+    let mut w = casa();
+    w.dm(1, "ADD carol admin");
+    let (posted, last) = (w.n.posted, w.n.last_id);
+    w.n.request(1, w.now, &mut w.disk);
+    assert!(w.n.last_id == last + 2 && w.n.posted == posted);
+}
+
+/// His app wants the second one first, and the radio here doesn't take it. It is still the first one after
+/// that. But if the radio never takes it, the others get their turn. Found by a review.
+#[test]
+fn what_is_refused_keeps_its_place_once() {
+    for wanted in [true, false] {
+        let mut w = casa();
+        has_app(&mut w, 2);
+        w.unreachable.insert(2);
+        let mut all = vec![];
+        for i in 0..4 {
+            let mut p = locked(2, 1, 3, 0x20);
+            p[25] = i;
+            assert!(w.overhears(&p, 0, false));
+            all.push(*w.n.numbered(w.n.last_id).unwrap());
+        }
+        if wanted {
+            w.n.wants(1, &all[1], &mut w.disk);
+            w.n.wants(1, &all[2], &mut w.disk);
+        }
+        while w.n.next() {}
+        w.n.waiting = 0;
+        let mut order = vec![];
+        for _ in 0..4 {
+            w.n.wait(1, true, BACK, 0);
+            w.n.minute += 100;
+            assert!(w.n.hand_on(&mut w.disk));
+            order.push(all.iter().position(|m| m.id == w.n.queue[w.n.head as usize].read).unwrap());
+            (w.n.tries, w.n.went) = (1, false);
+            w.n.missed(&mut w.disk);
+            let left = w.n.wanted.iter().filter(|x| **x > 0).count();
+            assert_eq!(left, if wanted { [2, 1, 1, 0][order.len() - 1] } else { 0 });
+        }
+        assert_eq!(order, if wanted { [1, 1, 0, 2] } else { [0, 0, 1, 2] }, "{wanted}");
+        assert!(w.n.failures(1, true) == BACK && !w.n.waits(1, true) && !all.iter().any(|m| w.n.is_vain(m.id)), "that says nothing about his radio");
+    }
+}
+
+/// The radio here never takes one of them for each person, but everything else. All others go out, also
+/// one that was in vain before, however many people that are, and whatever the board sends in between.
+/// Found by three reviews.
+#[test]
+fn what_is_never_taken_does_not_block_the_others() {
+    for people in [1, 2, 4, 5, 8] {
+        let mut w = casa();
+        for who in 3..=1 + people {
+            w.login(who);
+            w.dm(who, &format!("REGISTER user{who}"));
+            join(&mut w, who);
+        }
+        let mut good = vec![];
+        for i in 0..4 {
+            for to in 2..=1 + people {
+                let mut p = locked(to, 1, 3, 0x20);
+                p[25] = i;
+                assert!(w.overhears(&p, 0, false), "{to}");
+                if i == 0 {
+                    w.refused.push(p);
+                } else {
+                    w.n.mark(w.n.last_id, UNTRIED, i < 3);
+                    good.push(p);
+                }
+            }
+        }
+        let mut answers = 0;
+        for _ in 0..12 * people as usize {
+            w.pass(5 * 60_000);
+            answers += !w.dm(1, "PING").is_empty() as u8;
+        }
+        assert!(answers > 5, "{answers}");
+        for p in &good {
+            assert_eq!(w.passed.iter().filter(|x| x.2 == *p).count(), 1, "{people}");
+        }
+        assert_eq!(w.passed.len(), good.len());
+        // And those too, as soon as the radio takes them
+        w.refused.clear();
+        w.pass(2 * HOUR);
+        assert_eq!(w.passed.len(), good.len() + people as usize);
+        // The last one was refused, and is gone before the next try. Then it doesn't look for more each minute
+        let p = locked(2, 1, 3, 0x70);
+        w.refused.push(p.clone());
+        assert!(w.overhears(&p, 0, false));
+        w.pass(30_000);
+        assert!(w.n.refused > 0);
+        assert!(w.n.on_radio(w.n.last_id, true, &mut w.disk));
+        w.pass(HOUR);
+        assert_eq!(w.n.refused, 0);
+    }
+}
+
+/// One can't be opened, and his radio isn't there. The radio here refused the other one twice, and then
+/// it works again. So they still take turns. Found by a review.
+#[test]
+fn what_was_refused_gets_its_turn_later() {
+    let mut w = casa();
+    w.unreachable.insert(2);
+    let (one, mut two) = (locked(2, 1, 3, 0x20), locked(2, 1, 3, 0x20));
+    two[25] = 1;
+    assert!(w.overhears(&one, 0, false) && w.overhears(&two, 0, false));
+    w.refused.extend([one.clone(), two.clone()]);
+    w.pass(3 * HOUR);
+    assert!(w.passed.is_empty() && w.n.kept.has(1) && w.n.any_order.has(1));
+    w.refused.clear();
+    w.pass(12 * HOUR);
+    let n = |p: &[u8]| w.passed.iter().filter(|x| x.2 == p).count();
+    assert!(n(&one) > 2 && n(&one).abs_diff(n(&two)) <= 2, "{} {}", n(&one), n(&two));
+    assert!(!w.n.kept.has(1) && !w.n.any_order.has(1));
+}
+
+/// Whose messages these are, up to the last account.
+#[test]
+fn accounts_are_told_apart() {
+    let mut some = Accounts([0; 8]);
+    for a in [0, 31, 32, 200, 255] {
+        some.set(a, true);
+    }
+    assert_eq!((0..=255).filter(|a| some.has(*a)).collect::<Vec<u8>>(), [0, 31, 32, 200, 255]);
+    some.set(32, false);
+    some.set(33, false);
+    assert_eq!((0..=255).filter(|a| some.has(*a)).collect::<Vec<u8>>(), [0, 31, 200, 255]);
+}
+
+/// His app asks for it just before it goes out, and then the radio here doesn't take it. So it is still
+/// the first one. Found by a review.
+#[test]
+fn what_is_wanted_at_the_last_moment_keeps_its_place() {
+    for sending in [false, true] {
+        let mut w = casa();
+        has_app(&mut w, 2);
+        w.unreachable.insert(2);
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+        let m = *w.n.numbered(w.n.last_id).unwrap();
+        while w.n.next() {}
+        w.n.waiting = 0;
+        w.n.wait(1, true, BACK, 0);
+        w.n.minute += 100;
+        assert!(w.n.hand_on(&mut w.disk) && !w.n.favoured);
+        w.n.busy = if sending { SEND } else { 0 };
+        w.n.wants(1, &m, &mut w.disk);
+        assert_eq!((w.n.favoured, w.n.wanted.contains(&m.id)), (!sending, sending));
+        w.n.favoured = true;
+        w.n.busy = 0;
+        (w.n.tries, w.n.went) = (1, false);
+        w.n.missed(&mut w.disk);
+        assert_eq!(w.n.wanted.iter().filter(|x| **x == m.id).count(), 1, "{sending}");
+    }
+}
+
+/// What waits for a radio, all states at once. The chip is only read for those that could change that.
+/// Found by a review.
+#[test]
+fn all_states_in_one_pass() {
+    let mut w = casa();
+    link(&mut w, 2, 5);
+    has_app(&mut w, 5);
+    let other = w.n.who(&[5; 32]).unwrap();
+    w.unreachable.extend([2, 5]);
+    assert_eq!(w.n.all_for(1, &mut w.disk), None);
+    let mut ids = vec![];
+    for (i, to) in [5, 2, 2, 2, 2, 5].into_iter().enumerate() {
+        assert!(w.overhears(&locked(to, 1, 3, 0x10 * (i as u8 + 1)), 0, false));
+        ids.push(w.n.last_id);
+        w.n.mark(w.n.last_id, UNTRIED, false);
+    }
+    let all = |w: &mut World, u: u8| {
+        let before = w.disk.read;
+        (w.n.all_for(u, &mut w.disk), (w.disk.read - before) / 260)
+    };
+    // Those for the other radio don't count, but only the chip knows that
+    assert_eq!(all(&mut w, 1), (Some(0), 2));
+    w.n.mark(ids[0], UNTRIED, true);
+    assert_eq!((all(&mut w, 1), all(&mut w, other)), ((Some(0), 2), (Some(UNTRIED), 1)));
+    w.n.mark(ids[2], ASKED_FOR, true);
+    w.n.mark(ids[3], UNTRIED, true);
+    assert_eq!(all(&mut w, 1), (Some(UNTRIED | ASKED_FOR), 4));
+    // Maybe one is for it, if the chip can't be read just now
+    let mut w = casa();
+    w.unreachable.insert(2);
+    assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+    w.disk.stop = (2, 0);
+    assert_eq!(w.n.all_for(1, &mut w.disk), Some(UNTRIED));
+}
+
+/// Two were in vain, the radio is gone for hours, and the chip can't be read for one of them. Both get a
+/// new chance, or only the other one would ever go out. Found by a review.
+#[test]
+fn a_new_chance_also_if_it_cannot_be_read() {
+    for read in 1..4 {
+        let mut w = casa();
+        let mut ids = vec![];
+        for i in 0..2 {
+            let mut p = locked(2, 1, 3, 0x20);
+            p[25] = i;
+            assert!(w.overhears(&p, 0, false));
+            ids.push(w.n.last_id);
+            w.n.mark(w.n.last_id, UNTRIED, false);
+        }
+        w.disk.stop = (read + 1, 0);
+        w.n.new_chance(&[1], &mut w.disk);
+        assert!(!w.n.is_vain(ids[0]) && !w.n.is_vain(ids[1]), "{read}");
+        // But not those of somebody else
+        w.n.mark(ids[0], UNTRIED, false);
+        w.disk.stop = (2, 0);
+        w.n.new_chance(&[2], &mut w.disk);
+        assert!(w.n.is_vain(ids[0]));
+    }
+}
+
+/// What is on its way, and what isn't. Only then `start_over` has something to do.
+#[test]
+fn starting_over_is_only_for_what_is_on_its_way() {
+    let start = || {
+        let mut w = casa();
+        w.unreachable.extend([2, 3]);
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+        let id = w.n.last_id;
+        w.n.wait(1, true, 3, 0);
+        assert!(w.n.hand_on(&mut w.disk));
+        w.n.wanted[0] = id;
+        (w.n.tries, w.n.went) = (1, true);
+        (w, id)
+    };
+    let state = |w: &World, id: u32| {
+        assert_eq!(w.n.numbered(id).unwrap().room & TURN, 0, "it had its turn");
+        (w.n.tries, w.n.again, w.n.wanted[0] == id)
+    };
+    // It waits for its second try, or was just given to the radio
+    let (mut w, id) = start();
+    w.n.start_over(id);
+    assert!(state(&w, id) == (0, false, false) && !w.n.went, "what went before doesn't count");
+    for (busy, in_air) in [(SEND, false), (0, true)] {
+        let (mut w, id) = start();
+        (w.n.busy, w.n.in_air) = (busy, in_air);
+        w.n.start_over(id);
+        assert_eq!(state(&w, id), (1, true, true));
+    }
+    // Something else is on its way, only the words about who wrote it, or nothing any more
+    let (mut w, id) = start();
+    w.n.start_over(id + 1);
+    assert_eq!(state(&w, id), (1, false, true));
+    let head = w.n.head as usize;
+    w.n.queue[head].at = 7;
+    w.n.start_over(id);
+    assert_eq!(state(&w, id), (1, false, true));
+    w.n.queue[head].at = 0;
+    w.n.waiting = 0;
+    w.n.start_over(id);
+    assert_eq!(state(&w, id), (1, false, true));
+    // An answer to a command, between two tries. The number of a message isn't what it is about
+    let (mut w, _) = start();
+    while w.n.next() {}
+    w.n.reply(&[2; 32], b"pong", About { user: 1, ..ANSWER });
+    w.n.tries = 1;
+    w.n.back(1, &mut w.disk);
+    assert_eq!((w.n.tries, w.n.again), (1, false));
+    // Carol comes back, and that one is for Bob
+    let (mut w, id) = start();
+    w.n.in_air = true;
+    w.n.back(2, &mut w.disk);
+    assert_eq!(state(&w, id), (1, false, true));
+    w.n.back(1, &mut w.disk);
+    assert_eq!(state(&w, id), (1, true, true));
+}
+
+/// It went out once, his app asks for it, and it goes out again. The receipt for the first time comes just
+/// while the radio takes that. So he has it. Found by a review.
+#[test]
+fn a_late_receipt_counts_after_starting_over() {
+    for after in [false, true] {
+        let mut w = casa();
+        has_app(&mut w, 2);
+        w.unreachable.insert(2);
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 77, false));
+        let id = w.n.last_id;
+        while w.n.next() {}
+        w.n.waiting = 0;
+        w.n.wait(1, true, BACK, 0);
+        assert!(w.n.hand_on(&mut w.disk));
+        (w.n.tries, w.n.went, w.n.acks) = (1, true, [77, 0, 0, 0]);
+        // His app names it twice, and asks once more
+        for _ in 0..2 {
+            asks(&mut w, 2, &[&[2, 200, 8, 0, 2][..], &id.to_le_bytes(), &id.to_le_bytes()].concat(), 156);
+        }
+        assert!(w.n.tries == 0 && !w.n.went && w.n.waiting == 1);
+        w.n.air = HALL_AIR_MAX;
+        w.n.tick(w.now, true, &mut w.disk, &mut Buf::new());
+        assert!(w.n.busy == SEND);
+        // Or just after that, and the second time has another number
+        let mut both = [[&[0x82][..], &77u32.to_le_bytes(), &[0; 4]].concat(), [&[6, 0][..], &78u32.to_le_bytes(), &4000u32.to_le_bytes()].concat()];
+        both.rotate_left(after as usize);
+        for f in &both {
+            w.feed(f);
+        }
+        assert!(w.n.waiting == 0 && w.n.numbered(id).unwrap().room & ON_RADIO > 0, "{after}");
+    }
+}
+
+/// His app asks for one that still has to go out, and the chip can't be written just then. It goes out all
+/// the same, and not hours later. Found by a review.
+#[test]
+fn wanted_although_the_chip_does_not_work() {
+    for (fail, there) in [(0, false), (2, false), (2, true)] {
+        let mut w = casa();
+        has_app(&mut w, 2);
+        w.unreachable.insert(2);
+        assert!(w.overhears(&locked(2, 1, 3, 0x20), 0, false));
+        let id = w.n.last_id;
+        assert!(!there || w.n.on_radio(id, true, &mut w.disk));
+        assert_eq!(w.n.numbered(id).unwrap().room & ON_RADIO > 0, there);
+        while w.n.next() {}
+        w.n.waiting = 0;
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.n.wait(1, true, STUCK, RETRY_LATER);
+        w.disk.fail = fail;
+        asks(&mut w, 2, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156);
+        assert_eq!((w.n.waits(1, true), w.n.wanted.contains(&id)), (there, !there), "{fail} {there}");
+        // But only the first time before all others
+        w.n.wanted = [0; 8];
+        w.disk.fail = fail;
+        asks(&mut w, 2, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156);
+        assert_eq!(w.n.wanted, [0; 8]);
+    }
+}
+
+/// The board sends a message on, and just then the app of the sender says that it's real. So it gets
+/// another number, and the receipt of his radio still counts for it. Found by a review.
+#[test]
+fn a_new_number_while_it_is_on_its_way() {
+    for confirmed in [true, false] {
+        let mut w = casa();
+        has_app(&mut w, 1);
+        let one = locked(2, 1, 3, 0x20);
+        w.unreachable.insert(2);
+        w.n.wait(1, true, BACK, 0);
+        assert!(w.overhears(&one, 0, false));
+        let id = w.n.last_id;
+        w.n.wait(1, true, BACK, 0);
+        while !w.n.in_air {
+            w.pass(500);
+        }
+        assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+        let new = w.n.last_id;
+        assert!(new > id && w.n.in_air && w.n.queue[w.n.head as usize].read == new);
+        assert!(w.n.numbered(new).unwrap().room & (TURN | UNTRIED) == UNTRIED);
+        w.sent.clear();
+        if confirmed {
+            w.n.delivered(&mut w.disk);
+            assert!(!w.n.all().any(|m| is_locked(m.room) && m.room & ON_RADIO == 0));
+            w.pass(HOUR);
+            assert!(w.passed.len() == 1 && to(&w, 2) == [""; 0]);
+        } else {
+            // Then it was in vain like any other: once each way
+            w.pass(60_000);
+            assert!(w.n.is_vain(new));
+            assert_eq!(w.turns, [0, 1]);
+            // And because her app said so, he hears who it is from
+            assert!(to(&w, 2)[0].starts_with("alice wants to write to you"));
+        }
+    }
+}
+
+/// His app asks for one that waits for airtime. That changes nothing: it goes out once each way.
+#[test]
+fn asking_before_it_goes_out_is_no_reason_for_more() {
+    for sent in [0, 1] {
+        let mut w = casa();
+        has_app(&mut w, 2);
+        let one = locked(2, 1, 3, 0x20);
+        w.rubbish.push(one.clone());
+        w.n.wait(1, true, BACK, 0);
+        assert!(w.overhears(&one, 0, false));
+        let id = w.n.last_id;
+        w.n.wait(1, true, BACK, 0);
+        while w.passed.len() < sent {
+            w.pass(500);
+        }
+        if sent == 0 {
+            w.n.hand_on(&mut w.disk);
+        }
+        while w.n.in_air {
+            // One try is over, and there is no airtime for the next one
+            w.n.air = 0;
+            w.pass(500);
+        }
+        w.n.air = 0;
+        assert!(w.n.waiting > 0 && w.passed.len() == sent && w.n.tries == sent as u8);
+        w.passed.clear();
+        w.turns.clear();
+        // The answer needs airtime, and then there is none again until the next minute
+        w.n.air = HALL_AIR_MAX;
+        assert_eq!(asks(&mut w, 2, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156).take(1), [2]);
+        assert!(w.n.waiting > 0 && w.n.tries == 0 && w.n.numbered(id).unwrap().room & (WANTED | TURN) == WANTED);
+        assert!(!w.n.wanted.contains(&id), "that was its turn");
+        w.pass(120_000);
+        assert_eq!(w.turns, [0, 1], "{sent}");
+    }
+}
+
+/// Bob's app asks for a message while the board is still waiting for its receipt. That one is in vain,
+/// but it goes out again right away. Found by a review.
+#[test]
+fn asking_while_it_is_on_its_way_counts() {
+    for busy in [false, true] {
+        let mut w = casa();
+        has_app(&mut w, 2);
+        let one = locked(2, 1, 3, 0x20);
+        w.rubbish.push(one.clone());
+        w.n.wait(1, true, BACK, 0);
+        assert!(w.overhears(&one, 0, false));
+        let id = w.n.last_id;
+        w.n.wait(1, true, BACK, 0);
+        while w.passed.len() < 2 {
+            w.pass(1_000);
+        }
+        assert!(w.n.waiting > 0 && !w.n.is_vain(id));
+        if busy {
+            // Another one never had its turn, and this one was wanted before
+            w.unreachable.insert(2);
+            assert!(w.overhears(&locked(2, 1, 3, 0x40), 0, false));
+            w.n.messages.iter_mut().find(|m| m.id == id).unwrap().room |= WANTED;
+        }
+        let before = w.passed.len();
+        assert_eq!(asks(&mut w, 2, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156).take(1), [2]);
+        w.rubbish.clear();
+        w.unreachable.clear();
+        w.pass(60_000);
+        assert!(w.passed[before..].iter().any(|p| p.2 == one), "{busy}");
+        assert!(!w.n.all().any(|m| is_locked(m.room) && m.room & ON_RADIO == 0));
+    }
+    // Without that it waits
+    let mut w = casa();
+    let one = locked(2, 1, 3, 0x20);
+    w.rubbish.push(one.clone());
+    assert!(w.overhears(&one, 0, false));
+    w.n.wait(1, true, BACK, 0);
+    w.pass(5 * 60_000);
+    assert!(w.passed.len() == 2 && w.n.is_vain(w.n.last_id) && w.n.failures(1, true) == STUCK);
+}
+
+/// What happens for one of Bob's radios changes nothing for the other one, which is off.
+#[test]
+fn linked_radios_have_turns_of_their_own() {
+    let mut w = casa();
+    link(&mut w, 2, 5);
+    has_app(&mut w, 5);
+    let other = w.n.who(&[5; 32]).unwrap();
+    w.unreachable.extend([2, 5]);
+    let mut ids = vec![];
+    for (to, what) in [(2, 0x10), (2, 0x20), (5, 0x30), (5, 0x40)] {
+        assert!(w.overhears(&locked(to, 1, 3, what), 0, false));
+        ids.push(w.n.last_id);
+        w.n.mark(w.n.last_id, TURN, false);
+    }
+    // One of them begins again
+    w.n.wait(1, true, 3, 60);
+    w.n.wait(other, true, 3, 0);
+    assert!(w.n.hand_on(&mut w.disk));
+    let turns = |w: &World| ids.iter().map(|i| w.n.numbered(*i).unwrap().room & TURN > 0).collect::<Vec<_>>();
+    assert_eq!(turns(&w), [false, false, false, true]);
+    while w.n.next() {}
+    // It wants a message for the first one, while that is on its way. That one is still off
+    w.n.wait(other, true, 3, 60);
+    w.n.wait(1, true, 3, 0);
+    w.n.fresh = true;
+    let before = w.passed.len();
+    while w.passed.len() == before {
+        w.pass(1_000);
+    }
+    let id = w.n.queue[w.n.head as usize].read;
+    asks(&mut w, 5, &[&[2, 200, 8, 0, 1][..], &id.to_le_bytes()].concat(), 156);
+    assert!(w.n.waiting > 0 && w.n.numbered(id).unwrap().room & TURN > 0);
+    while w.n.waiting > 0 {
+        w.pass(1_000);
+    }
+    assert_eq!(w.n.failures(1, true), 4);
+}
+
+/// His app asks for many at once, in a minute in which the others get a chance too. Each message is
+/// read a few times, not once more for each one that it asks for. Found by a review.
+#[test]
+fn asking_for_many_reads_each_a_few_times() {
+    let mut w = casa();
+    link(&mut w, 2, 5);
+    has_app(&mut w, 2);
+    let five = w.n.who(&[5; 32]).unwrap();
+    w.unreachable.extend([2, 5]);
+    let mut ids = [vec![], vec![]];
+    for i in 0..20 {
+        let to = if i < 10 { 2 } else { 5 };
+        let mut p = locked(to, 1, 3, 0x20);
+        p[25] = i;
+        assert!(w.overhears(&p, 0, false));
+        ids[(i >= 10) as usize].push(w.n.last_id);
+    }
+    let ask = |w: &mut World| {
+        let numbers: Vec<u8> = ids[0].iter().flat_map(|i| i.to_le_bytes()).collect();
+        asks(w, 2, &[&[2, 200, 8, 0, 10][..], &numbers].concat(), 156);
+    };
+    ask(&mut w);
+    let mut reads = [0; 2];
+    for by_chance in [false, true] {
+        while w.n.one_in_eight(1) != by_chance {
+            w.pass(60_000);
+        }
+        w.n.quiet[1] = 0;
+        w.n.all().map(|m| m.id).collect::<Vec<_>>().into_iter().for_each(|i| w.n.mark(i, UNTRIED, false));
+        w.n.wait(1, true, STUCK, 240);
+        w.n.wait(five, true, STUCK, 240);
+        let before = w.disk.read;
+        ask(&mut w);
+        reads[by_chance as usize] = (w.disk.read - before) / 260;
+        assert!(ids[0].iter().all(|i| !w.n.is_vain(*i)) && ids[1].iter().all(|i| w.n.is_vain(*i)));
+    }
+    assert!(reads[1] <= reads[0] + 20, "{reads:?}");
+}
+
+/// Many messages wait for one of Bob's eight radios, which is off. Looking for one that can go reads
+/// each of them once, not once for each other radio. Found by a review.
+#[test]
+fn linked_radios_do_not_read_everything_again() {
+    let mut w = casa();
+    for r in 10..17 {
+        link(&mut w, 2, r);
+    }
+    let radios: Vec<u8> = w.n.radios(1).collect();
+    assert_eq!(radios.len(), RADIOS);
+    w.unreachable.extend([2, 10, 11, 12, 13, 14, 15, 16]);
+    for i in 0..FAVOURS as u8 {
+        let mut p = locked(10, 1, 3, 0x20);
+        p[25] = i;
+        assert!(w.overhears(&p, 0, false));
+    }
+    let off = w.n.who(&[10; 32]).unwrap();
+    for r in &radios {
+        w.n.wait(*r, true, if *r == off { 3 } else { 0 }, if *r == off { 60 } else { 0 });
+    }
+    let before = w.disk.read;
+    assert!(!w.n.hand_on(&mut w.disk));
+    assert_eq!((w.disk.read - before) / 260, FAVOURS);
+    // Nothing at all if all of them have to wait, or if something new comes and nobody has to
+    let before = w.disk.read;
+    radios.iter().for_each(|r| w.n.wait(*r, true, 3, 60));
+    assert!(!w.n.hand_on(&mut w.disk) && w.disk.read == before);
+    let mut reads = vec![];
+    for (failed, what) in [(0, 0x50), (3, 0x60)] {
+        w.n.wait(off, true, failed, 0);
+        let (before, mut p) = (w.disk.read, locked(10, 1, 3, 0x20));
+        p[25] = what;
+        assert!(w.overhears(&p, 0, false));
+        reads.push((w.disk.read - before) / 260);
+    }
+    assert!(reads[1] > reads[0], "{reads:?}");
+    // What goes is read once too, and what is deleted isn't
+    let mut one = w.disk.clone();
+    w.n.wait(off, true, 0, 0);
+    let before = one.read;
+    assert!(w.n.hand_on(&mut one) && one.read == before + 260);
+    while w.n.next() {}
+    let ids: Vec<u32> = w.n.all().filter(|m| is_locked(m.room)).map(|m| m.id).collect();
+    for id in &ids[1..] {
+        w.n.mark(*id, UNTRIED, false);
+        w.n.drop_message(*id);
+    }
+    w.n.mark(ids[0], UNTRIED, false);
+    // Neither is what is for somebody else
+    assert!(w.overhears(&locked(3, 1, 3, 0x70), 0, false));
+    w.n.mark(w.n.last_id, UNTRIED, false);
+    let before = w.disk.read;
+    w.n.back(off, &mut w.disk);
+    assert_eq!(w.disk.read, before + 260);
+    w.n.drop_message(w.n.last_id);
+    // Of those that can go, it takes the one that is there
+    assert!(w.overhears(&locked(12, 1, 3, 0x40), 0, false));
+    w.n.wait(off, true, 3, 60);
+    assert!(w.n.hand_on(&mut w.disk));
+    assert_eq!(w.n.queue[w.n.head as usize].user, w.n.who(&[12; 32]).unwrap());
+}
+
+/// Bob's other radio is off, or comes back, or its app asks. That says nothing about this one, where
+/// something is in vain. Found by a review.
+#[test]
+fn each_radio_stands_for_itself() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    link(&mut w, 2, 5);
+    has_app(&mut w, 5);
+    let five = w.n.who(&[5; 32]).unwrap();
+    let (bad, off) = (locked(2, 1, 3, 0x20), locked(5, 1, 3, 0x30));
+    w.rubbish.push(bad.clone());
+    w.unreachable.insert(5);
+    assert!(w.overhears(&bad, 0, false));
+    let first = w.n.last_id;
+    assert!(w.overhears(&off, 0, false));
+    let second = w.n.last_id;
+    let open = |w: &mut World, minutes: u32| (0..minutes).for_each(|_| {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(60_000);
+    });
+    open(&mut w, 30);
+    assert!(w.n.is_vain(first) && !w.n.is_vain(second) && w.n.failures(1, true) == STUCK);
+    // A lot arrives on the first one meanwhile
+    w.passed.clear();
+    for i in 0..30u8 {
+        let mut p = locked(2, 3, 3, 0x70);
+        p[25] = i;
+        w.n.wait(1, true, BACK, 0);
+        assert!(w.overhears(&p, 0, false));
+        open(&mut w, 10);
+        assert!(w.passed.iter().any(|x| x.2 == p));
+    }
+    let tries = w.passed.iter().filter(|x| x.2 == bad).count();
+    assert!((1..=15).contains(&tries), "{tries}");
+    // The other one is back
+    w.unreachable.clear();
+    w.n.wait(1, true, STUCK, 240);
+    w.n.mark(second, UNTRIED, false);
+    w.n.back(five, &mut w.disk);
+    assert!(w.n.is_vain(first) && !w.n.is_vain(second) && w.n.failures(1, true) == STUCK && w.n.failures(five, true) == BACK);
+    // Its app asks for one that only the first one can open, and for its own
+    w.n.stay(&[5; 32], &mut w.disk);
+    w.n.wait(five, true, STUCK, 240);
+    asks(&mut w, 5, &[&[2, 200, 8, 0, 1][..], &first.to_le_bytes()].concat(), 156);
+    assert_eq!((w.n.failures(1, true), w.n.failures(five, true)), (BACK, STUCK));
+    w.n.wait(1, true, 0, 0);
+    asks(&mut w, 5, &[&[2, 200, 8, 0, 1][..], &first.to_le_bytes()].concat(), 156);
+    assert_eq!((w.n.failures(1, true), w.n.failures(five, true)), (0, STUCK));
+    asks(&mut w, 5, &[&[2, 200, 8, 0, 1][..], &second.to_le_bytes()].concat(), 156);
+    assert_eq!((w.n.failures(1, true), w.n.failures(five, true)), (0, BACK));
+}
+
+/// What was in vain is gone, so there is no reason to wait any more. Found by a review.
+#[test]
+fn a_new_message_does_not_wait_for_one_that_is_gone() {
+    let mut w = casa();
+    has_app(&mut w, 1);
+    let (bad, next) = (locked(2, 1, 3, 0x20), locked(2, 3, 3, 0x30));
+    w.rubbish.push(bad.clone());
+    assert!(w.overhears(&bad, 0, false));
+    let open = |w: &mut World, minutes: u32| (0..minutes).for_each(|_| {
+        w.n.stay(&[2; 32], &mut w.disk);
+        w.pass(60_000);
+    });
+    open(&mut w, 20);
+    assert_eq!(w.n.failures(1, true), STUCK);
+    let id = w.n.last_id;
+    assert_eq!(asks(&mut w, 1, &[&[11, 1][..], &var(id)].concat(), 156).take(2), [11, 1]);
+    w.passed.clear();
+    assert!(w.overhears(&next, 0, false));
+    w.pass(10_000);
+    assert_eq!(w.passed.len(), 1);
+    // If one still waits, it's in vain as before
+    let mut w = casa();
+    w.rubbish.push(bad.clone());
+    assert!(w.overhears(&bad, 0, false));
+    open(&mut w, 20);
+    assert!(w.overhears(&next, 0, false) && w.n.failures(1, true) == STUCK && w.n.waits(1, true));
+    // Only half a question is no sign of life
+    w.pass(HOUR);
+    let (before, mut out) = (w.n.here[1], Buf::new());
+    for q in [&[2, 200, 8, 0, 1][..], &[2, 200, 8, 0, 2, 1, 0, 0, 0], &[2, 200, 8, 0]] {
+        w.n.air = HALL_AIR_MAX;
+        w.n.ask(&[2; 32], &crate::sync::Question { text: q, sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out);
+        assert_eq!(w.n.here[1], before);
+    }
+    w.n.ask(&[2; 32], &crate::sync::Question { text: &[2, 200, 8, 0, 0], sent: w.now.unix, most: 156 }, w.now, &mut w.disk, &mut out);
+    assert!(w.n.here[1] > before);
+    // What was for a radio that he doesn't have any more is not for this one
+    let mut w = casa();
+    link(&mut w, 2, 5);
+    w.unreachable.insert(5);
+    assert!(w.overhears(&locked(5, 1, 3, 0x40), 0, false));
+    let mut r = Answer::new();
+    w.n.unlink(w.n.who(&[5; 32]).unwrap(), None, &mut w.disk, &mut r);
+    assert!(w.n.all().any(|m| is_locked(m.room)) && !w.n.any_for(1, 0, &mut w.disk));
+}
+
+/// The board is about to tell Bob how to add Alice, and then there is no reason for it any more.
+#[test]
+fn nobody_hears_how_to_add_somebody_without_a_reason() {
+    let start = || {
+        let mut w = casa();
+        link(&mut w, 1, 6);
+        has_app(&mut w, 1);
+        let one = locked(2, 6, 3, 0x20);
+        w.unreachable.insert(2);
+        assert!(w.overhears(&one, 0, false));
+        assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+        let id = w.n.last_id;
+        assert!(w.n.introduce(1, id, &mut w.disk) && w.n.waiting == 2);
+        w.sent.clear();
+        (w, id)
+    };
+    let (mut w, _) = start();
+    w.pass(60_000);
+    assert!(!to(&w, 2).is_empty());
+    // The hint gets no answer. Meanwhile his radio has the message itself, and there is a new one. That
+    // doesn't have to wait because of the hint
+    let (mut w, id) = start();
+    w.n.on_radio(id, true, &mut w.disk);
+    w.n.wait(1, true, 0, 0);
+    let (failed, waits) = (w.n.failures(1, true), w.n.waits(1, true));
+    (w.n.tries, w.n.went) = (1, true);
+    w.n.missed(&mut w.disk);
+    assert_eq!((w.n.failures(1, true), w.n.waits(1, true)), (failed, waits));
+    assert!(!w.n.waits(1, true) && w.n.waiting == 0);
+    // The radio here doesn't take the hint. That changes nothing for the message itself
+    let (mut w, id) = start();
+    let before = *w.n.numbered(id).unwrap();
+    (w.n.tries, w.n.went, w.n.favoured) = (1, false, true);
+    w.n.missed(&mut w.disk);
+    assert!(w.n.numbered(id).unwrap().room == before.room && !w.n.kept.has(1) && !w.n.any_order.has(1) && !w.n.wanted.contains(&id));
+    let hinted = |w: &mut World| {
+        w.sent.clear();
+        w.pass(60_000);
+        !to(w, 2).is_empty()
+    };
+    // Her radio had a receipt after all
+    let (mut w, id) = start();
+    assert_eq!(asks(&mut w, 1, &[&[11, 1][..], &var(id)].concat(), 156).take(2), [11, 1]);
+    assert!(!hinted(&mut w) && w.n.waiting == 0);
+    // His other app has the message, so all that's left is a note, without a sender in it
+    let mut w = casa();
+    let zero = w.n.who(&[3; 32]).unwrap();
+    w.n.users[zero as usize].key[0] = 0;
+    w.n.users[zero as usize].flags |= APP;
+    assert!(w.overhears(&locked(2, 0, 3, 0x20), 0, false));
+    let m = *w.n.numbered(w.n.last_id).unwrap();
+    assert!(w.n.stranger(1, m.id, &mut w.disk).is_some_and(|s| s.0 == zero));
+    // Neither is there a reason once his radio has it
+    let place = w.n.messages.iter().position(|x| x.id == m.id).unwrap();
+    w.n.messages[place].room |= ON_RADIO;
+    assert!(w.n.stranger(1, m.id, &mut w.disk).is_none());
+    w.n.messages[place] = m;
+    assert!(w.n.on_phone(&m, &mut w.disk));
+    assert!(w.n.numbered(m.id).is_some_and(|m| m.room & DONE > 0));
+    assert!(w.n.stranger(1, m.id, &mut w.disk).is_none());
+    // Nor with the airtime that is for answers
+    let (mut w, id) = start();
+    while w.n.next() {}
+    w.n.waiting = 0;
+    w.n.introduced = [0; INTRODUCED];
+    let enough = HALL_AIR_MAX / 6 + 4 * airtime(PART, w.n.sf, w.n.bw);
+    assert!(enough < HALL_AIR_MAX / 2);
+    for (sf, air, sent) in [(12, HALL_AIR_MAX, false), (8, enough - 1, false), (8, enough, true)] {
+        (w.n.sf, w.n.bw, w.n.air) = (sf, 62_500, air);
+        assert!(w.n.introduce(1, id, &mut w.disk) == sent && (w.n.waiting == 2) == sent);
+    }
+    // Something else took the airtime since then. What is left is for answers, so it comes another time
+    for sent in [false, true] {
+        let (mut w, _) = start();
+        let cost = airtime(w.n.queue[w.n.head as usize].text.n + 4, w.n.sf, w.n.bw);
+        (w.n.air, w.n.air_at) = (HALL_AIR_MAX / 6 + cost - !sent as u32, w.now.ms);
+        w.n.tick(w.now, true, &mut w.disk, &mut Buf::new());
+        assert_eq!((w.n.busy == SEND, w.n.waiting), (sent, if sent { 2 } else { 0 }));
+        assert_eq!(w.n.introduced, [0; INTRODUCED]);
+    }
+    // An answer may take it
+    let (mut w, _) = start();
+    while w.n.next() {}
+    w.n.waiting = 0;
+    w.n.reply(&[3; 32], b"Hello", ANSWER);
+    (w.n.air, w.n.air_at) = (HALL_AIR_MAX / 6, w.now.ms);
+    w.n.tick(w.now, true, &mut w.disk, &mut Buf::new());
+    assert!(w.n.busy == SEND);
+    // Whoever writes a command while both wait gets an answer
+    let (mut w, id) = start();
+    while w.n.next() {}
+    w.n.waiting = 0;
+    w.n.introduced = [0; INTRODUCED];
+    w.n.air = HALL_AIR_MAX;
+    while w.n.waiting < QUEUE as u8 - 5 {
+        w.n.reply(&[3; 32], b"Hello", ANSWER);
+    }
+    assert!(!w.n.introduce(1, id, &mut w.disk));
+    w.n.next();
+    assert!(w.n.introduce(1, id, &mut w.disk) && w.n.waiting as usize <= QUEUE - 4);
+    // The words go twice, if his radio is there and doesn't confirm them. What went before says
+    // nothing about that
+    for both in [true, false] {
+        let (mut w, id) = start();
+        w.n.wait(1, true, BACK, 0);
+        w.n.mark(id, UNTRIED, false);
+        w.n.both = both;
+        w.pass(60_000);
+        assert_eq!(to(&w, 2).len(), 2, "{both}");
+    }
+    // Not the link alone, if the chip couldn't be read for the words
+    let (mut w, _) = start();
+    let head = w.n.head as usize;
+    w.n.queue[head].at += 2;
+    w.pass(20_000);
+    assert_eq!(to(&w, 2), [""; 0]);
+    // He has our app now
+    let (mut w, _) = start();
+    has_app(&mut w, 2);
+    assert!(!hinted(&mut w));
+    // She doesn't have that radio any more
+    let (mut w, _) = start();
+    let (which, mut r) = (w.n.who(&[6; 32]).unwrap(), Answer::new());
+    w.n.unlink(which, None, &mut w.disk, &mut r);
+    assert!(r.get().starts_with(b"Done.") && !hinted(&mut w));
+}
+
+/// A radio takes the place of another one of the same account, and what waited for that one too.
+#[test]
+fn a_new_first_radio_waits_for_nothing() {
+    let mut w = casa();
+    link(&mut w, 2, 5);
+    w.unreachable.extend([2, 5]);
+    let one = locked(5, 1, 3, 0x10);
+    assert!(w.overhears(&one, 0, false));
+    w.pass(20 * HOUR);
+    let mut r = Answer::new();
+    w.n.unlink(w.n.who(&[2; 32]).unwrap(), None, &mut w.disk, &mut r);
+    assert!(r.get().starts_with(b"Done.") && w.n.who(&[5; 32]) == Some(1) && w.n.waits(1, true));
+    w.unreachable.clear();
+    w.passed.clear();
+    w.n.stay(&[5; 32], &mut w.disk);
+    w.pass(5_000);
+    assert_eq!(w.passed.len(), 1);
+}
+
+/// More strangers than the board remembers write to Bob. That doesn't take all of the airtime.
+#[test]
+fn many_strangers_are_not_introduced_all_day() {
+    let mut w = casa();
+    for who in 10..10 + INTRODUCED as u8 + 4 {
+        // No more than 8 new ones a day
+        w.pass(4 * HOUR);
+        w.login(who);
+        assert!(w.dm(who, &format!("REGISTER p{who}")).contains("Welcome"));
+        assert!(w.dm(1, &format!("ADD p{who} user")).contains("user"));
+        has_app(&mut w, who);
+        let one = locked(2, who, 3, 0x10);
+        w.rubbish.push(one.clone());
+        assert!(w.overhears(&one, 0, false));
+        w.pass(30_000);
+        assert_eq!(heard(&mut w, who, 1, 35, (1, 3), &[who as u32, 8, 9, 10]), 0);
+    }
+    w.pass(HOUR);
+    let mut day = || {
+        w.passed.clear();
+        w.sent.clear();
+        for _ in 0..24 * 60 {
+            w.n.stay(&[2; 32], &mut w.disk);
+            w.pass(60_000);
+        }
+        let hints = to(&w, 2).iter().filter(|s| s.contains("meshcore:") || s.contains("contacts")).count();
+        (w.passed.len(), hints)
+    };
+    // Each of them once more, because he was away
+    let (one, two) = (day(), day());
+    assert!(one.0 < 66 && one.1 < 46 && two.0 < 30 && two.1 < 16, "{one:?} {two:?}");
+}
+
+/// He takes a radio off his account while a locked message is on its way to it.
+#[test]
+fn nothing_strange_goes_to_a_radio_that_left() {
+    let mut w = casa();
+    link(&mut w, 2, 5);
+    w.unreachable.insert(5);
+    let one = locked(5, 1, 3, 0x10);
+    assert!(w.overhears(&one, 0, false));
+    let mut out = Buf::new();
+    while !w.n.queue[w.n.head as usize].text.get().starts_with(b"?") || w.n.waiting == 0 {
+        out.clear();
+        w.n.tick(w.now, true, &mut w.disk, &mut out);
+        w.settle(out.get().to_vec());
+        w.now.ms += 1000;
+        assert!(w.now.ms < HOUR);
+    }
+    let which = w.n.who(&[5; 32]).unwrap();
+    let mut r = Answer::new();
+    w.n.unlink(which, None, &mut w.disk, &mut r);
+    assert!(r.get().starts_with(b"Done."));
+    w.sent.clear();
+    w.pass(HOUR);
+    assert!(w.sent.iter().all(|s| !s.3.ends_with('?')), "{:?}", w.sent);
+    // Nor how to add somebody
+    let mut w = casa();
+    link(&mut w, 2, 5);
+    has_app(&mut w, 1);
+    assert!(w.overhears(&one, 0, false));
+    assert_eq!(heard(&mut w, 1, 1, 5, (1, 3), &[7, 8, 9, 10]), 0);
+    let (which, id) = (w.n.who(&[5; 32]).unwrap(), w.n.all().last().unwrap().id);
+    assert!(w.n.introduce(which, id, &mut w.disk) && w.n.waiting == 2);
+    r.clear();
+    w.n.unlink(which, None, &mut w.disk, &mut r);
+    w.sent.clear();
+    w.pass(HOUR);
+    assert_eq!(to(&w, 5), [""; 0]);
 }
 
 /// Bob's old phone has an app from before the queue, and his new one doesn't care.
@@ -5878,7 +8491,7 @@ fn each_radio_has_an_app_of_its_own() {
         asks(&mut w, who, &[1, 0, 1], 156);
         assert_eq!((first(&mut w), w.n.log_end), (who, end));
         // Even if that one is off, and the other one is not
-        w.n.away(who - 1, 1, 60);
+        w.n.silent(who - 1, 1, 60, &mut w.disk);
         w.dm(7 - who, "PING");
         assert_eq!(first(&mut w), who);
         let mut new = Mem::default();
@@ -6062,15 +8675,16 @@ fn waiting_works_for_months() {
             assert!(n.waits(1, locked), "{start} {minutes}");
             n.now(at + minutes + 1);
             assert!(!n.waits(1, locked), "{start} {minutes}");
-            n.lives(1);
-            assert_eq!((n.failures(1, locked), n.failures(1, !locked)), (0, 0));
+            n.lives(1, true, &mut w.disk);
+            // Locked messages were in vain although the radio was there, so this changes nothing
+            assert_eq!((n.failures(1, locked), n.failures(1, !locked)), (if locked { STUCK } else { 0 }, 0));
             // Nobody calls the board for a while
             for gap in [300, 33_000, 65_600] {
                 n.wait(1, locked, 1, minutes);
                 n.now(n.minute + gap);
                 assert!(!n.waits(1, locked), "{gap}");
             }
-            n.lives(1);
+            n.wait(1, locked, 0, 0);
         }
     }
 }

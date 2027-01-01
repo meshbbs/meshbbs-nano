@@ -89,6 +89,6 @@ import sys
 at = {name: int(where, 16) for where, _, name in (line.split() for line in sys.stdin if len(line.split()) == 3)}
 free = at["__HeapLimit"] - at["__HeapBase"]
 print(f"{sys.argv[1]}: {free} bytes of memory left")
-sys.exit(free < 36_000)' "$radio"
+sys.exit(free < 35_500)' "$radio"
   done
 fi

@@ -59,9 +59,10 @@ when it has the last one.
 - The first byte is `0x42`, which MeshCore doesn't use. Other room servers don't
   answer it. That is how an app finds out that this isn't a MeshBBS.
 - The second byte says what is asked, see below.
-- A question has at most 143 bytes, and an answer 156. More would not fit in the
-  frame from the radio to the phone. If the question came by flood, the answer
-  also carries the path, and has at most 96.
+- A question has at most 143 bytes with the `0x42`, and an answer 156. More would
+  not fit in the frame between the radio and the phone. Radios with a version before
+  1.16 take 4 bytes less from the phone, so an app should stay at 139. If the question
+  came by flood, the answer also carries the path, and has at most 96.
 - An answer starts with the number of the question. 0 instead means "later": this
   radio has used up its airtime, and a `u16` says for how many seconds. 255 means
   that there is nothing to say to this question.
@@ -238,6 +239,12 @@ A busy #Public can't push out what was said on a private one: that counts as a r
   because it comes out of the sketch as one that only the app has. Date and text are exactly
   as sent on the channel, with the name in front, so it is the same message for everybody and
   nobody gets it twice. Only users may do that, and only for the last three days.
+  With the name in front, 132 bytes fit into a question that every radio takes. So an app
+  should send longer texts as several messages on the channel, each with a later date.
+- **The number of a channel can be used again** for another one, after the first one was
+  deleted. So before an app takes a new key or hands something in, it checks that the number
+  still stands for the same channel: by the key, and if that is another one, by the name from
+  Hello.
 
 On a channel, whoever has the key can write any name in front. That is so in all of
 MeshCore. In rooms and private messages the board knows who it was.
@@ -286,6 +293,17 @@ What a board keeps, and when it stops:
   sends the message directly, if it knows the way to the other radio. Otherwise, and also if that
   didn't work, it goes on the way that the packet came: with the same repeaters in front, and its
   own as the last one, as if the repeater had passed it on just now.
+- **If the other radio is there and doesn't confirm,** because it can't open the message or heard it
+  already, more signs of life change nothing: a few tries at once, then one an hour, until it was
+  silent for 5 minutes. All other messages go first, and those that the app of the recipient asks
+  for (8) before all others. That is so the first time. If the app asks for one again, it gets
+  another turn, but not before the others. If the radio is gone for days, that is every 4 hours.
+- **If the other radio doesn't know the sender,** it can't open the message, and doesn't say so
+  either. An app that uses this page adds the sender by itself (Radios). To anybody else the board
+  writes once "Bob wants to write to you", and then the link that adds Bob, as a message of its own
+  that can be copied. Only for messages that an app asked about, and only after the message itself
+  wasn't confirmed, so whoever was just away doesn't get to see it. After a restart of the board it
+  can come once more.
 
 **In Hello,** whoever has something in there gets a room with number 200, kind 8 and the name
 Queue. Nobody else hears about it.

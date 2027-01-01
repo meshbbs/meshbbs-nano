@@ -104,6 +104,16 @@ const RETRY_LATER: u32 = 240;
 /// A locked message may be rubbish that no radio confirms. So while somebody is here, so many
 /// may fail before the next ones wait too.
 const SOON: u8 = 4;
+/// A radio that can't open a message says nothing, and neither does one that heard it already. So
+/// if it's there and doesn't confirm, more signs of life are no reason to try again. For locked
+/// messages these stand in the place of how often it didn't confirm: from `BACK` on it gave a
+/// sign of life, and gets a few of them soon. `STUCK`: nothing is left but what was in vain, or a
+/// few in a row were. Then it goes on slowly, and it's only back again after so many minutes of
+/// silence.
+const BACK: u8 = STUCK - SOON;
+const STUCK: u8 = 15;
+const SILENCE: u8 = 5;
+const RETURNED: u8 = 128;
 /// Accounts of guests go when nobody uses them. This is counted in quarters of a
 /// day that the board was running, because after a restart its clock is wrong.
 const QUARTER: u64 = 6 * 3_600_000;
@@ -159,6 +169,8 @@ const LINKS: bool = cfg!(not(feature = "contact"));
 const MARK: u8 = 0xFF;
 
 const NOBODY: u8 = 255;
+/// Not known, because the chip can't be read just now. No radio has this number.
+const UNREAD: u8 = 254;
 /// Whoever wrote what the radio heard on a channel. The name is in the text.
 const HEARD: u8 = 254;
 /// MeshCore's kind of message that starts with a part of its author's key.
@@ -220,6 +232,11 @@ const DONE: u8 = 16;
 /// try from the sender helps, whose app has to know that.
 const WANTED: u8 = 32;
 const MOST_DONE: usize = MESSAGES / 32;
+/// Part of `QUEUE_ROOM`, and missing only in memory, never on the chip: the radio of the recipient
+/// was there and didn't confirm it. Maybe it can't open it. So all others go first.
+const UNTRIED: u8 = 8;
+/// The same, and missing if it had its turn: then others of its kind go first.
+const TURN: u8 = 64;
 const FAVOURS: usize = 20;
 const FAVOURS_ON_RADIO: usize = 100;
 const ALL_FAVOURS: usize = MESSAGES / 8;
@@ -236,6 +253,8 @@ const LOCK: usize = 255 - LOCKED - 1;
 const TRIES: usize = 8;
 /// So many messages of one Have in one pass.
 const AT_ONCE: usize = 32;
+/// So many pairs of radios to remember, of which one was told how to add the other.
+const INTRODUCED: usize = 16;
 /// Among so many of the latest between two people the board looks for the same one.
 const LATEST: usize = 3 * TRIES;
 /// So many days it waits for a radio, and then for the app.
@@ -329,6 +348,17 @@ impl<const N: usize> Buf<N> {
     fn hex(&mut self, v: u8) {
         for n in [v >> 4, v & 15] {
             self.put(&[if n < 10 { b'0' + n } else { b'A' - 10 + n }]);
+        }
+    }
+    /// For a link: letters and digits as they are.
+    fn escaped(&mut self, s: &[u8]) {
+        for c in s {
+            if c.is_ascii_alphanumeric() {
+                self.put(&[*c]);
+            } else {
+                self.put(b"%");
+                self.hex(*c);
+            }
         }
     }
     fn ago(&mut self, secs: u32) {
@@ -496,7 +526,12 @@ fn share(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_locked(room: u8) -> bool {
-    LINKS && room & !(ON_RADIO | ASKED_FOR | UNSURE | DONE | WANTED) == QUEUE_ROOM
+    LINKS && on_chip(room) & !(ON_RADIO | ASKED_FOR | UNSURE | DONE | WANTED) == QUEUE_ROOM
+}
+
+/// The state of a locked message without what is only in memory.
+fn on_chip(room: u8) -> u8 {
+    room | UNTRIED | TURN
 }
 
 /// What counts for the limits of a mailbox. Not what anybody could have made up.
@@ -633,6 +668,23 @@ struct Mesh {
     next: u8,
 }
 
+/// Some of the accounts, one bit for each.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Accounts([u32; 8]);
+
+impl Accounts {
+    fn has(&self, account: u8) -> bool {
+        self.0.get(account as usize / 32).is_some_and(|a| a >> (account % 32) & 1 > 0)
+    }
+
+    fn set(&mut self, account: u8, on: bool) {
+        if let Some(a) = self.0.get_mut(account as usize / 32) {
+            let bit = 1 << (account % 32);
+            *a = if on { *a | bit } else { *a & !bit };
+        }
+    }
+}
+
 pub struct Node {
     users: [User; USERS],
     user_count: u8,
@@ -673,6 +725,25 @@ pub struct Node {
     tries: u8,
     flooded: bool,
     in_air: bool,
+    /// Something changed since it was sent, see `start_over`.
+    again: bool,
+    /// Whether what is on its way goes both ways, one after the other.
+    both: bool,
+    /// The radio took it at least once. And how many times in a row it didn't take a locked one.
+    went: bool,
+    refused: u8,
+    refused_at: u32,
+    /// The chip couldn't be read for a locked message, so once more in a minute.
+    unread: bool,
+    /// The one that was handed on last is from the `wanted` list.
+    favoured: bool,
+    /// The accounts with a message that the radio here didn't take, and that kept its place. Until it
+    /// takes one for them.
+    kept: Accounts,
+    /// And then it didn't take one again.
+    any_order: Accounts,
+    /// How much people here wrote since the start, also to each other. Only counted with `LINKS`.
+    pub posted: u32,
     sent_at: u32,
     acks: [u32; 4],
     air: u32,
@@ -703,6 +774,9 @@ pub struct Node {
     /// those up, and what is on the board for somebody must not wait because of that.
     failed: [u8; USERS],
     retry: [[u16; 2]; USERS],
+    /// So many minutes ago was the last sign of life, also a receipt. 127 is any longer time. With
+    /// `RETURNED`, it was silent before that receipt.
+    quiet: [u8; USERS],
     /// Private rooms: guests don't get to know about them.
     closed: [bool; ROOMS],
     /// Logs of a channel, only for reading: `LOG_ON`, `LOG_OFF`, or 0 for other rooms. How
@@ -718,8 +792,11 @@ pub struct Node {
     /// hands it in again. In the order of deleting: the dates are what somebody's radio said.
     deleted: [(u32, u32); DELETED],
     deleted_next: u8,
-    /// The locked messages tried last: of those that an app asked for, and of the others.
-    tried: [u32; 2],
+    /// Who was told how to add whom, see `introduce`. Even numbers: only the words arrived yet.
+    introduced: [u32; INTRODUCED],
+    introduced_next: u8,
+    /// What an app just asked for, the latest at the end. That goes first once.
+    wanted: [u32; 8],
     /// Nobody is leaving. After a start that isn't sure.
     settled: bool,
     /// How many messages of the log are from each of 16 days, and their fingerprints XORed:
@@ -735,6 +812,8 @@ pub struct Node {
     /// There may be something to hand out, and who is next.
     fresh: bool,
     turn: u8,
+    /// The account that got a locked message last. The next one is for another one, if possible.
+    handed: u8,
     /// Somebody just logged in: say nothing until this time.
     arrivals: bool,
     hold: u64,
@@ -807,6 +886,16 @@ impl Node {
             tries: 0,
             flooded: false,
             in_air: false,
+            again: false,
+            both: false,
+            went: false,
+            refused: 0,
+            refused_at: 0,
+            unread: false,
+            favoured: false,
+            kept: Accounts([0; 8]),
+            any_order: Accounts([0; 8]),
+            posted: 0,
             sent_at: 0,
             acks: [0; 4],
             air: 0,
@@ -821,11 +910,15 @@ impl Node {
             greeting: Buf::new(),
             greeted: [0; 16],
             greeted_next: 0,
+            introduced: [0; INTRODUCED],
+            introduced_next: 0,
+            wanted: [0; 8],
             hall: false,
             here: [0; USERS],
             helping: [0; USERS],
             failed: [0; USERS],
             retry: [[0; 2]; USERS],
+            quiet: [0; USERS],
             closed: [false; ROOMS],
             logs: [0; ROOMS],
             log_hour: 0,
@@ -834,7 +927,6 @@ impl Node {
             channels: [(0, [0; 16]); CHANNELS],
             deleted: [(0, 0); DELETED],
             deleted_next: 0,
-            tried: [0; 2],
             settled: false,
             days: [(0, 0); 16],
             days_from: 0,
@@ -844,6 +936,7 @@ impl Node {
             joined: [0; JOINERS],
             fresh: false,
             turn: 0,
+            handed: 0,
             arrivals: false,
             hold: 0,
             early: false,
@@ -1406,9 +1499,14 @@ impl Node {
             old.read(m.at, rec.get_mut(..m.len as usize + 3).unwrap_or(&mut []));
             let len = byte(&rec, 1) as usize;
             if let Some(room) = rec.get_mut(7).filter(|_| is_locked(m.room)) {
-                *room = m.room;
+                *room = on_chip(m.room);
             }
             ok &= self.save(new, b'P', &[rec.get(3..).and_then(|b| b.get(..len)).unwrap_or(&[])]);
+            // Saving it also sets it as it is on the chip
+            if is_locked(m.room) {
+                self.mark(m.id, UNTRIED | TURN, false);
+                self.mark(m.id, m.room & (UNTRIED | TURN), true);
+            }
         }
         ok
     }
@@ -1510,8 +1608,12 @@ impl Node {
         let minute = (now.ms / 60_000) as u32;
         if minute != self.minute {
             // Nobody waits longer than that, so after a long sleep all of them are due
-            let slept = minute.wrapping_sub(self.minute) > RETRY_LATER;
+            let passed = minute.wrapping_sub(self.minute);
+            let slept = passed > RETRY_LATER;
             self.minute = minute;
+            for q in self.quiet.iter_mut().filter(|_| LINKS) {
+                *q = *q & RETURNED | ((*q & !RETURNED) as u32 + passed.min(127)).min(127) as u8;
+            }
             self.calls = [0; USERS + 1];
             self.asked = [0; USERS];
             if minute.is_multiple_of(60) {
@@ -1523,6 +1625,8 @@ impl Node {
                 *r = 0;
                 self.fresh = true;
             }
+            // Or something that the radio here didn't take, or the chip didn't give, see `hand_on`
+            self.fresh |= LINKS && (self.refused > 0 || self.unread);
         }
         if now.ms.saturating_sub(self.quarter_at) >= QUARTER {
             self.quarter_at = now.ms;
@@ -1659,11 +1763,13 @@ impl Node {
     /// Tell those in charge that somebody wants to join: as mail, so it reaches
     /// them also if they are away right now.
     fn request(&mut self, u: u8, now: Now, disk: &mut impl Disk) {
+        let posted = self.posted;
         for i in 0..self.user_count {
             if self.in_charge(i) {
                 self.keep(u, MAIL, i, REQUEST, now, disk);
             }
         }
+        self.posted = posted;   // nobody wrote that
     }
 
     fn in_charge(&self, i: u8) -> bool {
@@ -1738,7 +1844,7 @@ impl Node {
             }
             _ => {
                 let Some(q) = first.filter(|_| ready && self.waiting > 0 && !self.in_air) else { return };
-                if is_locked(q.room) {
+                if is_locked(q.room) && q.at == 0 {
                     let (id, tries, mut key) = (q.read, self.tries, [0u8; 6]);
                     copy(&mut key, &q.to);
                     // The app may have it by now
@@ -1749,21 +1855,33 @@ impl Node {
                     let cost = airtime((m.len as usize).saturating_sub(LOCKED + 1 + RECEIPTS + 10), self.sf, self.bw);
                     if cost <= self.air {
                         self.air -= cost;
-                        self.acks = if tries == 0 { [0; 4] } else { self.acks };
+                        if tries == 0 {
+                            self.both = LINKS && self.both_ways(q.user, id);
+                        }
                         // First the way that the radio knows, then the one that this packet came. Later
                         // one of them by chance: in turn, each packet might only ever get the same one
-                        let first = self.failures(q.user, true) == 0;
-                        let turn = if first { tries } else { (hash(self.seed, &[&id.to_le_bytes(), &self.minute.to_le_bytes()]) >> 7) as u8 } & 1;
+                        let turn = if !LINKS || self.both { tries } else { self.chance(id) as u8 } & 1;
                         self.command(SEND, &[&[2, AS_IT_IS, turn], &id.to_le_bytes(), &key], now, out);
                     }
                     return;
                 }
                 // Where people log in, each message says who wrote it
                 let cost = airtime(q.text.n + if self.hall() { 4 } else { 0 }, self.sf, self.bw);
+                // How to add somebody never takes the airtime for answers. Another time then
+                if is_locked(q.room) && self.air < HALL_AIR_MAX / 6 + cost {
+                    while self.next() {}
+                    return;
+                }
                 if cost > self.air {
                     return;
                 }
+                // And only if there is still a reason for it
+                if is_locked(q.room) && self.stranger(q.user, q.read, disk).is_none_or(|s| s.1 != q.at) {
+                    while self.next() {}
+                    return;
+                }
                 if self.tries == 0 {
+                    self.both = LINKS && self.both_ways(q.user, 0);
                     self.sent_at = now.unix.max(self.sent_at.wrapping_add(1));
                     self.acks = [0; 4];
                 }
@@ -1787,19 +1905,78 @@ impl Node {
             return;
         }
         self.tries += 1;
-        let Some(&Out { report, user, room, from, .. }) = self.queue.get(self.head as usize) else { return };
-        let failed = self.failures(user, is_locked(room));
+        let Some(&Out { report, user, room, read, from, at, .. }) = self.queue.get(self.head as usize) else { return };
+        let mut failed = self.failures(user, is_locked(room));
+        let again = is_locked(room) && failed >= BACK && self.again;
         // The same packet once more only helps on another way
-        let most = if failed > 0 { 1 } else if report || self.flooded || is_locked(room) { 2 } else { 4 };
+        let most = if again || failed > 0 && !(is_locked(room) && self.both) { 1 } else if report || self.flooded || is_locked(room) { 2 } else { 4 };
         if self.tries >= most {
+            let went = self.went;
             // Skip the rest of this reply too, so nothing counts as read
             while self.next() {}
-            if is_locked(room) {
-                let wait = if failed < SOON && self.is_here(user) { 1 } else if failed < RETRIES { RETRY } else { RETRY_LATER };
-                self.wait(user, true, failed + 1, wait);
+            if is_locked(room) && at > 0 {
+                // How to add somebody. That isn't the message itself, and doesn't change when the next
+                // one goes out
                 return;
             }
-            self.away(user, failed + 1, if failed < RETRIES { RETRY } else { RETRY_LATER });
+            if is_locked(room) {
+                let vain = self.is_vain(read);
+                if !went {
+                    // The radio here didn't take it, so that says nothing about the other one. The
+                    // next one, for whomever, is in a minute, then in two, and so on up to an hour
+                    let account = self.main(user);
+                    if !self.kept.has(account) {
+                        // The first time it keeps its place
+                        self.kept.set(account, true);
+                        self.mark(read, TURN, true);
+                        let again = self.favoured && !self.wanted.contains(&read);
+                        if let Some(w) = self.wanted.iter_mut().find(|w| **w == 0).filter(|_| again) {
+                            *w = read;
+                        }
+                    } else {
+                        // Maybe the radio just doesn't like this one, so now all others get their turn
+                        self.any_order.set(account, true);
+                    }
+                    self.refused = self.refused.saturating_add(1);
+                    self.refused_at = self.minute;
+                    return;
+                }
+                if again {
+                    // The radio came or its app asked for it since then, so that wasn't in vain
+                    self.wait(user, true, BACK, 0);
+                    self.fresh = true;
+                    return;
+                }
+                if failed >= BACK && self.quiet.get(user as usize).is_some_and(|q| (*q & !RETURNED) as u32 > HERE) {
+                    // It was there, but that's long ago
+                    self.new_chance(&[user], disk);
+                    failed = SOON - 1;
+                }
+                let there = failed >= BACK;
+                if there {
+                    self.mark(read, UNTRIED, false);
+                }
+                // Tell them how to add the sender, if an app says that this is real: the first time that
+                // it was in vain, and otherwise now and then, by chance: in turn, it might always be
+                // the same one
+                let chance = self.one_in_eight(read);
+                if (failed == 2 || (there && !vain) || (failed > 2 && chance)) && room & (ASKED_FOR | UNSURE) == ASKED_FOR {
+                    self.introduce(user, read, disk);
+                }
+                let any = if there { self.all_for(user, disk).unwrap_or(0) } else { 0 };
+                let next = if !there { (failed + 1).min(BACK - 1) } else if any & UNTRIED == 0 { STUCK } else { (failed + 1).min(STUCK) };
+                let soon = if there { next < STUCK } else { failed < SOON && self.is_here(user) };
+                // Rubbish doesn't slow down what is real
+                let hourly = if there { any & ASKED_FOR > 0 } else { next < BACK - 1 };
+                self.wait(user, true, next, if soon { 1 } else if hourly { RETRY } else { RETRY_LATER });
+                return;
+            }
+            let minutes = if failed < RETRIES { RETRY } else { RETRY_LATER };
+            if went {
+                self.silent(user, failed + 1, minutes, disk);
+            } else {
+                self.away(user, failed + 1, minutes);
+            }
             if from != NOBODY {
                 self.save_mark(user, room, disk);
             }
@@ -1809,15 +1986,42 @@ impl Node {
     }
 
     fn delivered(&mut self, disk: &mut impl Disk) {
-        let Some(&Out { user, room, read, from, .. }) = self.queue.get(self.head as usize) else { return };
+        let Some(&Out { user, room, read, from, at, more, .. }) = self.queue.get(self.head as usize) else { return };
         self.next();
+        let hint = is_locked(room) && at > 0;
+        if hint {
+            // First the words, then the link
+            let half = self.introduced.iter().position(|i| *i == at & !1);
+            let place = half.unwrap_or(self.introduced_next as usize % INTRODUCED);
+            if let Some(i) = self.introduced.get_mut(place) {
+                *i = if more { at & !1 } else { at };
+            }
+            self.introduced_next = self.introduced_next.wrapping_add(half.is_none() as u8);
+        }
         self.fresh |= self.failed.get(user as usize).is_some_and(|f| *f > 0);
-        self.lives(user);
-        if read == 0 {
+        // Nobody knows for how long it was away. If it wasn't, the next one is in vain again. Not
+        // more than once a minute, whatever it confirms
+        let (first, _) = self.sign(user, true);
+        if first && self.one_in_eight(user as u32) {
+            self.once_more(user);
+        }
+        self.lives(user, first, disk);
+        if read == 0 || hint {
             return;
         }
         if is_locked(room) {
+            let vain = self.is_vain(read);
             self.on_radio(read, true, disk);
+            if vain {
+                // So it wasn't there after all, or knows the sender now
+                self.back(user, disk);
+            } else {
+                match self.all_for(user, disk) {
+                    None => self.wait(user, true, 0, 0),
+                    Some(any) if any & UNTRIED > 0 || self.one_in_eight(read) => self.wait(user, true, BACK, 0),
+                    Some(any) => self.wait(user, true, STUCK, if any & ASKED_FOR > 0 { RETRY } else { RETRY_LATER }),
+                }
+            }
             return;
         }
         if let Some(m) = self.marks.get_mut(user as usize).and_then(|m| m.get_mut(room as usize)) {
@@ -1856,7 +2060,7 @@ impl Node {
     }
 
     /// A sign of life from a member.
-    fn arrive(&mut self, u: u8) {
+    fn arrive(&mut self, u: u8, disk: &mut impl Disk) {
         let quarter = self.quarter;
         let hall = self.hall();
         match self.users.get_mut(u as usize) {
@@ -1870,15 +2074,207 @@ impl Node {
         if let (Some(h), Some(n)) = (self.here.get_mut(u as usize), self.helping.get_mut(u as usize)) {
             (*h, *n) = (self.minute + HERE + 1, HELPING);
         }
-        self.lives(u);
+        let (first, back) = self.sign(u, false);
+        if back && self.failures(u, true) >= BACK {
+            self.back(u, disk);
+        }
+        self.lives(u, first, disk);
         self.fresh = true;
     }
 
-    /// Nothing has to wait for them any more.
-    fn lives(&mut self, u: u8) {
-        for locked in [false, true] {
-            self.wait(u, locked, 0, 0);
+    /// A sign of life. Whether it's the first one in this minute, and whether the radio comes back
+    /// after a silence. For a receipt that is only noted, until there is another sign: every message
+    /// has one, so it might be there all the time.
+    fn sign(&mut self, u: u8, receipt: bool) -> (bool, bool) {
+        let Some(q) = self.quiet.get_mut(u as usize).filter(|_| LINKS) else { return (false, false) };
+        let (first, back) = (*q & !RETURNED > 0, *q >= SILENCE);
+        *q = if receipt && back { RETURNED } else { 0 };
+        (first, back)
+    }
+
+    /// A sign of life, maybe the first one in this minute, so nothing has to wait for them any more.
+    /// Only what is locked does, if that was in vain already.
+    fn lives(&mut self, u: u8, first: bool, disk: &mut impl Disk) {
+        self.wait(u, false, 0, 0);
+        match self.failures(u, true) {
+            _ if !LINKS => {}
+            0 => self.wait(u, true, 0, 0),
+            1..BACK => self.back(u, disk),
+            // Something came for it since then
+            _ if first && self.one_in_eight(u as u32) && self.any_for(u, UNTRIED, disk) => self.once_more(u),
+            _ => {}
         }
+    }
+
+    /// The radio wasn't there, and now it is, so everything locked gets another chance.
+    fn back(&mut self, u: u8, disk: &mut impl Disk) {
+        self.new_chance(&[u], disk);
+        if let Some(q) = self.quiet.get_mut(u as usize) {
+            *q &= !RETURNED;
+        }
+        if let Some(q) = self.queue.get(self.head as usize).filter(|q| q.user == u) {
+            self.start_over(q.read);
+        }
+        self.wait(u, true, BACK, 0);
+        self.fresh = true;
+    }
+
+    /// Nothing was in vain for these radios, because they come or go. Whose turn it is stays. All in
+    /// one pass, because each message has to be read.
+    fn new_chance(&mut self, radios: &[u8], disk: &mut impl Disk) {
+        for i in 0..self.message_count as usize {
+            let Some(m) = self.messages.get(i).copied().filter(|m| is_locked(m.room) && m.room & UNTRIED == 0) else { continue };
+            let theirs = radios.iter().any(|r| self.main(*r) == m.to);
+            // Also if the chip can't be read just now: one try too many is better than none for days
+            if theirs && self.radio_of(&m, disk).is_some_and(|r| r == UNREAD || radios.contains(&r)) {
+                self.mark(m.id, UNTRIED, true);
+            }
+        }
+    }
+
+    /// There is something new for a radio, or its app asked for something.
+    fn once_more(&mut self, u: u8) {
+        if self.failures(u, true) == STUCK {
+            self.wait(u, true, BACK, 0);
+            self.fresh = true;
+        }
+    }
+
+    /// The app of this radio wants that one, so the radio is there. Unless it's for another radio
+    /// of the same account. The first time it goes before all others. If the app asks again, it goes
+    /// on in turn: or asking for the same ones again and again would stop the others. Returns the
+    /// radio that it is for.
+    #[inline(never)]
+    fn wants(&mut self, u: u8, m: &Message, disk: &mut impl Disk) -> Option<u8> {
+        let radio = self.radio_of(m, disk);
+        if m.room & WANTED == 0 {
+            // A free place goes to the end, or if there is none, that of the oldest one
+            let mut wanted = self.wanted;
+            for w in &mut wanted {
+                if *w == m.id || !self.numbered(*w).is_some_and(|m| is_locked(m.room) && m.room & ON_RADIO == 0) {
+                    *w = 0;
+                }
+            }
+            self.wanted = wanted;
+            let free = self.wanted.iter().position(|w| *w == 0).unwrap_or(0);
+            if let Some(rest) = self.wanted.get_mut(free..) {
+                rest.rotate_left(1);
+            }
+            if let Some(last) = self.wanted.last_mut() {
+                *last = m.id;
+            }
+        }
+        self.mark(m.id, UNTRIED, true);
+        self.start_over(m.id);
+        match radio {
+            None => {}
+            // Also if the chip can't be read just now, because most people have one radio
+            Some(radio) if radio == u || radio == UNREAD => {
+                self.wait(u, true, BACK, 0);
+                self.fresh = true;
+            }
+            Some(radio) => self.once_more(radio),
+        }
+        radio.filter(|r| *r != UNREAD)
+    }
+
+    /// Something changed for this one. If it is on its way just now, `missed` has to know that it
+    /// wasn't sent after that, and both ways are good again.
+    fn start_over(&mut self, id: u32) {
+        let this = self.queue.get(self.head as usize).is_some_and(|q| is_locked(q.room) && q.at == 0 && q.read == id);
+        if this && self.waiting > 0 {
+            if self.busy == SEND || self.in_air {
+                self.again = true;
+            } else {
+                // It hasn't gone out since then, so this is the turn that it gets
+                self.mark(id, TURN, false);
+                self.favoured |= self.wanted.contains(&id);
+                self.wanted.iter_mut().filter(|w| **w == id).for_each(|w| *w = 0);
+                if self.tries > 0 {
+                    self.acks.rotate_right(2);   // receipts for the two tries before that still count
+                }
+                self.tries = 0;
+                self.went = false;
+            }
+        }
+    }
+
+    /// The last message took the place of this one, which may be on its way just now.
+    fn renumber(&mut self, old: &Message) {
+        let new = self.last_id;
+        self.wanted.iter_mut().filter(|w| **w == old.id).for_each(|w| *w = new);
+        let room = self.numbered(new).map_or(old.room, |m| m.room);
+        self.queue.iter_mut().filter(|q| is_locked(q.room) && q.read == old.id).for_each(|q| (q.read, q.room) = (new, room));
+        self.mark(new, TURN, old.room & TURN > 0);
+    }
+
+    /// Sets or clears `UNTRIED` or `TURN` of a locked message.
+    fn mark(&mut self, id: u32, what: u8, on: bool) {
+        let all = self.messages.get_mut(..self.message_count as usize).unwrap_or(&mut []);
+        if let Some(m) = all.binary_search_by_key(&id, |m| m.id).ok().and_then(|at| all.get_mut(at)).filter(|m| is_locked(m.room)) {
+            m.room = m.room & !what | if on { what } else { 0 };
+        }
+    }
+
+    /// The radio that can open this locked message. Only the packet says that: the account may have
+    /// others, or had. `UNREAD` if the chip can't be read just now. By itself, because the stack is
+    /// small.
+    #[inline(never)]
+    fn radio_of(&self, m: &Message, disk: &mut impl Disk) -> Option<u8> {
+        let mut raw = Buf::new();
+        if m.from == NOBODY {
+            return None;
+        }
+        match self.read_record(m, disk, &mut raw) {
+            None => Some(UNREAD),
+            Some(date) => date.and_then(|_| self.radio_for(m.to, raw.get())),
+        }
+    }
+
+    fn is_vain(&self, id: u32) -> bool {
+        self.numbered(id).is_some_and(|m| is_locked(m.room) && m.room & UNTRIED == 0)
+    }
+
+    /// Whether a locked message waits for this radio, with this in its state. Also if there might be
+    /// one, because the chip can't be read just now.
+    fn any_for(&self, u: u8, state: u8, disk: &mut impl Disk) -> bool {
+        let mut fits = self.all().filter(|m| is_locked(m.room) && m.room & ON_RADIO == 0 && m.room & state == state && m.to == self.main(u));
+        fits.any(|m| self.radio_of(m, disk).is_some_and(|r| r == u || r == UNREAD))
+    }
+
+    /// The same for all states at once, because of a full mailbox: what any of them has of `UNTRIED`
+    /// and `ASKED_FOR`. None if nothing waits.
+    fn all_for(&self, u: u8, disk: &mut impl Disk) -> Option<u8> {
+        let mut any = None;
+        for m in self.all().filter(|m| is_locked(m.room) && m.room & ON_RADIO == 0 && m.to == self.main(u)) {
+            let state = m.room & (UNTRIED | ASKED_FOR);
+            let new = any.is_none_or(|a| a | state != a);
+            if new && self.radio_of(m, disk).is_some_and(|r| r == u || r == UNREAD) {
+                any = Some(any.unwrap_or(0) | state);
+            }
+        }
+        any
+    }
+
+    /// The first time, and again when they are back, a locked message goes the way that the radio
+    /// knows, and then the one that it came. Later one of them.
+    fn both_ways(&self, u: u8, id: u32) -> bool {
+        let failed = self.failures(u, true);
+        failed == 0 || (failed >= BACK && !self.is_vain(id))
+    }
+
+    /// By chance, for this minute. The last bit is for the way that a message goes.
+    fn one_in_eight(&self, id: u32) -> bool {
+        self.chance(id) >> 8 & 7 == 0
+    }
+
+    /// Any number, the same for this whole minute. `hash` alone hardly changes from one hour to the
+    /// next, and then a message might only get the same way again and again.
+    fn chance(&self, id: u32) -> u32 {
+        let h = hash(self.seed, &[&id.to_le_bytes(), &self.minute.to_le_bytes()]);
+        let h = (h ^ h >> 16).wrapping_mul(0x85EB_CA6B);
+        let h = (h ^ h >> 13).wrapping_mul(0xC2B2_AE35);
+        h ^ h >> 16
     }
 
     /// They didn't confirm so many times in a row. The next try is in so many minutes, or now.
@@ -1900,14 +2296,24 @@ impl Node {
         self.retry.get(u as usize).and_then(|r| r.get(locked as usize)).is_some_and(|r| *r > 0)
     }
 
-    /// They don't confirm. Nothing more until they come back, and to users for
-    /// so many minutes. How often that was only counts for those who are tried again.
+    /// Nothing more until they come back, and to users for so many minutes. How often that was only
+    /// counts for those who are tried again.
     fn away(&mut self, u: u8, failed: u8, minutes: u32) {
         if let Some(h) = self.here.get_mut(u as usize) {
             *h = 0;
         }
         let (failed, minutes) = if self.trusted(u) { (failed, minutes) } else { (self.failures(u, false), 0) };
         self.wait(u, false, failed, minutes);
+    }
+
+    /// They don't confirm.
+    fn silent(&mut self, u: u8, failed: u8, minutes: u32, disk: &mut impl Disk) {
+        self.away(u, failed, minutes);
+        // So the next sign of life is a reason to try again
+        if LINKS && self.failures(u, true) >= BACK {
+            self.new_chance(&[u], disk);
+            self.wait(u, true, SOON, RETRY);
+        }
     }
 
     /// Whether this goes to them without waiting for a sign of life.
@@ -2011,35 +2417,128 @@ impl Node {
         self.fresh = false;
     }
 
-    /// The next locked message for a radio that may be there. True if there was one. First
-    /// those that an app asked for. There may be rubbish that no radio ever confirms, so they
-    /// take turns, or the first one would block all the others.
+    /// The next locked message for a radio that may be there. True if there was one. First what
+    /// the app of the recipient wants again, then what an app of a sender asked for, then the
+    /// others, and in the end those that were in vain. There may be rubbish that no radio ever
+    /// confirms, so they take turns, or the first one would block all the others.
     fn hand_on(&mut self, disk: &mut impl Disk) -> bool {
-        if !self.all().any(|m| is_locked(m.room) && m.room & ON_RADIO == 0) {
+        let pause = if self.refused == 0 { 0 } else { (1 << (self.refused - 1).min(6)).min(RETRY) };
+        if !LINKS || self.user_count == 0 || self.minute.wrapping_sub(self.refused_at) < pause {
             return false;
         }
-        let (count, tried) = (self.message_count as usize, self.tried);
-        for n in 0..4 * count {
-            let turn = n.checked_div(count).unwrap_or(0);
-            let (kind, last) = if turn < 2 { (ASKED_FOR, tried[0]) } else { (0, tried[1]) };
-            let waits = |m: &Message| m.from != NOBODY && m.room & !(UNSURE | WANTED) == QUEUE_ROOM | kind && (m.id > last) == turn.is_multiple_of(2);
-            let Some(m) = self.messages.get(n.checked_rem(count).unwrap_or(0)).copied().filter(waits) else { continue };
-            let may = |r: &u8| {
-                !self.waits(*r, false) && !self.waits(*r, true) && self.is_member(*r) && (self.trusted(*r) || self.is_here(*r))
-            };
-            if !self.radios(m.to).any(|r| may(&r)) {
-                continue;
-            }
-            let mut raw = Buf::new();
-            let known = self.unlocked_record(&m, disk, &mut raw).is_some();
-            let radio = self.radio_for(m.to, raw.get()).filter(|r| known && may(r));
-            let Some((u, key)) = radio.and_then(|r| self.users.get(r as usize).map(|x| (r, x.key))) else { continue };
-            let [asked, others] = &mut self.tried;
-            *if kind > 0 { asked } else { others } = m.id;
-            self.reply(&key, b"?", About { user: u, room: m.room, read: m.id, report: false, from: m.from, at: 0 });
-            return true;
+        // What the app of the recipient just asked for goes first. Of all others, of each kind first
+        // those that didn't have their turn yet. And what no app asked for comes first now and then,
+        // or it might wait for ever
+        let (others, wanted, any_order) = (self.one_in_eight(0), self.wanted, self.any_order);
+        let turn = |m: &Message| {
+            let had = m.room & TURN == 0;
+            let kind = if any_order.has(m.to) { 0 } else if m.room & UNTRIED == 0 { 3 } else if wanted.contains(&m.id) { 0 } else if (m.room & ASKED_FOR > 0) != others { 1 } else { 2 };
+            2 * kind + had as u32
+        };
+        let waits = |m: &Message| m.from != NOBODY && is_locked(m.room) && m.room & ON_RADIO == 0;
+        // The accounts with a radio that doesn't have to wait
+        let mut free = Accounts([0; 8]);
+        for r in (0..self.user_count).filter(|r| self.is_free(*r)) {
+            free.set(self.main(r), true);
         }
-        false
+        // The accounts take turns too: the next one after the last one. All in one pass, because
+        // the radio hears nothing in the meantime
+        let (mut best, mut unread) = (None::<(u32, Message, u8)>, false);
+        for m in self.all().filter(|m| waits(m) && free.has(m.to)) {
+            let count = self.user_count as u32;
+            let place = (m.to as u32 + 2 * count - 1).saturating_sub(self.handed as u32).checked_rem(count).unwrap_or(0) * 8 + turn(m);
+            if best.is_none_or(|b| place < b.0) {
+                match self.radio_of(m, disk) {
+                    Some(UNREAD) => unread = true,
+                    Some(r) if self.is_free(r) => best = Some((place, *m, r)),
+                    _ => {}
+                }
+            }
+        }
+        self.unread = unread;
+        let Some((_, m, u)) = best else {
+            self.refused = 0;   // nothing is left that it could take
+            return false;
+        };
+        let Some(key) = self.users.get(u as usize).map(|x| x.key) else { return false };
+        // All of this kind for these radios had their turn, so it begins again
+        for i in (0..self.message_count as usize).filter(|_| m.room & TURN == 0) {
+            let other = self.messages.get(i).copied().filter(|x| waits(x) && x.to == m.to && turn(x) == turn(&m));
+            if let Some(x) = other.filter(|x| self.radio_of(x, disk).is_some_and(|r| self.is_free(r))) {
+                self.mark(x.id, TURN, true);
+            }
+        }
+        self.mark(m.id, TURN, false);
+        self.favoured = wanted.contains(&m.id);
+        self.wanted.iter_mut().filter(|w| **w == m.id).for_each(|w| *w = 0);
+        self.handed = m.to;
+        self.reply(&key, b"?", About { user: u, room: m.room, read: m.id, report: false, from: m.from, at: 0 });
+        true
+    }
+
+    /// Whether a locked message can go to this radio now.
+    fn is_free(&self, r: u8) -> bool {
+        !self.waits(r, false) && !self.waits(r, true) && self.is_member(r) && (self.trusted(r) || self.is_here(r))
+    }
+
+    /// Whose radio this one may not know, if this message still waits for it, and a number for
+    /// these two. Never 0, because that is how it differs from a locked message.
+    #[inline(never)]
+    fn stranger(&self, u: u8, id: u32, disk: &mut impl Disk) -> Option<(u8, u32)> {
+        let m = self.numbered(id).copied().filter(|m| is_locked(m.room) && m.room & ON_RADIO == 0)?;
+        let mut raw = Buf::new();
+        self.unlocked_record(&m, disk, &mut raw).filter(|_| self.is_member(u) && !self.has_an_app(u))?;
+        // Not somebody else whose key begins like that of a radio that isn't here any more
+        let author = self.radio_by_hash(byte(parts(raw.get()).2, 1)).filter(|a| m.from == self.main(*a))?;
+        let key = |u: u8| self.users.get(u as usize).map(|x| x.key);
+        Some((author, hash(self.seed, &[&key(u)?, &key(author)?]) | 1))
+    }
+
+    /// A radio doesn't open what comes from somebody who isn't among its contacts, and doesn't say
+    /// so either. Our app adds them by itself. Whoever has another one hears from the board how to do
+    /// that, once for each sender. The link is a message of its own, so that it can be copied.
+    /// If that arrives, the radio is there. If not, it counts like another try of the locked one.
+    /// True if that is on its way now.
+    #[inline(never)]
+    fn introduce(&mut self, u: u8, id: u32, disk: &mut impl Disk) -> bool {
+        // Also space and airtime for the answers to somebody else, see `hand_out`. At slow rates there
+        // is never enough for these two, both sent twice, and then nobody has to wait for them
+        let both = 4 * airtime(PART, self.sf, self.bw);
+        if self.waiting as usize + 6 > QUEUE || self.air < HALL_AIR_MAX / 6 + both {
+            return false;
+        }
+        let stranger = self.stranger(u, id, disk).filter(|s| !self.introduced.contains(&s.1));
+        let key = |u: u8| self.users.get(u as usize).map(|x| x.key);
+        let Some((author, pair)) = stranger else { return false };
+        let (Some(to), Some(theirs)) = (key(u), key(author)) else { return false };
+        let mut name = Buf::<12>::new();
+        name.put(self.name(author));
+        let name = name.get();
+        let mut text = Buf::<PART>::new();
+        let about = About { user: u, room: QUEUE_ROOM, read: id, at: pair, ..ANSWER };
+        if !self.introduced.contains(&(pair & !1)) {
+            for part in [OWN, name, b" wants to write to you, but your radio may not know ", name, b" yet. Copy the next message to add ", name, b" to your contacts."] {
+                text.put(part);
+            }
+            self.reply(&to, text.get(), about);
+            // If this isn't confirmed, the next one doesn't go out either
+            if let Some(words) = self.queue.get_mut((self.head as usize + self.waiting as usize + QUEUE - 1) % QUEUE) {
+                words.more = true;
+            }
+        }
+        text.clear();
+        text.put(b"meshcore://contact/add?name=");
+        text.escaped(name);
+        text.put(b"&public_key=");
+        let from = text.n;
+        for b in theirs {
+            text.hex(b);
+        }
+        // As in all other links
+        text.b.get_mut(from..).unwrap_or(&mut []).make_ascii_lowercase();
+        text.put(b"&type=1");
+        self.reply(&to, text.get(), about);
+        true
     }
 
     fn is_member(&self, u: u8) -> bool {
@@ -2086,7 +2585,7 @@ impl Node {
 
     fn save_locked(&mut self, room: u8, from: u8, to: u8, date: u32, raw: &[u8], disk: &mut impl Disk) -> bool {
         let (mut coded, id) = (Buf::new(), self.last_id + 1);
-        unmarked(raw, &mut coded) && self.save(disk, b'P', &[&id.to_le_bytes(), &[room, from, to], &date.to_le_bytes(), coded.get()])
+        unmarked(raw, &mut coded) && self.save(disk, b'P', &[&id.to_le_bytes(), &[on_chip(room), from, to], &date.to_le_bytes(), coded.get()])
     }
 
     /// The radio heard a private message from one person here to another. It's locked, so all the
@@ -2127,7 +2626,7 @@ impl Node {
             if fits == 4 || (fits > 0 && !(on_radio && receipt > 0)) {
                 break;
             }
-            if m.room & !WANTED == QUEUE_ROOM && packet.len() > 20 && now.unix.saturating_sub(date) < 600 && packed.get(20..) == packet.get(20..) {
+            if on_chip(m.room) & !WANTED == QUEUE_ROOM && packet.len() > 20 && now.unix.saturating_sub(date) < 600 && packed.get(20..) == packet.get(20..) {
                 (alike, latest) = (alike + 1, latest.or(Some(m.id)));
             }
         }
@@ -2143,7 +2642,7 @@ impl Node {
         }
         let room = QUEUE_ROOM | if on_radio { ON_RADIO } else { 0 };
         self.new_hour(now);
-        let two = |m: &&Message| (m.room & !WANTED, m.from, m.to) == (room, from, to);
+        let two = |m: &&Message| (on_chip(m.room) & !WANTED, m.from, m.to) == (room, from, to);
         let have = self.all().filter(two).count();
         if have >= match self.favours / FAVOURS_HOUR { 0 => usize::MAX, 1 => A_FEW, 2 => 1, _ => 0 } {
             return false;
@@ -2180,7 +2679,13 @@ impl Node {
         let way = Some(way).filter(|w| RECEIPTS + 1 + w.len() + packet.len() <= LOCK).unwrap_or(&[]);
         raw.clear();
         let whole = raw.put(&receipt.to_le_bytes()) && raw.put(&[0; RECEIPTS - 4]) && raw.put(&[way.len() as u8]) && raw.put(way) && raw.put(packet);
+        // If nothing else waits for this radio, there is no reason to wait any more
+        let waits = self.failures(radio, true) > 0 || self.waits(radio, true);
+        let alone = waits && !self.any_for(radio, 0, disk);
         let kept = whole && self.save_locked(room, from, to, now.unix.saturating_sub(ago), raw.get(), disk);
+        if alone && kept {
+            self.wait(radio, true, 0, 0);
+        }
         // Only now, or a power cut in between would take both
         if let Some(oldest) = oldest.filter(|_| kept) {
             self.erase(&oldest, disk);
@@ -2213,7 +2718,7 @@ impl Node {
         }
         if self.radio_for(m.to, raw.get()).is_some_and(|r| self.has_an_app(r)) {
             let less = WANTED | if exact { UNSURE } else { 0 };
-            self.save(disk, b'H', &[&id.to_le_bytes(), &[(m.room | ON_RADIO) & !less]])
+            self.save(disk, b'H', &[&id.to_le_bytes(), &[on_chip(m.room | ON_RADIO) & !less]])
         } else {
             self.erase(&m, disk)
         }
@@ -2290,6 +2795,9 @@ impl Node {
         self.tries = 0;
         self.flooded = false;
         self.in_air = false;
+        if LINKS {
+            (self.again, self.went) = (false, false);
+        }
         self.early = false;
         self.acks = [0; 4];
         more && self.waiting > 0
@@ -2360,6 +2868,16 @@ impl Node {
                 }
                 self.flooded = byte(f, 1) == 1;
                 self.in_air = true;
+                if LINKS {
+                    self.went = true;
+                    if let Some(u) = self.queue.get(self.head as usize).filter(|q| is_locked(q.room) && q.at == 0).map(|q| q.user) {
+                        let account = self.main(u);
+                        self.kept.set(account, false);
+                        self.any_order.set(account, false);
+                    }
+                    self.fresh |= self.refused > 0;
+                    self.refused = 0;
+                }
                 self.due = now.ms + (u32at(f, 6) as u64).clamp(1_000, 50_000) * 6 / 5;
             }
             (SEND, _) => {
@@ -2418,7 +2936,7 @@ impl Node {
                 }
                 // Nobody should tell guests what was meant for a private room
                 self.enter(u, self.home(u));
-                self.arrive(u);
+                self.arrive(u, disk);
             }
             None if self.greeted.contains(&hash(self.seed, &[key])) => {}
             None => self.welcome(key),
@@ -2441,10 +2959,10 @@ impl Node {
 
     /// The app of somebody who logged in still has the room open. Apps say so
     /// every minute or two. Strangers get nothing for it.
-    pub fn stay(&mut self, key: &[u8; 32]) {
+    pub fn stay(&mut self, key: &[u8; 32], disk: &mut impl Disk) {
         let Some(u) = self.who(key).filter(|u| self.users.get(*u as usize).is_some_and(|x| x.key == *key)) else { return };
         let left = self.helping.get(u as usize).copied().unwrap_or(0);
-        self.arrive(u);
+        self.arrive(u, disk);
         // Only those who have read everything get a new helping. What piled up
         // before could take all the airtime, so they still have to ask for that.
         if self.behind(u) {
@@ -2820,7 +3338,7 @@ impl Node {
             }
         }
         if let Some(u) = self.who(key).filter(|_| who.is_some()) {
-            self.arrive(u);
+            self.arrive(u, disk);
         }
         // It may have an account only now, or another place
         let user = self.who(key).or(who).unwrap_or(NOBODY);
@@ -2842,7 +3360,7 @@ impl Node {
         // In a room, what the board says itself stands between what people wrote. Nothing in
         // front of posts, also not if somebody asked for a list of them: "#15 Bob: ..."
         let list = text.first() == Some(&b'#') && text.get(1).is_some_and(|c| c.is_ascii_digit());
-        let mut sign: &[u8] = if self.hall() && about.from == NOBODY && !list && !text.starts_with(OWN) { OWN } else { b"" };
+        let mut sign: &[u8] = if self.hall() && about.from == NOBODY && !list && !text.starts_with(OWN) && !is_locked(about.room) { OWN } else { b"" };
         while !text.is_empty() {
             let mut end = text.len().min(PART - sign.len());
             // Not inside a character
@@ -3666,6 +4184,9 @@ impl Node {
         let (u, id) = (self.main(u), self.last_id + 1);
         let kept = !text.is_empty() && self.save(disk, b'P', &[&id.to_le_bytes(), &[room, u, to], &now.unix.to_le_bytes(), text]);
         self.fresh |= kept && self.hall();
+        if LINKS && kept {
+            self.posted = self.posted.wrapping_add(1);
+        }
         kept.then_some(id)
     }
 

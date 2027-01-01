@@ -271,7 +271,7 @@ pub extern "C" fn bbs_forgive(now: u32) {
 pub extern "C" fn bbs_stay(key: *const u8) {
     // SAFETY: the host passes a whole key.
     let key = unsafe { &*(key as *const [u8; 32]) };
-    node().stay(key);
+    node().stay(key, disk());
 }
 
 /// The sysop's own words for newcomers, from `bbs_input`: 100 bytes at most, or
@@ -289,6 +289,12 @@ pub extern "C" fn bbs_output() -> *const u8 {
 #[no_mangle]
 pub extern "C" fn bbs_alive() -> u32 {
     node().alive as u32
+}
+
+/// How much people here wrote since the start.
+#[no_mangle]
+pub extern "C" fn bbs_posted() -> u32 {
+    node().posted
 }
 
 #[no_mangle]
